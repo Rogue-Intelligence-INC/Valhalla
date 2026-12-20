@@ -1,183 +1,74 @@
-# 🌊 Val-OS v5.0
+# Val-OS
 
-> **Wave Language · Fate Engine · Quattro Memory · Tile Manager**
+Val-OS 是自己的操作系统，用 Wave 编写。它不是 Linux。宿主使用 VALVOL2 卷；裸机由 BIOS 引导到空白虚拟机。当前入口是命令行登录和 shell。GUI 桌面仍后置。
 
-Val-OS 是完全用 Wave 语言编写的操作系统。Wave 表达意图，Fate 执行决策。
+Wave 语言与编译器在 [wave-stage0](https://github.com/Rogue-Intelligence-INC/wave-stage0)。本目录保存当前可运行的 Val OS。更早的 v5 说明留在 [`docs/README_legacy_v5.md`](docs/README_legacy_v5.md)。
 
-## 🏗️ 项目结构
+## 结构
 
 ```
 val-os/
-├── bootloader/
-│   └── fate_boot.wave      # Fate 控制的引导加载器
-├── kernel/
-│   ├── fate_unified.wave   # Fate 统一系统 (核心)
-│   ├── wave_gui.wave       # Wave GUI 系统
-│   ├── display.wave        # 显示驱动
-│   ├── keyboard.wave       # 键盘驱动
-│   ├── mouse.wave          # 鼠标驱动
-│   ├── vga.wave            # VGA 驱动
-│   ├── window.wave         # 窗口管理
-│   └── network.wave        # 网络栈
-├── drivers/
-│   ├── fate_hw.wave        # Fate 硬件抽象
-│   ├── fate_drivers.wave   # Fate 驱动系统
-│   └── simple_drivers.wave # 简单驱动
-├── storage/
-│   └── fate_memory.wave    # Fate 持久化记忆
-├── fs/
-│   └── fate_fs.wave        # Fate 文件系统
-├── ui/
-│   ├── wave_ui.wave        # 24-bit UI 系统
-│   └── mouse.wave          # 鼠标 UI
-├── desktop/
-│   └── desktop.wave        # 桌面环境
-├── shell/
-│   └── fate_shell.wave     # Wave Shell
-├── apps/
-│   ├── notepad.wave        # 记事本
-│   ├── settings.wave       # 设置
-│   ├── minesweeper.wave    # 扫雷
-│   ├── music_player.wave   # 音乐播放器
-│   ├── video_player.wave   # 视频播放器
-│   ├── notebook.wave       # 笔记本
-│   ├── pkg_manager.wave    # 软件商店
-│   └── system_panel.wave   # 系统面板
-├── security/
-│   └── permission.wave     # 权限系统
-├── users/
-│   └── multiuser.wave      # 多用户支持
-├── net/
-│   └── tcpip.wave          # TCP/IP 栈
-├── runtime/
-│   └── wave_runtime.wave   # Wave 运行时
-├── valos.wave              # 主系统入口
-├── valos_v5.wave           # v5.0 入口
-└── valos_full_system.wave  # 完整系统
+├── val/                 Wave 写的系统
+│   ├── val.wave         入口
+│   ├── boot.wave        Fate 引导
+│   ├── kernel.wave      决策与适应
+│   ├── store.wave       Fate 存储调度
+│   ├── vol.wave         宿主 VALVOL2
+│   ├── fs.wave          目录与文件
+│   ├── hw.wave          PCI、MMIO、端口、物理内存
+│   ├── net.wave         e1000、DHCP、ICMP
+│   ├── usb.wave         xHCI、HID、大容量存储
+│   ├── audio.wave       AC97 提示音
+│   ├── disk.wave        AHCI、NVMe 扇区读写
+│   └── shell.wave       命令行
+├── bare/                BIOS 引导、stage2、机器内核、镜像打包
+├── gates/hello.wave     卷上的示例程序
+├── wavec.wave           卷上的自举编译器
+├── gpu.h / gpu_drv.h / gpu_rule.h
+└── docs/
 ```
 
-## ✨ 核心特性
+C 只保留 BIOS 引导、启动盘 VALVOL2 读写，以及 `syscall.hw` 的 PCI、MMIO、端口和物理字节搬运。网络、USB、提示音和附属磁盘由 Wave 驱动完成。
 
-### 🔮 Fate Engine
+## 构建
 
-Fate 是系统的大脑，控制一切决策：
-
-```wave
-# 传统方式
-if (size > 1024) { pool = LARGE; } else { pool = SMALL; }
-
-# Fate 方式
-request -> fate_analyze -> fate_decide -> execute
-```
-
-### 🧠 Quattro / Tile Memory
-
-四元内存池，由 Fate 智能调度：
-
-| 池 | 用途 | 选择条件 |
-|---|------|----------|
-| **BlackHole** | 压缩数据 | 高 `i` (信息密度) |
-| **MeshBrain** | 模式数据 | 高 `r` (关联强度) |
-| **MultiNova** | 通用存储 | 默认 |
-| **BaseForce** | 快速缓存 | 高 `e` (熵) |
-
-```wave
-# Tile 选择算法
-unified { i: 800, e: 200, r: 500 }
-request -> tile_select -> fate_decide -> allocate
-```
-
-### 📐 Fate Vector Layout
-
-布局用比例而非像素：
-
-```wave
-layout -> fate_vector {
-    element -> { x: 0.1, y: 0.2, w: 0.3, h: 0.15 }
-    # Fate 根据分辨率计算实际像素
-    # 320x200 → x=32, y=40, w=96, h=30
-    # 1920x1080 → x=192, y=216, w=576, h=162
-}
-```
-
-### 🧬 Fate Memory
-
-持久化记忆系统：
-
-```wave
-# 首次启动: 完整检测
-first_boot -> fate_full_discovery
-
-# 后续启动: 从记忆恢复
-subsequent_boot -> fate_fast_restore
-# 跳过已知的硬件检测
-```
-
-## 🎨 Wave 风格
-
-Val-OS 使用声明式 + 管道风格：
-
-```wave
-# 正确 ✓
-"hardware" -> fate_init -> fate_ready
-blackhole -> fate_init_pool -> ready
-icons -> fate_render -> display
-
-# 错误 ✗
-fn init_hardware() { ... if ... else ... }
-```
-
-## 📱 应用程序
-
-| 应用 | 文件 | 说明 |
-|------|------|------|
-| 文件管理 | `apps/pkg_manager.wave` | Fate-powered 文件系统 |
-| 终端 | `shell/fate_shell.wave` | Wave Shell |
-| 设置 | `apps/settings.wave` | 系统设置 |
-| 记事本 | `apps/notepad.wave` | 文本编辑 |
-| 扫雷 | `apps/minesweeper.wave` | 游戏 |
-| 音乐 | `apps/music_player.wave` | 音乐播放 |
-| 视频 | `apps/video_player.wave` | 视频播放 |
-
-## 🚀 启动流程
+先准备 wave-stage0 的 `wave0.exe`。在本目录：
 
 ```
-[Fate] 唤醒
-[Fate] 检查持久化记忆
-  ├─ 有记忆 → 快速恢复
-  └─ 无记忆 → 完整检测
-[Fate] 检测 CPU, 内存, 存储, 外设
-[Fate] 决定内存布局
-[Fate] 初始化四元池
-[Fate] 切换 CPU 模式 (16→32→64)
-[Fate] 加载内核
-[Fate] 跳转内核入口
+mkdir out
+..\..\wave-stage0\wave0.exe val/val.wave -o out/val.wave
+..\..\wave-stage0\wave0.exe gates/hello.wave -o out/hello_run.wave
+..\..\wave-stage0\wave0.exe wavec.wave -o out/wavec_bare.wave
 ```
 
-## 🔧 构建
+宿主运行：
 
-Val-OS 使用 wave-bin 编译为原始二进制：
-
-```bash
-# 使用 wave-bin 编译
-wave-bin valos.wave → valos.bin
-
-# 生成可启动镜像
-# (Fate 决定具体格式)
+```
+wsl -e sh -c 'cd /mnt/host/c/Users/jouly/Ai/rogue-products/Valhalla/val-os && ../../wave-stage0/wave out/val.wave'
 ```
 
-## 📊 与传统 OS 对比
+裸机镜像：
 
-| 特性 | 传统 OS | Val-OS |
-|------|---------|--------|
-| 配置 | /etc/config.conf | Fate Memory |
-| 内存 | 固定分配 | Tile 四元池 |
-| 布局 | 像素坐标 | Fate Vector 比例 |
-| 决策 | 硬编码 if/else | Fate 自主决定 |
-| 学习 | 无 | Fate 持续学习优化 |
+```
+zig cc -target x86_64-freestanding-none -nostdlib -static -no-pie "-Wl,-T,bare/boot.ld" -o out/boot.elf bare/boot.S
+zig objcopy -O binary out/boot.elf out/boot.bin
+zig cc -target x86_64-freestanding-none -nostdlib -static -no-pie "-Wl,-T,bare/stage2.ld" -o out/stage2.elf bare/stage2.S
+zig objcopy -O binary out/stage2.elf out/stage2.bin
+zig cc -target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-sanitize=undefined -fno-pic -mno-red-zone -mgeneral-regs-only -nostdlib -static -no-pie "-Wl,-T,bare/kernel.ld" -o out/valkern.elf bare/start.S bare/kernel.c bare/dev.c bare/gpu_drv.c bare/blk.c
+zig objcopy -O binary out/valkern.elf out/valkern.bin
+zig cc -std=c11 -O2 -o out/mkimg.exe bare/mkimg.c
+out/mkimg.exe out/boot.bin out/stage2.bin out/valkern.bin out/val.wave out/valos.img
+qemu-system-x86_64 -drive file=out/valos.img,format=raw,if=ide -boot c -m 128 -vga std -serial stdio
+```
 
----
+登录用户是 `val` / `val`、`root` / `root`、`guest` / `guest`。
 
-**Val-OS** - *Wave expresses intent, Fate executes*
+## 卷与存储
 
-*Copyright © 2026 Jouly Mars (ZHUOLI MA) - Rogue Intelligence LNC.*
+文件格式是 **VALVOL2**：超级块 `VALVOL02`，128 个 Fate 容器，数据放在 extent 堆。宿主卷文件是 `out/val.vol`。裸机内核优先用 ATA 读写启动盘后部的同一格式；没有 ATA 时改走 AHCI 或 NVMe。放置和冷热介质由 Fate 调度，并经多轮优化改进。
+
+## 命令
+
+`help` `ls` `cd` `pwd` `cat` `mkdir` `rm` `cp` `mv` `echo` `uname` `ps` `top` `free` `fate` `mode` `gpu` `store` `preserve` `gc` `organize` `net` `ping` `audio` `usb` `disk` `hw` `drivers` `boot` `probe` `time` `pid` `run` `compile` `clear` `exit`
+
+`net` 打印地址，`ping` 探测网关，`usb` 列出已枚举设备，`disk` 读取 NVMe 与 USB 扇区，`audio` 播放提示音。

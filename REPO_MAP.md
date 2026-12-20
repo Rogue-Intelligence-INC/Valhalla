@@ -65,7 +65,8 @@
 | Path | Description |
 |------|-------------|
 | [`valhalla-crypto/`](valhalla-crypto/) | **Yaksha Cipher** — post-quantum / GPU crypto (not AI memory) |
-| [`val-os/`](val-os/) · [`val-os-v5/`](val-os-v5/) · [`val-os-minimal/`](val-os-minimal/) · [`valos_v4/`](valos_v4/) | **Val-OS** — Wave-language OS experiments |
+| [`val-os/`](val-os/) | **Val-OS** — Wave 写的操作系统。宿主 VALVOL2，裸机 BIOS 引导，网络/USB/音频/附属磁盘由 Wave 驱动完成 |
+| [`val-os-v5/`](val-os-v5/) · [`val-os-minimal/`](val-os-minimal/) · [`valos_v4/`](valos_v4/) | 较早的 Val-OS 实验快照 |
 | [`val-os-v3-archive/`](val-os-v3-archive/) · [`valos_original/`](valos_original/) | Frozen Val-OS snapshots |
 | [`valhalla压缩/`](valhalla压缩/) · [`wave/`](wave/) · [`wave-bin/`](wave-bin/) · [`wave-asm/`](wave-asm/) | **Wave / compression compiler** toolchain |
 | [`website/`](website/) · [`website-new/`](website-new/) · [`enterprise-site/`](enterprise-site/) · [`rogue-intelligence-site/`](rogue-intelligence-site/) · [`rogueintelligence-site/`](rogueintelligence-site/) | Marketing / corporate site sources |
