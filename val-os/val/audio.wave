@@ -71,9 +71,9 @@ fn val_audio_beep {
         aud_pcm[i * 4 + 3] = v / 256
         i = i + 1
     }
-    hw_to(0x1230000, aud_pcm, 19200)
-    bd = 0x1232000
-    hw_w32(bd, 0x1230000)
+    hw_to(0x1430000, aud_pcm, 19200)
+    bd = 0x1435000
+    hw_w32(bd, 0x1430000)
     hw_w32(bd + 4, 9600 + 0x80000000)
     hw_outb(aud_nabm() + 27, 2)
     hw_outl(aud_nabm() + 16, bd)

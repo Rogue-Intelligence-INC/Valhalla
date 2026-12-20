@@ -7,6 +7,12 @@ buf vuser_pass 64
 val_uid = 1
 
 fn vuser_read dst {
+    i = 0
+    loop {
+        when i >= 64 { break }
+        poke(dst + i, 0)
+        i = i + 1
+    }
     n = 0
     loop {
         c = getchar()

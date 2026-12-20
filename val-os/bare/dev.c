@@ -66,7 +66,7 @@ static int wait_ms_flag32(uint64_t addr, uint32_t mask, uint32_t want, int spins
 static uint64_t pci_bar(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off) {
     uint32_t lo = pci_read(bus, slot, func, off);
     uint64_t addr;
-    if (lo & 1u) return lo & ~3ull;
+    if (lo & 1u) return 0;
     addr = lo & ~0xFull;
     if ((lo & 6u) == 4u) addr |= (uint64_t)pci_read(bus, slot, func, (uint8_t)(off + 4)) << 32;
     return addr;
@@ -209,13 +209,13 @@ static uint32_t class_driver(uint8_t base, uint8_t sub, uint8_t prog, uint16_t v
     if (base == 0x01 && sub == 0x01) return 1;
     if (base == 0x01 && sub == 0x06) return 2;
     if (base == 0x01 && sub == 0x08) return 3;
-    if (base == 0x0C && sub == 0x03) return 4;
+    if (base == 0x0C && sub == 0x03 && prog == 0x30) return 4;
     if (base == 0x02) return 5;
+    if (vendor == 0x10DE) return 10;
     if (base == 0x03) return 6;
     if (base == 0x04) return 12;
     if (base == 0x06) return 11;
     if (base == 0x0C && sub == 0x05) return 7;
-    (void)prog;
     return 0;
 }
 
@@ -253,8 +253,8 @@ void dev_scan(void) {
                 else if (driver == 5) { pci_enable(bus, slot, func); bind = 1; }
                 else if (driver == 6) bind = (uint32_t)bind_display(bus, slot, func);
                 else if (driver == 9) bind = (uint32_t)bind_virtio(bus, slot, func);
+                else if (driver == 10) { pci_enable(bus, slot, func); bind = 1; }
                 else if (driver == 11 || driver == 12) { pci_enable(bus, slot, func); bind = 1; }
-                else if (vendor == 0x10DE) { driver = 10; pci_enable(bus, slot, func); bind = 1; }
                 else bind = 0;
                 score = bind * 100u + (driver ? 20u : 0u);
                 add_dev(((uint32_t)bus << 16) | ((uint32_t)slot << 8) | func,
@@ -264,11 +264,11 @@ void dev_scan(void) {
             }
         }
     }
-    add_dev(0x10000u, 0, 0x07000000u, 0x3F8, 8, 2, 220);
-    add_dev(0x10001u, 0, 0x09000000u, 0x60, 7, 2, 220);
-    add_dev(0x10002u, 0, 0x09010000u, 0x60, 7, (uint32_t)bind_mouse(), 120);
-    add_dev(0x10003u, 0, 0x08000000u, 0x40, 13, 2, 220);
-    if (rd32(0x1014)) add_dev(0x10004u, 0, 0x03000000u, rd32(0x1000), 6, 2, 220);
+    add_dev(0xFF0000u, 0, 0x07000000u, 0x3F8, 8, 2, 220);
+    add_dev(0xFF0001u, 0, 0x09000000u, 0x60, 7, 2, 220);
+    add_dev(0xFF0002u, 0, 0x09010000u, 0x60, 7, (uint32_t)bind_mouse(), 120);
+    add_dev(0xFF0003u, 0, 0x08000000u, 0x40, 13, 2, 220);
+    if (rd32(0x1014)) add_dev(0xFF0004u, 0, 0x03000000u, rd32(0x1000), 6, 2, 220);
     wr32(DEV_TAB + 4, g_n);
     wr32(DEV_TAB + 8, g_bound);
     wr32(DEV_TAB + 12, g_fp);

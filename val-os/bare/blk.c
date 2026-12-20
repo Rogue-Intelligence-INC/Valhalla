@@ -10,15 +10,15 @@ void mmio_w32(uint64_t addr, uint32_t v);
 uint64_t mmio_r64(uint64_t addr);
 void mmio_w64(uint64_t addr, uint64_t v);
 
-#define AHCI_CL   0x1200000ull
-#define AHCI_FIS  0x1201000ull
-#define AHCI_CT   0x1202000ull
-#define AHCI_BUF  0x1203000ull
-#define NVME_ASQ  0x1210000ull
-#define NVME_ACQ  0x1211000ull
-#define NVME_ISQ  0x1212000ull
-#define NVME_ICQ  0x1213000ull
-#define NVME_BUF  0x1214000ull
+#define AHCI_CL   0x1300000ull
+#define AHCI_FIS  0x1301000ull
+#define AHCI_CT   0x1302000ull
+#define AHCI_BUF  0x1303000ull
+#define NVME_ASQ  0x1310000ull
+#define NVME_ACQ  0x1311000ull
+#define NVME_ISQ  0x1312000ull
+#define NVME_ICQ  0x1313000ull
+#define NVME_BUF  0x1314000ull
 
 static int g_kind; /* 1 ahci, 2 nvme */
 static uint64_t g_abar;
@@ -89,7 +89,7 @@ static int ahci_find(void) {
                         wait32(port + 0x18, 0x4000u, 0, 100000);
                         mmio_w64(port + 0x00, AHCI_CL);
                         mmio_w64(port + 0x08, AHCI_FIS);
-                        mmio_w32(port + 0x30, mmio_r32(port + 0x30) | 0x10u);
+                        mmio_w32(port + 0x18, mmio_r32(port + 0x18) | 0x10u);
                         mmio_w32(port + 0x18, mmio_r32(port + 0x18) | 1u);
                         return 0;
                     }
@@ -149,7 +149,7 @@ static int nvme_wait(uint64_t cq, uint16_t *head, uint8_t *phase, uint16_t qsz) 
     int i;
     for (i = 0; i < 1000000; i++) {
         uint8_t *e = (uint8_t *)(uintptr_t)(cq + (uint64_t)(*head) * 16u);
-        uint16_t st = *(uint16_t *)(e + 14);
+        uint16_t st = *(volatile uint16_t *)(e + 14);
         if ((st & 1u) == *phase) {
             *head = (uint16_t)((*head + 1u) % qsz);
             if (*head == 0) *phase ^= 1u;

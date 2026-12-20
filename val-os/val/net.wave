@@ -1,4 +1,4 @@
-# e1000, Ethernet, ARP, IPv4, ICMP, DHCP. Written in Wave.
+# e1000, Ethernet, ARP, IPv4, ICMP, DHCP, UDP, TCP, DNS. Written in Wave.
 
 use val/hw
 
@@ -411,6 +411,25 @@ fn net_dhcp {
                                     net_putip(net_pay, 245, net_ip())
                                     net_pay[249] = 255
                                     net_dhcp_send(250)
+                                    start = bridge.ticks()
+                                    loop {
+                                        when bridge.ticks() >= start + 2000 { -> 0 }
+                                        n = net_recv()
+                                        when n > 282 {
+                                            when net_frame[12] == 8 {
+                                                when net_frame[13] == 0 {
+                                                    when net_frame[23] == 17 {
+                                                        when net_frame[36] == 0 {
+                                                            when net_frame[37] == 68 {
+                                                                net_set_ip(net_ip4(net_frame, 58))
+                                                                -> 0
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     -> 0
                                 }
                             }
@@ -543,4 +562,269 @@ fn val_net_ping ip {
         }
     }
     -> 0 - 1
+}
+
+buf net_tcp 32
+
+fn net_tcp_sport { -> peek32(net_tcp) }
+fn net_set_tcp_sport v { poke32(net_tcp, v) }
+fn net_tcp_dport { -> peek32(net_tcp + 4) }
+fn net_set_tcp_dport v { poke32(net_tcp + 4, v) }
+fn net_tcp_seq { -> peek32(net_tcp + 8) }
+fn net_set_tcp_seq v { poke32(net_tcp + 8, v) }
+fn net_tcp_ack { -> peek32(net_tcp + 12) }
+fn net_set_tcp_ack v { poke32(net_tcp + 12, v) }
+fn net_tcp_ip { -> peek32(net_tcp + 16) }
+fn net_set_tcp_ip v { poke32(net_tcp + 16, v) }
+fn net_tcp_ok { -> peek32(net_tcp + 20) }
+fn net_set_tcp_ok v { poke32(net_tcp + 20, v) }
+
+net_set_tcp_sport(40000)
+net_set_tcp_seq(1000)
+net_set_tcp_ok(0)
+
+fn net_ready {
+    when hw_bare() == 0 { -> 0 - 1 }
+    when net_ok() == 0 {
+        when val_net_init() != 0 { -> 0 - 1 }
+    }
+    when net_gw_ok() == 0 {
+        net_arp_req(net_gw())
+        start = bridge.ticks()
+        loop {
+            when net_gw_ok() == 1 { break }
+            when bridge.ticks() >= start + 1000 { break }
+            net_poll()
+        }
+    }
+    when net_gw_ok() == 0 { -> 0 - 1 }
+    -> 0
+}
+
+fn val_net_udp dst sport dport n {
+    when net_ready() != 0 { -> 0 - 1 }
+    net_put16be(net_pkt, 0, sport)
+    net_put16be(net_pkt, 2, dport)
+    net_put16be(net_pkt, 4, 8 + n)
+    net_put16be(net_pkt, 6, 0)
+    i = 0
+    loop {
+        when i >= n { break }
+        net_pkt[8 + i] = net_pay[i]
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 8 + n { break }
+        net_pay[i] = net_pkt[i]
+        i = i + 1
+    }
+    -> net_ip_send(dst, 17, 8 + n)
+}
+
+fn val_net_udp_recv wait {
+    start = bridge.ticks()
+    loop {
+        when bridge.ticks() >= start + wait { -> 0 }
+        n = net_recv()
+        when n >= 42 {
+            when net_frame[12] == 8 {
+                when net_frame[13] == 0 {
+                    when net_frame[23] == 17 {
+                        ihl = hw_and(net_frame[14], 15) * 4
+                        udp = 14 + ihl
+                        ln = net_get16be(net_frame, udp + 4)
+                        when ln > 8 {
+                            ln = ln - 8
+                            when ln > 512 { ln = 512 }
+                            i = 0
+                            loop {
+                                when i >= ln { break }
+                                net_pay[i] = net_frame[udp + 8 + i]
+                                i = i + 1
+                            }
+                            -> ln
+                        }
+                    }
+                }
+            }
+        }
+    }
+    -> 0
+}
+
+fn net_tcp_csum n {
+    s = 0
+    s = s + hw_and(hw_shr(net_ip(), 16), 65535)
+    s = s + hw_and(net_ip(), 65535)
+    s = s + hw_and(hw_shr(net_tcp_ip(), 16), 65535)
+    s = s + hw_and(net_tcp_ip(), 65535)
+    s = s + 6
+    s = s + n
+    i = 0
+    loop {
+        when i + 1 >= n { break }
+        s = s + net_pay[i] * 256 + net_pay[i + 1]
+        i = i + 2
+    }
+    when i < n { s = s + net_pay[i] * 256 }
+    loop {
+        when s < 65536 { break }
+        s = s - (s / 65536) * 65536 + s / 65536
+    }
+    -> 65535 - s
+}
+
+fn net_tcp_out flags n {
+    net_zero(net_pay, 20)
+    net_put16be(net_pay, 0, net_tcp_sport())
+    net_put16be(net_pay, 2, net_tcp_dport())
+    seq = net_tcp_seq()
+    net_pay[4] = seq / 16777216
+    net_pay[5] = (seq / 65536) - (seq / 16777216) * 256
+    net_pay[6] = (seq / 256) - (seq / 65536) * 256
+    net_pay[7] = seq - (seq / 256) * 256
+    ack = net_tcp_ack()
+    net_pay[8] = ack / 16777216
+    net_pay[9] = (ack / 65536) - (ack / 16777216) * 256
+    net_pay[10] = (ack / 256) - (ack / 65536) * 256
+    net_pay[11] = ack - (ack / 256) * 256
+    net_pay[12] = 80
+    net_pay[13] = flags
+    net_put16be(net_pay, 14, 8192)
+    sum = net_tcp_csum(20 + n)
+    net_put16be(net_pay, 16, sum)
+    -> net_ip_send(net_tcp_ip(), 6, 20 + n)
+}
+
+fn net_tcp_wait flags wait {
+    start = bridge.ticks()
+    loop {
+        when bridge.ticks() >= start + wait { -> 0 - 1 }
+        n = net_recv()
+        when n >= 54 {
+            when net_frame[12] == 8 {
+                when net_frame[13] == 0 {
+                    when net_frame[23] == 6 {
+                        ihl = hw_and(net_frame[14], 15) * 4
+                        tcp = 14 + ihl
+                        when net_ip4(net_frame, 26) == net_tcp_ip() {
+                            when net_get16be(net_frame, tcp + 2) == net_tcp_sport() {
+                                got = net_frame[tcp + 13]
+                                when hw_and(got, flags) == flags {
+                                    seq = net_frame[tcp + 4] * 16777216 + net_frame[tcp + 5] * 65536 + net_frame[tcp + 6] * 256 + net_frame[tcp + 7]
+                                    net_set_tcp_ack(seq + 1)
+                                    -> n
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    -> 0 - 1
+}
+
+fn val_net_tcp_connect ip port {
+    when net_ready() != 0 { -> 0 - 1 }
+    net_set_tcp_ip(ip)
+    net_set_tcp_dport(port)
+    net_set_tcp_seq(1000)
+    net_set_tcp_ack(0)
+    net_set_tcp_ok(0)
+    when net_tcp_out(2, 0) != 0 { -> 0 - 1 }
+    when net_tcp_wait(18, 1500) < 0 { -> 0 - 1 }
+    net_set_tcp_seq(1001)
+    when net_tcp_out(16, 0) != 0 { -> 0 - 1 }
+    net_set_tcp_ok(1)
+    -> 0
+}
+
+fn val_net_tcp_send n {
+    when net_tcp_ok() == 0 { -> 0 - 1 }
+    i = 0
+    loop {
+        when i >= n { break }
+        net_pkt[i] = net_pay[i]
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= n { break }
+        net_pay[20 + i] = net_pkt[i]
+        i = i + 1
+    }
+    when net_tcp_out(24, n) != 0 { -> 0 - 1 }
+    net_set_tcp_seq(net_tcp_seq() + n)
+    -> n
+}
+
+fn val_net_dns name {
+    when net_ready() != 0 { -> 0 - 1 }
+    net_zero(net_pay, 128)
+    net_pay[0] = 18
+    net_pay[1] = 52
+    net_pay[2] = 1
+    net_pay[5] = 1
+    off = 12
+    i = 0
+    lab = off
+    off = off + 1
+    loop {
+        c = peek(name + i)
+        when c == 0 { break }
+        when c == 46 {
+            net_pay[lab] = off - lab - 1
+            lab = off
+            off = off + 1
+        } otherwise {
+            net_pay[off] = c
+            off = off + 1
+        }
+        i = i + 1
+        when off > 110 { break }
+    }
+    net_pay[lab] = off - lab - 1
+    net_pay[off] = 0
+    off = off + 1
+    net_pay[off] = 0
+    net_pay[off + 1] = 1
+    net_pay[off + 2] = 0
+    net_pay[off + 3] = 1
+    off = off + 4
+    when val_net_udp(0x0A000203, 53000, 53, off) != 0 { -> 0 }
+    n = val_net_udp_recv(2000)
+    when n < 12 { -> 0 }
+    i = 12
+    loop {
+        when i >= n { -> 0 }
+        when net_pay[i] == 0 { break }
+        i = i + net_pay[i] + 1
+    }
+    i = i + 5
+    loop {
+        when i + 12 >= n { -> 0 }
+        when hw_and(net_pay[i], 192) == 192 { i = i + 2 }
+        otherwise {
+            loop {
+                when i >= n { -> 0 }
+                when net_pay[i] == 0 {
+                    i = i + 1
+                    break
+                }
+                i = i + net_pay[i] + 1
+            }
+        }
+        typ = net_pay[i] * 256 + net_pay[i + 1]
+        ln = net_pay[i + 8] * 256 + net_pay[i + 9]
+        i = i + 10
+        when typ == 1 {
+            when ln == 4 {
+                -> net_ip4(net_pay, i)
+            }
+        }
+        i = i + ln
+    }
+    -> 0
 }

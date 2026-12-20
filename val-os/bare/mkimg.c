@@ -69,8 +69,8 @@ int main(int argc, char **argv) {
     img_n = 512 + pad512(sn) + pad512(kn) + pad512(wn - 16);
     if (img_n < 1474560) img_n = 1474560;
     data_lba = (uint32_t)(img_n / 512);
-    /* VALVOL2: super + 128 containers * 256 bytes + 8 MiB extent heap. */
-    data_secs = 1 + 64 + 16384;
+    /* VALVOL2: super + 256 containers * 256 bytes + 8 MiB extent heap. */
+    data_secs = 1 + 128 + 16384;
     img_n = ((size_t)data_lba + data_secs) * 512;
     img = calloc(1, img_n);
     if (!img) return 1;
@@ -116,7 +116,7 @@ int main(int argc, char **argv) {
         };
         memcpy(vol, "VALVOL02", 8);
         *(uint32_t *)(vol + 8) = 2;
-        *(uint32_t *)(vol + 12) = 128;
+        *(uint32_t *)(vol + 12) = 256;
         *(uint32_t *)(vol + 16) = 256;
         for (int s = 0; s < 3; s++) {
             uint8_t *ct;

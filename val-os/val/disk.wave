@@ -82,9 +82,9 @@ fn dsk_ahci_find {
                                         hw_wait_ms(port + 24, 32768, 0, 200)
                                         hw_w32(port + 24, hw_r32(port + 24) - hw_and(hw_r32(port + 24), 16))
                                         hw_wait_ms(port + 24, 16384, 0, 200)
-                                        hw_w64(port, 0x1200000)
-                                        hw_w64(port + 8, 0x1201000)
-                                        hw_w32(port + 48, hw_or(hw_r32(port + 48), 16))
+                                        hw_w64(port, 0x1400000)
+                                        hw_w64(port + 8, 0x1401000)
+                                        hw_w32(port + 24, hw_or(hw_r32(port + 24), 16))
                                         hw_w32(port + 24, hw_or(hw_r32(port + 24), 1))
                                         -> 0
                                     }
@@ -104,28 +104,28 @@ fn dsk_ahci_find {
 
 fn dsk_ahci_rw lba {
     port = dsk_abar() + 256 + dsk_port() * 128
-    hw_zero(0x1200000, 1024)
-    hw_zero(0x1202000, 256)
-    hw_w32(0x1200000, 65541)
-    hw_w32(0x1200008, 0x1202000)
-    hw_w8(0x1202000, 39)
-    hw_w8(0x1202001, 128)
-    hw_w8(0x1202002, 37)
-    hw_w8(0x1202004, lba - (lba / 256) * 256)
-    hw_w8(0x1202005, (lba / 256) - (lba / 65536) * 256)
-    hw_w8(0x1202006, (lba / 65536) - (lba / 16777216) * 256)
-    hw_w8(0x1202007, 64)
-    hw_w8(0x1202008, lba / 16777216)
-    hw_w8(0x120200C, 1)
-    hw_w32(0x1202080, 0x1203000)
-    hw_w32(0x1202084, 0)
-    hw_w32(0x1202088, 511)
+    hw_zero(0x1400000, 1024)
+    hw_zero(0x1402000, 256)
+    hw_w32(0x1400000, 65541)
+    hw_w32(0x1400008, 0x1402000)
+    hw_w8(0x1402000, 39)
+    hw_w8(0x1402001, 128)
+    hw_w8(0x1402002, 37)
+    hw_w8(0x1402004, lba - (lba / 256) * 256)
+    hw_w8(0x1402005, (lba / 256) - (lba / 65536) * 256)
+    hw_w8(0x1402006, (lba / 65536) - (lba / 16777216) * 256)
+    hw_w8(0x1402007, 64)
+    hw_w8(0x1402008, lba / 16777216)
+    hw_w8(0x140200C, 1)
+    hw_w32(0x1402080, 0x1403000)
+    hw_w32(0x1402084, 0)
+    hw_w32(0x140208C, 511)
     hw_w32(port + 16, 0xFFFFFFFF)
     hw_w32(port + 56, 1)
     start = bridge.ticks()
     loop {
         when hw_bit(hw_r32(port + 56), 0) == 0 {
-            hw_from(0x1203000, dsk_sec, 512)
+            hw_from(0x1403000, dsk_sec, 512)
             -> 0
         }
         when hw_bit(hw_r32(port + 16), 30) == 1 { -> 0 - 1 }
@@ -163,7 +163,7 @@ dsk_set_wait_head(0)
 dsk_set_wait_phase(1)
 
 fn dsk_nvme_admin op nsid prp cdw10 cdw11 {
-    sq = 0x1210000 + dsk_asq_tail() * 64
+    sq = 0x1410000 + dsk_asq_tail() * 64
     hw_zero(sq, 64)
     hw_w8(sq, op)
     hw_w32(sq + 2, dsk_cid())
@@ -175,7 +175,7 @@ fn dsk_nvme_admin op nsid prp cdw10 cdw11 {
     dsk_set_asq_tail(dsk_asq_tail() + 1)
     when dsk_asq_tail() >= 16 { dsk_set_asq_tail(0) }
     hw_w32(dsk_nvme_db(0, 0), dsk_asq_tail())
-    when dsk_nvme_wait(0x1211000, dsk_acq_head(), dsk_acq_phase()) != 0 { -> 0 - 1 }
+    when dsk_nvme_wait(0x1411000, dsk_acq_head(), dsk_acq_phase()) != 0 { -> 0 - 1 }
     dsk_set_acq_head(dsk_wait_head())
     dsk_set_acq_phase(dsk_wait_phase())
     hw_w32(dsk_nvme_db(0, 1), dsk_acq_head())
@@ -202,25 +202,25 @@ fn dsk_nvme_find {
                             cc = hw_r32(dsk_nvme() + 20)
                             hw_w32(dsk_nvme() + 20, cc - hw_and(cc, 1))
                             hw_wait_ms(dsk_nvme() + 28, 1, 0, 500)
-                            hw_zero(0x1210000, 1024)
-                            hw_zero(0x1211000, 256)
+                            hw_zero(0x1410000, 1024)
+                            hw_zero(0x1411000, 256)
                             hw_w32(dsk_nvme() + 36, 0x000F000F)
-                            hw_w64(dsk_nvme() + 40, 0x1210000)
-                            hw_w64(dsk_nvme() + 48, 0x1211000)
+                            hw_w64(dsk_nvme() + 40, 0x1410000)
+                            hw_w64(dsk_nvme() + 48, 0x1411000)
                             hw_w32(dsk_nvme() + 20, 0x00460001)
                             when hw_wait_ms(dsk_nvme() + 28, 1, 1, 500) == 0 {
                                 dsk_set_asq_tail(0)
                                 dsk_set_acq_head(0)
                                 dsk_set_acq_phase(1)
-                                when dsk_nvme_admin(6, 0, 0x1214000, 1, 0) == 0 {
-                                    when dsk_nvme_admin(6, 1, 0x1214000, 0, 0) == 0 {
-                                        when dsk_nvme_admin(5, 0, 0x1213000, 0x000F0001, 1) == 0 {
-                                            when dsk_nvme_admin(1, 0, 0x1212000, 0x000F0001, 0x00010001) == 0 {
+                                when dsk_nvme_admin(6, 0, 0x1414000, 1, 0) == 0 {
+                                    when dsk_nvme_admin(6, 1, 0x1414000, 0, 0) == 0 {
+                                        when dsk_nvme_admin(5, 0, 0x1413000, 0x000F0001, 1) == 0 {
+                                            when dsk_nvme_admin(1, 0, 0x1412000, 0x000F0001, 0x00010001) == 0 {
                                                 dsk_set_iosq_tail(0)
                                                 dsk_set_iocq_head(0)
                                                 dsk_set_iocq_phase(1)
-                                                hw_zero(0x1212000, 1024)
-                                                hw_zero(0x1213000, 256)
+                                                hw_zero(0x1412000, 1024)
+                                                hw_zero(0x1413000, 256)
                                                 -> 0
                                             }
                                         }
@@ -239,22 +239,22 @@ fn dsk_nvme_find {
 }
 
 fn dsk_nvme_rw lba {
-    sq = 0x1212000 + dsk_iosq_tail() * 64
+    sq = 0x1412000 + dsk_iosq_tail() * 64
     hw_zero(sq, 64)
     hw_w8(sq, 2)
     hw_w32(sq + 2, dsk_cid())
     dsk_set_cid(dsk_cid() + 1)
     hw_w32(sq + 4, 1)
-    hw_w64(sq + 24, 0x1214000)
+    hw_w64(sq + 24, 0x1414000)
     hw_w32(sq + 40, lba)
     dsk_set_iosq_tail(dsk_iosq_tail() + 1)
     when dsk_iosq_tail() >= 16 { dsk_set_iosq_tail(0) }
     hw_w32(dsk_nvme_db(1, 0), dsk_iosq_tail())
-    when dsk_nvme_wait(0x1213000, dsk_iocq_head(), dsk_iocq_phase()) != 0 { -> 0 - 1 }
+    when dsk_nvme_wait(0x1413000, dsk_iocq_head(), dsk_iocq_phase()) != 0 { -> 0 - 1 }
     dsk_set_iocq_head(dsk_wait_head())
     dsk_set_iocq_phase(dsk_wait_phase())
     hw_w32(dsk_nvme_db(1, 1), dsk_iocq_head())
-    hw_from(0x1214000, dsk_sec, 512)
+    hw_from(0x1414000, dsk_sec, 512)
     -> 0
 }
 

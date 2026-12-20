@@ -1,0 +1,36 @@
+# Val desktop. Wave compositor on the VBE framebuffer and software GL.
+
+fn val_desk_mouse_x {
+    -> peek32(8208)
+}
+
+fn val_desk_mouse_y {
+    -> peek32(8212)
+}
+
+fn val_desk_mouse_b {
+    -> peek32(8216)
+}
+
+fn val_desk_paint {
+    gl.clear 1056808
+    gl.rect 0 0 1024 36 1714750
+    gl.rect 24 72 280 180 2438686
+    gl.rect 328 72 320 220 2438686
+    gl.rect 672 72 328 280 2438686
+    gl.rect 24 720 976 28 1714750
+    gl.rect val_desk_mouse_x() val_desk_mouse_y() 8 8 16777215
+    gl.present
+}
+
+fn val_desktop {
+    gl.init
+    val_desk_paint()
+    loop {
+        c = getchar()
+        when c == 113 { -> 0 }
+        when c == 27 { -> 0 }
+        val_desk_paint()
+    }
+    -> 0
+}

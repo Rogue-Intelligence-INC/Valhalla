@@ -96,7 +96,7 @@ void serial_putc(char c) {
 }
 void serial_write(const char *s, size_t n) {
     for (size_t i = 0; i < n; i++) {
-        if (s[i] == '\n') serial_putc('\r');
+        if (s[i] == '\n' && (i == 0 || s[i - 1] != '\r')) serial_putc('\r');
         serial_putc(s[i]);
     }
 }
@@ -338,6 +338,8 @@ uint32_t pci_read(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off) {
 
 uint32_t mmio_r32(uint64_t addr);
 void mmio_w32(uint64_t addr, uint32_t v);
+uint8_t mmio_r8(uint64_t addr);
+void mmio_w8(uint64_t addr, uint8_t v);
 uint64_t mmio_r64(uint64_t addr);
 void mmio_w64(uint64_t addr, uint64_t v);
 void pci_write(uint8_t bus, uint8_t slot, uint8_t func, uint8_t off, uint32_t v) {
@@ -573,7 +575,7 @@ uint64_t wave_gpu_dispatch(void) {
 }
 
 /* ---- ATA disk + VALVOL2 Fate container volume. ---- */
-#define FS_MAX 128
+#define FS_MAX 256
 #define FS_CAP 262144
 #define FS_DATA_BASE 0xC00000ull
 #define FS_BOUNCE    0xF00000ull
@@ -690,6 +692,17 @@ static int disk_write(uint32_t lba, uint32_t n, const uint8_t *src) {
 }
 #define CACHE_SLOTS 8
 static int cache_owner[CACHE_SLOTS];
+typedef struct {
+    int used;
+    int node;
+    uint32_t pos;
+    int dir;
+} Fd;
+static Fd fds[16];
+static uint32_t vol_alloc_extent(uint32_t secs);
+static uint32_t g_free_lba[64];
+static uint32_t g_free_secs[64];
+static int g_free_n;
 static void fs_bind(void) {
     for (int i = 0; i < CACHE_SLOTS; i++) cache_owner[i] = -1;
     for (int i = 0; i < FS_MAX; i++) fs[i].data = 0;
@@ -697,18 +710,34 @@ static void fs_bind(void) {
 static uint8_t *cache_ptr(int slot) {
     return (uint8_t *)(uintptr_t)(FS_DATA_BASE + (uint64_t)slot * FS_CAP);
 }
+static int cache_busy(int node) {
+    int i;
+    for (i = 0; i < 16; i++) if (fds[i].used && fds[i].node == node) return 1;
+    return 0;
+}
 static int cache_take(int node) {
-    int slot = -1;
-    for (int i = 0; i < CACHE_SLOTS; i++) if (cache_owner[i] < 0) { slot = i; break; }
+    int slot = -1, i, old;
+    for (i = 0; i < CACHE_SLOTS; i++) if (cache_owner[i] < 0) { slot = i; break; }
     if (slot < 0) {
-        slot = 0;
-        int old = cache_owner[0];
-        if (old >= 0 && fs[old].dirty && fs[old].loaded && fs[old].extent_lba) {
-            uint32_t secs = (fs[old].size + 511u) / 512u;
-            if (secs) disk_write(fs[old].extent_lba, secs, fs[old].data);
-            fs[old].dirty = 0;
+        for (i = 0; i < CACHE_SLOTS; i++) {
+            old = cache_owner[i];
+            if (old >= 0 && !cache_busy(old)) { slot = i; break; }
         }
+        if (slot < 0) slot = 0;
+        old = cache_owner[slot];
         if (old >= 0) {
+            if (fs[old].dirty && fs[old].loaded) {
+                if (!fs[old].extent_lba) {
+                    fs[old].extent_secs = (fs[old].size + 4095u) / 4096u * VOL_EXTENT;
+                    if (fs[old].extent_secs < VOL_EXTENT) fs[old].extent_secs = VOL_EXTENT;
+                    fs[old].extent_lba = vol_alloc_extent(fs[old].extent_secs);
+                }
+                if (fs[old].extent_lba) {
+                    uint32_t secs = (fs[old].size + 511u) / 512u;
+                    if (secs) disk_write(fs[old].extent_lba, secs, fs[old].data);
+                }
+                fs[old].dirty = 0;
+            }
             fs[old].loaded = 0;
             fs[old].data = 0;
         }
@@ -778,12 +807,28 @@ static int vol_rw_ct(int i, int write) {
 }
 static uint32_t vol_alloc_extent(uint32_t secs) {
     uint32_t lba;
+    int i;
     if (secs < VOL_EXTENT) secs = VOL_EXTENT;
     secs = (secs + VOL_EXTENT - 1u) & ~(VOL_EXTENT - 1u);
+    for (i = 0; i < g_free_n; i++) {
+        if (g_free_secs[i] >= secs) {
+            lba = g_free_lba[i];
+            g_free_lba[i] = g_free_lba[g_free_n - 1];
+            g_free_secs[i] = g_free_secs[g_free_n - 1];
+            g_free_n--;
+            return lba;
+        }
+    }
     if (g_heap_lba + secs > g_data_lba + g_data_secs) return 0;
     lba = g_heap_lba;
     g_heap_lba += secs;
     return lba;
+}
+static void vol_free_extent(uint32_t lba, uint32_t secs) {
+    if (!lba || !secs || g_free_n >= 64) return;
+    g_free_lba[g_free_n] = lba;
+    g_free_secs[g_free_n] = secs;
+    g_free_n++;
 }
 static int fs_ensure_data(int i) {
     uint32_t secs;
@@ -881,14 +926,6 @@ static void fs_dirty(int i) {
     if (i >= 0) fs[i].dirty = 1;
     vol_flush();
 }
-
-typedef struct {
-    int used;
-    int node;
-    uint32_t pos;
-    int dir;
-} Fd;
-static Fd fds[16];
 
 static void path_norm(const char *in, char *out) {
     char tmp[96];
@@ -1004,8 +1041,94 @@ static char keymap(uint8_t sc) {
     if (sc < 128) return map[sc];
     return 0;
 }
+int cpu_kbd_get(void);
+uint32_t mmio_r32(uint64_t addr);
+void mmio_w32(uint64_t addr, uint32_t v);
+uint64_t mmio_r64(uint64_t addr);
+void mmio_w64(uint64_t addr, uint64_t v);
+static uint64_t rd_mem64(uint64_t off) {
+    return *(uint64_t *)(M + off);
+}
+static void usb_hid_requeue(void) {
+    uint32_t slot = rd32(0x3088);
+    uint32_t dci = rd32(0x308C);
+    uint32_t idx = rd32(0x30AC);
+    uint32_t cycle = rd32(0x30B0);
+    uint64_t ring = 0x1480000ull + ((uint64_t)slot * 32ull + dci) * 256ull;
+    uint64_t trb;
+    if (!slot || !dci) return;
+    if (idx == 15) {
+        trb = ring + 240;
+        mmio_w32(trb, (uint32_t)ring);
+        mmio_w32(trb + 4, 0);
+        mmio_w32(trb + 8, 0);
+        mmio_w32(trb + 12, 6144 + 2 + cycle);
+        idx = 0;
+        cycle ^= 1u;
+    }
+    trb = ring + (uint64_t)idx * 16ull;
+    mmio_w32(trb, 0x1451000);
+    mmio_w32(trb + 4, 0);
+    mmio_w32(trb + 8, 8);
+    mmio_w32(trb + 12, 1024 + 32 + cycle);
+    mmio_w32(rd_mem64(0x3094) + (uint64_t)slot * 4ull, dci);
+    wr32(0x30AC, idx + 1);
+    wr32(0x30B0, cycle);
+}
+static void usb_hid_poll(void) {
+    uint32_t evt_i, cycle, n;
+    uint64_t rt;
+    if (rd32(0x3090) != 1) return;
+    rt = rd_mem64(0x309C);
+    evt_i = rd32(0x30A4);
+    cycle = rd32(0x30A8);
+    for (n = 0; n < 16; n++) {
+        uint64_t trb = 0x1442000ull + (uint64_t)evt_i * 16ull;
+        uint32_t ctrl = mmio_r32(trb + 12);
+        uint32_t typ, slot, dci;
+        if ((ctrl & 1u) != cycle) break;
+        typ = (ctrl >> 10) & 63u;
+        slot = ctrl >> 24;
+        dci = (ctrl >> 16) & 31u;
+        evt_i++;
+        if (evt_i == 16) {
+            evt_i = 0;
+            cycle ^= 1u;
+        }
+        mmio_w64(rt + 56, 0x1442000ull + (uint64_t)evt_i * 16ull + 8ull);
+        wr32(0x30A4, evt_i);
+        wr32(0x30A8, cycle);
+        if (typ == 32 && slot == rd32(0x3088) && dci == rd32(0x308C)) usb_hid_requeue();
+    }
+}
+static int usb_hid_get(void) {
+    static uint8_t prev;
+    uint8_t *rep;
+    uint8_t key, mods;
+    char c;
+    usb_hid_poll();
+    if (!rd32(0x3088)) return -1;
+    rep = (uint8_t *)(uintptr_t)0x1451000ull;
+    key = rep[2];
+    mods = rep[0];
+    if (!key || key == prev) {
+        prev = key;
+        return -1;
+    }
+    prev = key;
+    c = 0;
+    if (key >= 4 && key <= 29) c = (char)('a' + key - 4);
+    else if (key >= 30 && key <= 38) c = (char)('1' + key - 30);
+    else if (key == 39) c = '0';
+    else if (key == 40) c = '\n';
+    else if (key == 42) c = 8;
+    else if (key == 44) c = ' ';
+    if (c >= 'a' && c <= 'z' && (mods & 0x22)) c = (char)(c - 32);
+    return c ? (unsigned char)c : -1;
+}
 static int read_byte(void) {
     for (;;) {
+        int k;
         time_refresh();
         if (inb(0x3FD) & 1) {
             int c = inb(0x3F8);
@@ -1013,10 +1136,28 @@ static int read_byte(void) {
             serial_putc((char)c);
             return c;
         }
-        if (inb(0x64) & 1) {
-            uint8_t sc = inb(0x60);
-            char c = keymap(sc);
-            if (c) return (unsigned char)c;
+        k = cpu_kbd_get();
+        if (k >= 0) {
+            serial_putc((char)k);
+            return k;
+        }
+        {
+            uint8_t st = inb(0x64);
+            if (st & 1) {
+                uint8_t sc = inb(0x60);
+                if ((st & 0x20) == 0) {
+                    char c = keymap(sc);
+                    if (c) {
+                        serial_putc(c);
+                        return (unsigned char)c;
+                    }
+                }
+            }
+        }
+        k = usb_hid_get();
+        if (k >= 0) {
+            serial_putc((char)k);
+            return k;
         }
     }
 }
@@ -1095,9 +1236,11 @@ static uint64_t sys_open(const char *path, uint64_t flags) {
         else return (uint64_t)-1;
     }
     if (node < 0) return (uint64_t)-1;
-    if (g_user != 0 && fs[node].owner != g_user) {
-        if ((flags & 64) || (flags & 512) || (flags & 2)) return (uint64_t)-1;
-        if ((fs[node].perm & 4u) == 0) return (uint64_t)-1;
+    if (g_user != 0) {
+        uint32_t need = 4u;
+        if ((flags & 64) || (flags & 512) || (flags & 2) || (flags & 1)) need = 2u;
+        if (fs[node].owner == g_user) need <<= 6;
+        if ((fs[node].perm & need) == 0) return (uint64_t)-1;
     }
     dir = fs[node].dir;
     if (!dir && fs_ensure_data(node) != 0) return (uint64_t)-1;
@@ -1139,7 +1282,10 @@ static uint64_t sys_write(uint64_t fd, const uint8_t *buf, uint64_t n) {
     if (fd >= 16 || !fds[fd].used || fds[fd].dir) return (uint64_t)-1;
     if (fs_ensure_data(fds[fd].node) != 0) return (uint64_t)-1;
     FsNode *nd = &fs[fds[fd].node];
-    if (g_user != 0 && nd->owner != g_user) return (uint64_t)-1;
+    if (g_user != 0) {
+        uint32_t need = nd->owner == g_user ? 0200u : 2u;
+        if ((nd->perm & need) == 0) return (uint64_t)-1;
+    }
     nd->loaded = 1;
     if (fds[fd].pos + n > FS_CAP) n = FS_CAP - fds[fd].pos;
     kmemcpy(nd->data + fds[fd].pos, buf, (size_t)n);
@@ -1193,8 +1339,13 @@ static uint64_t sys_getdents(uint64_t fd, uint8_t *buf, uint64_t cap) {
 static void os_boot(void);
 #define SAVE_CODE 0x1000000ull
 #define SAVE_MEM  0x1100000ull
-#define SAVE_CODE_N 0x40000u
+#define SAVE_CODE_N 0x100000u
+#define PAYLOAD_PARK 0x2000000ull
+#define PAYLOAD_MAX  0x400000u
 static int g_nest;
+static uint32_t g_code_bytes;
+static uint32_t g_save_bytes;
+static uint64_t g_exit_status;
 uint64_t g_child_rc;
 int g_resume_parent;
 uint64_t cur_regs[16];
@@ -1244,11 +1395,13 @@ static int load_wave_file(const char *path, uint32_t *entry_out) {
     payload = sz - 16;
     if (payload == 0 || payload > SAVE_CODE_N) return -1;
     kmemcpy((void *)(uintptr_t)CODE_BASE, f + 16, payload);
+    g_code_bytes = payload;
     *entry_out = (uint32_t)(entry - 16);
     return 0;
 }
 static void nest_restore(void) {
-    kmemcpy((void *)(uintptr_t)CODE_BASE, (const void *)(uintptr_t)SAVE_CODE, SAVE_CODE_N);
+    kmemcpy((void *)(uintptr_t)CODE_BASE, (const void *)(uintptr_t)SAVE_CODE, g_save_bytes);
+    g_code_bytes = g_save_bytes;
     kmemcpy(M, (const void *)(uintptr_t)SAVE_MEM, MEM_SIZE);
     kmemcpy(fds, saved_fds, sizeof(fds));
     kstrcpy(cwd, saved_cwd);
@@ -1264,9 +1417,18 @@ static uint64_t sys_exec(uint64_t pathp, uint64_t argvp) {
     copy_user_str(exec_a0, pathp, sizeof(exec_a0));
     exec_a1[0] = exec_a2[0] = exec_a3[0] = 0;
     if (argv) {
-        if (argv[1]) { copy_user_str(exec_a1, argv[1], sizeof(exec_a1)); argc = 2; }
-        if (argv[2]) { copy_user_str(exec_a2, argv[2], sizeof(exec_a2)); argc = 3; }
-        if (argv[3]) { copy_user_str(exec_a3, argv[3], sizeof(exec_a3)); argc = 4; }
+        if (argv[1]) {
+            copy_user_str(exec_a1, argv[1], sizeof(exec_a1));
+            argc = 2;
+            if (argv[2]) {
+                copy_user_str(exec_a2, argv[2], sizeof(exec_a2));
+                argc = 3;
+                if (argv[3]) {
+                    copy_user_str(exec_a3, argv[3], sizeof(exec_a3));
+                    argc = 4;
+                }
+            }
+        }
     }
     if (has_wave0(exec_a0)) {
         load = "/wavec.wave";
@@ -1280,14 +1442,17 @@ static uint64_t sys_exec(uint64_t pathp, uint64_t argvp) {
     } else if (ends_wave(exec_a0)) {
         load = exec_a0;
     }
-    if (g_nest) return (uint64_t)-1;
-    kmemcpy(parent_regs, cur_regs, sizeof(parent_regs));
-    kmemcpy((void *)(uintptr_t)SAVE_CODE, (const void *)(uintptr_t)CODE_BASE, SAVE_CODE_N);
-    kmemcpy((void *)(uintptr_t)SAVE_MEM, M, MEM_SIZE);
-    kmemcpy(saved_fds, fds, sizeof(fds));
-    kstrcpy(saved_cwd, cwd);
+    if (!g_nest) {
+        kmemcpy(parent_regs, cur_regs, sizeof(parent_regs));
+        g_save_bytes = g_code_bytes ? g_code_bytes : SAVE_CODE_N;
+        if (g_save_bytes > SAVE_CODE_N) g_save_bytes = SAVE_CODE_N;
+        kmemcpy((void *)(uintptr_t)SAVE_CODE, (const void *)(uintptr_t)CODE_BASE, g_save_bytes);
+        kmemcpy((void *)(uintptr_t)SAVE_MEM, M, MEM_SIZE);
+        kmemcpy(saved_fds, fds, sizeof(fds));
+        kstrcpy(saved_cwd, cwd);
+    }
     if (load_wave_file(load, &entry) != 0) {
-        kmemcpy((void *)(uintptr_t)CODE_BASE, (const void *)(uintptr_t)SAVE_CODE, SAVE_CODE_N);
+        kmemcpy((void *)(uintptr_t)CODE_BASE, (const void *)(uintptr_t)SAVE_CODE, g_save_bytes);
         return (uint64_t)-1;
     }
     os_boot();
@@ -1329,19 +1494,46 @@ uint64_t syscall_dispatch(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
             fds[a].used = 0;
         }
         return 0;
-    case 4: return 0;
+    case 4: {
+        int node = fs_find((const char *)(uintptr_t)a);
+        uint8_t *st = (uint8_t *)(uintptr_t)b;
+        if (node < 0 || !st) return (uint64_t)-1;
+        kmemset(st, 0, 144);
+        *(uint32_t *)(st + 24) = fs[node].perm | (fs[node].dir ? 0040000u : 0100000u);
+        *(uint32_t *)(st + 28) = fs[node].owner;
+        *(uint64_t *)(st + 48) = fs[node].size;
+        return 0;
+    }
     case 8:
         if (a >= 3 && a < 16 && fds[a].used) {
-            fds[a].pos = (uint32_t)b;
-            return b;
+            int64_t pos = (int64_t)(int32_t)b;
+            uint32_t size = fs[fds[a].node].size;
+            if (c == 1) pos += (int64_t)fds[a].pos;
+            else if (c == 2) pos += (int64_t)size;
+            else if (c != 0) return (uint64_t)-1;
+            if (pos < 0) return (uint64_t)-1;
+            fds[a].pos = (uint32_t)pos;
+            return (uint64_t)pos;
         }
         return (uint64_t)-1;
     case 39: return g_nest ? 2 : 1;
-    case 57: return 2;
+    case 57: {
+        if (g_nest) return (uint64_t)-1;
+        kmemcpy(parent_regs, cur_regs, sizeof(parent_regs));
+        g_save_bytes = g_code_bytes ? g_code_bytes : SAVE_CODE_N;
+        if (g_save_bytes > SAVE_CODE_N) g_save_bytes = SAVE_CODE_N;
+        kmemcpy((void *)(uintptr_t)SAVE_CODE, (const void *)(uintptr_t)CODE_BASE, g_save_bytes);
+        kmemcpy((void *)(uintptr_t)SAVE_MEM, M, MEM_SIZE);
+        kmemcpy(saved_fds, fds, sizeof(fds));
+        kstrcpy(saved_cwd, cwd);
+        g_nest = 1;
+        return 0;
+    }
     case 59: return sys_exec(a, b);
     case 60:
         if (g_nest) {
-            g_child_rc = a;
+            g_exit_status = a;
+            g_child_rc = 2;
             nest_restore();
             return a;
         }
@@ -1350,7 +1542,7 @@ uint64_t syscall_dispatch(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
         for (;;) __asm__ volatile("hlt");
     case 61: {
         uint32_t *st = (uint32_t *)(uintptr_t)b;
-        if (st) *st = (uint32_t)((g_child_rc & 255u) << 8);
+        if (st) *st = (uint32_t)((g_exit_status & 255u) << 8);
         return 2;
     }
     case 79: {
@@ -1398,10 +1590,14 @@ uint64_t syscall_dispatch(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     case 90: {
         int n = 0;
         for (int i = 0; i < FS_MAX; i++) if (fs[i].used && (fs[i].flags & FL_PENDING) && !(fs[i].flags & FL_PRESERVE)) {
+            if (g_user != 0 && fs[i].owner != g_user) continue;
+            vol_free_extent(fs[i].extent_lba, fs[i].extent_secs);
             fs[i].used = 0;
             fs[i].size = 0;
             fs[i].loaded = 0;
             fs[i].flags = 0;
+            fs[i].extent_lba = 0;
+            fs[i].extent_secs = 0;
             fs_dirty(i);
             n++;
         }
@@ -1440,8 +1636,8 @@ uint64_t syscall_dispatch(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
             pci_write((uint8_t)(b >> 16), (uint8_t)(b >> 8), (uint8_t)b, (uint8_t)c, (uint32_t)(c >> 8));
             return 0;
         }
-        if (op == 2) return *(volatile uint8_t *)(uintptr_t)b;
-        if (op == 3) { *(volatile uint8_t *)(uintptr_t)b = (uint8_t)c; return 0; }
+        if (op == 2) return mmio_r8(b);
+        if (op == 3) { mmio_w8(b, (uint8_t)c); return 0; }
         if (op == 4) return mmio_r32(b);
         if (op == 5) { mmio_w32(b, (uint32_t)c); return 0; }
         if (op == 6) return mmio_r64(b);
@@ -1617,12 +1813,13 @@ static void tsc_calibrate(void) {
     if (t1 > t0) g_tsc_hz = (t1 - t0) * 100ull;
     if (g_tsc_hz < 1000000ull) g_tsc_hz = 2000000000ull;
 }
-uint32_t mmio_r32(uint64_t addr) { return *(volatile uint32_t *)(uintptr_t)addr; }
-void mmio_w32(uint64_t addr, uint32_t v) { *(volatile uint32_t *)(uintptr_t)addr = v; }
-uint8_t mmio_r8(uint64_t addr) { return *(volatile uint8_t *)(uintptr_t)addr; }
-void mmio_w8(uint64_t addr, uint8_t v) { *(volatile uint8_t *)(uintptr_t)addr = v; }
-uint64_t mmio_r64(uint64_t addr) { return *(volatile uint64_t *)(uintptr_t)addr; }
-void mmio_w64(uint64_t addr, uint64_t v) { *(volatile uint64_t *)(uintptr_t)addr = v; }
+void mmu_map(uint64_t phys, uint64_t len);
+uint32_t mmio_r32(uint64_t addr) { mmu_map(addr, 4); return *(volatile uint32_t *)(uintptr_t)addr; }
+void mmio_w32(uint64_t addr, uint32_t v) { mmu_map(addr, 4); *(volatile uint32_t *)(uintptr_t)addr = v; }
+uint8_t mmio_r8(uint64_t addr) { mmu_map(addr, 1); return *(volatile uint8_t *)(uintptr_t)addr; }
+void mmio_w8(uint64_t addr, uint8_t v) { mmu_map(addr, 1); *(volatile uint8_t *)(uintptr_t)addr = v; }
+uint64_t mmio_r64(uint64_t addr) { mmu_map(addr, 8); return *(volatile uint64_t *)(uintptr_t)addr; }
+void mmio_w64(uint64_t addr, uint64_t v) { mmu_map(addr, 8); *(volatile uint64_t *)(uintptr_t)addr = v; }
 void dev_scan(void);
 int blk_probe(void);
 int blk_rw(uint32_t lba, int write, uint8_t *buf);
@@ -1664,10 +1861,14 @@ static void hw_bind(void) {
                 mmio = bar & ~0xFull;
                 if (mmio) wr32(0x3044, mmio_r32(mmio) ? 1u : 1u);
             }
-            if (((cls >> 24) & 0xFFu) == 0x0C && ((cls >> 16) & 0xFFu) == 0x03) {
+            if (((cls >> 24) & 0xFFu) == 0x0C && ((cls >> 16) & 0xFFu) == 0x03 &&
+                ((cls >> 8) & 0xFFu) == 0x30) {
                 bar = pci_read((uint8_t)bus, (uint8_t)slot, 0, 0x10);
-                mmio = bar & ~0xFull;
-                if (mmio) wr32(0x3048, (uint32_t)mmio_r8(mmio));
+                if ((bar & 1u) == 0) {
+                    mmio = bar & ~0xFull;
+                    if ((bar & 6u) == 4u) mmio |= (uint64_t)pci_read((uint8_t)bus, (uint8_t)slot, 0, 0x14) << 32;
+                    if (mmio) wr32(0x3048, (uint32_t)mmio_r8(mmio));
+                }
             }
             if (((cls >> 24) & 0xFFu) == 0x02) {
                 bar = pci_read((uint8_t)bus, (uint8_t)slot, 0, 0x10);
@@ -1717,6 +1918,8 @@ static void hw_probe(void) {
     serial_write("\r\n", 2);
 }
 
+void cpu_init(void);
+void mmu_init(void);
 void kmain(void) {
     uint32_t wave_bytes;
     tsc_calibrate();
@@ -1725,10 +1928,13 @@ void kmain(void) {
     serial_write("TSC ", 4);
     serial_hex16((uint32_t)(g_tsc_hz >> 16));
     serial_write("\r\n", 2);
-    /* Stage2 parks the Wave payload at 0x30000. Copy after BSS clear. */
+    mmu_init();
+    cpu_init();
+    /* Stage2 parks the Wave payload at 0x2000000. Copy after BSS clear. */
     wave_bytes = *(uint32_t *)(uintptr_t)0x8020;
-    if (wave_bytes > 0 && wave_bytes < 0x1F0000u) {
-        kmemcpy((void *)(uintptr_t)CODE_BASE, (const void *)(uintptr_t)0x30000, wave_bytes);
+    if (wave_bytes > 0 && wave_bytes < PAYLOAD_MAX) {
+        kmemcpy((void *)(uintptr_t)CODE_BASE, (const void *)(uintptr_t)PAYLOAD_PARK, wave_bytes);
+        g_code_bytes = wave_bytes;
     }
     setup_syscall();
     os_boot();

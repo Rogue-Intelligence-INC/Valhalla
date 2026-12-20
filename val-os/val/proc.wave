@@ -4,6 +4,14 @@ fn vps_pid {
     -> syscall.getpid()
 }
 
+fn vps_host_wave {
+    -> "../../wave-stage0/wave"
+}
+
+fn vps_host_wave0 {
+    -> "../../wave-stage0/wave0.exe"
+}
+
 fn vps_run path {
     when platform.probe() == 3 {
         -> syscall.exec2("wave", path)
@@ -11,6 +19,7 @@ fn vps_run path {
     pid = syscall.fork()
     when pid < 0 { -> 1 }
     when pid == 0 {
+        syscall.exec2(vps_host_wave(), path)
         syscall.exec2("./wave", path)
         syscall.exit(127)
     }
@@ -24,6 +33,7 @@ fn vps_compile src dst {
     pid = syscall.fork()
     when pid < 0 { -> 1 }
     when pid == 0 {
+        syscall.exec4(vps_host_wave0(), src, "-o", dst)
         syscall.exec4("./wave0", src, "-o", dst)
         syscall.exit(127)
     }

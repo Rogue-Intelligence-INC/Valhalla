@@ -124,6 +124,7 @@ fn do_help {
     out "help ls cd pwd cat mkdir rm cp mv echo\n"
     out "uname ps top free fate mode gpu boot probe time pid run compile store clear exit\n"
     out "preserve gc organize net ping audio usb disk hw drivers\n"
+    out "dns tcp udp desktop\n"
 }
 
 fn do_ls {
@@ -300,6 +301,46 @@ fn do_usb {
         -> 0
     }
     out "usb needs bare Val\n"
+}
+
+fn do_dns {
+    when first_arg() >= line_n {
+        out "dns needs a name\n"
+        -> 0
+    }
+    copy_from(first_arg(), arg)
+    when platform.probe() == 3 {
+        out val_net_dns(arg)
+        -> 0
+    }
+    out "dns needs bare Val\n"
+}
+
+fn do_udp {
+    when platform.probe() == 3 {
+        net_pay[0] = 86
+        net_pay[1] = 65
+        net_pay[2] = 76
+        out val_net_udp(val_net_gw(), 40001, 7, 3)
+        -> 0
+    }
+    out "udp needs bare Val\n"
+}
+
+fn do_tcp {
+    when platform.probe() == 3 {
+        out val_net_tcp_connect(val_net_gw(), 7)
+        -> 0
+    }
+    out "tcp needs bare Val\n"
+}
+
+fn do_desktop {
+    when platform.probe() == 3 {
+        val_desktop()
+        -> 0
+    }
+    out "desktop needs bare Val\n"
 }
 
 fn do_disk {
@@ -488,6 +529,22 @@ fn dispatch {
         do_disk()
         -> 0
     }
+    when cmd_is("dns") {
+        do_dns()
+        -> 0
+    }
+    when cmd_is("udp") {
+        do_udp()
+        -> 0
+    }
+    when cmd_is("tcp") {
+        do_tcp()
+        -> 0
+    }
+    when cmd_is("desktop") {
+        do_desktop()
+        -> 0
+    }
     when cmd_is("hw") {
         do_hw()
         -> 0
@@ -540,7 +597,7 @@ fn val_shell_args {
 fn val_shell {
     out "Welcome to Val-OS Fate Shell\n"
     loop {
-        emit "val@val-os$ "
+        emit "val-os# "
         alive = read_line()
         dispatch()
         val_adapt()

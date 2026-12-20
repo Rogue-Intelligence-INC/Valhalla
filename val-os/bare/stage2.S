@@ -32,6 +32,7 @@ stage2_entry:
     call    print_both
     call    vbe_setup
     call    enable_a20
+    call    setup_unreal
 
     movl    0x800C, %eax
     movl    %eax, tmp_lba
@@ -42,14 +43,36 @@ stage2_entry:
     call    read_lba_hi
     jc      disk_fail
 
+    /* Wave payload is bounced through 0x10000 and parked at 0x2000000. */
     movl    0x8018, %eax
     movl    %eax, tmp_lba
     movl    0x801C, %ecx
-    movw    $0x3000, %ax
+    movl    $0x2000000, park_dst
+pay_loop:
+    cmpw    $0, %cx
+    je      pay_done
+    movw    %cx, %ax
+    cmpw    $32, %ax
+    jbe     pay_nset
+    movw    $32, %ax
+pay_nset:
+    movw    %ax, pay_cnt
+    movw    $0x1000, %ax
     movw    %ax, %es
     xorw    %bx, %bx
+    pushw   %cx
+    movw    pay_cnt, %cx
     call    read_lba_hi
+    popw    %cx
     jc      disk_fail
+    call    setup_unreal
+    call    copy_park
+    movw    pay_cnt, %ax
+    subw    %ax, %cx
+    jmp     pay_loop
+pay_done:
+    xorw    %ax, %ax
+    movw    %ax, %es
 
     xorw    %ax, %ax
     movw    %ax, %es
@@ -121,6 +144,49 @@ read_hi_ok:
     ret
 read_hi_fail:
     stc
+    popw    %cx
+    ret
+
+setup_unreal:
+    cli
+    lgdt    gdt_desc
+    movl    %cr0, %eax
+    orl     $1, %eax
+    movl    %eax, %cr0
+    movw    $0x10, %ax
+    movw    %ax, %fs
+    movw    %ax, %gs
+    movl    %cr0, %eax
+    andl    $0xFFFFFFFE, %eax
+    movl    %eax, %cr0
+    ljmp    $0x0000, $unreal_ok
+unreal_ok:
+    xorw    %ax, %ax
+    movw    %ax, %ds
+    movw    %ax, %es
+    movw    %ax, %ss
+    sti
+    ret
+
+copy_park:
+    pushw   %cx
+    pushw   %si
+    movzwl  pay_cnt, %ecx
+    shll    $9, %ecx
+    movl    $0x10000, %esi
+    movl    park_dst, %edi
+copy_park_loop:
+    testl   %ecx, %ecx
+    jz      copy_park_done
+    movb    %fs:(%esi), %al
+    movb    %al, %fs:(%edi)
+    incl    %esi
+    incl    %edi
+    decl    %ecx
+    jmp     copy_park_loop
+copy_park_done:
+    movl    %edi, park_dst
+    popw    %si
     popw    %cx
     ret
 
@@ -212,6 +278,8 @@ serial_putc16:
 drive_off = 0x1C0
 drive_guess:.byte 0x80
 tmp_lba:    .long 0
+park_dst:   .long 0
+pay_cnt:    .word 0
 msg16s:     .asciz "Val boot 16\r\n"
 msg_s2:     .asciz "Val stage2\r\n"
 msg_vbe:    .asciz "VBE ready\r\n"
@@ -239,8 +307,7 @@ pm_entry:
     movw    %ax, %ds
     movw    %ax, %es
     movw    %ax, %ss
-    /* Wave payload is parked at 0x30000. Page tables and the 32-bit stack
-       sit above the payload and below VGA memory at 0xA0000. */
+    /* Payload is parked at 0x2000000. Page tables stay at 0x90000. */
     movl    $0x9F000, %esp
 
     movw    $0x3F9, %dx
@@ -348,7 +415,7 @@ lm_entry:
     rep movsb
 
     movl    0x8020, %ecx
-    movq    $0x30000, %rsi
+    movq    $0x2000000, %rsi
     movq    $0x401000, %rdi
     rep movsb
 
