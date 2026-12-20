@@ -1,6 +1,6 @@
 # Val-OS
 
-Val-OS 是自己的操作系统，用 Wave 编写。它不是 Linux。宿主使用 VALVOL2 卷；裸机由 BIOS 引导到空白虚拟机。入口是命令行登录和 shell，也可以进入 Wave 桌面。
+Val-OS 是自己的操作系统，用 Wave 编写。它不是 Linux。宿主使用 VALVOL2 卷；裸机由 BIOS 引导到空白虚拟机。入口是命令行登录和 shell，也可以进入 Wave 桌面。默认实施路线见 [`docs/ROUTE.md`](docs/ROUTE.md)：改 Wave 系统，编译镜像，再在 QEMU 里跑 `check.ps1`。
 
 Wave 语言与编译器在 [wave-stage0](https://github.com/Rogue-Intelligence-INC/wave-stage0)。本目录保存当前可运行的 Val OS。更早的 v5 说明留在 [`docs/README_legacy_v5.md`](docs/README_legacy_v5.md)。
 
@@ -20,8 +20,12 @@ val-os/
 │   ├── usb.wave         xHCI、HID、大容量存储
 │   ├── audio.wave       AC97 提示音
 │   ├── disk.wave        AHCI、NVMe 扇区读写
+│   ├── desk.wave        Wave 桌面
 │   └── shell.wave       命令行
 ├── bare/                BIOS 引导、stage2、机器内核、镜像打包
+│   ├── cpu.c            IDT、PIC、PIT、PS/2
+│   ├── irq.S            中断入口
+│   └── mmu.c            页分配与高位 MMIO
 ├── gates/hello.wave     卷上的示例程序
 ├── wavec.wave           卷上的自举编译器
 ├── gpu.h / gpu_drv.h / gpu_rule.h
@@ -37,6 +41,7 @@ C 只保留 BIOS 引导、启动盘 VALVOL2 读写，以及 `syscall.hw` 的 PCI
 
 ```
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1
 ```
 
 也可以手工编译：

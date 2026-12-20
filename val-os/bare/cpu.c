@@ -150,6 +150,17 @@ static void ps2_init(void) {
     outb(0x64, 0xAE);
     ps2_wait();
     outb(0x64, 0xA8);
+    ps2_wait();
+    outb(0x64, 0xD4);
+    ps2_wait();
+    outb(0x60, 0xF4);
+    for (i = 0; i < 100000; i++) {
+        uint8_t st = inb(0x64);
+        if (st & 1) {
+            (void)inb(0x60);
+            if (st & 0x20) break;
+        }
+    }
 }
 
 static char keymap(uint8_t sc, int shift) {
@@ -169,12 +180,75 @@ static char keymap(uint8_t sc, int shift) {
     return shift ? maps[sc] : map[sc];
 }
 
+void input_tick(void);
+static void kbd_push(uint8_t c);
+static void mouse_byte(uint8_t b) {
+    int dx, dy;
+    if (mouse_n == 0 && (b & 8) == 0) return;
+    mouse_pkt[mouse_n++] = b;
+    if (mouse_n < 3) return;
+    mouse_n = 0;
+    dx = mouse_pkt[1];
+    dy = mouse_pkt[2];
+    if (mouse_pkt[0] & 0x10) dx -= 256;
+    if (mouse_pkt[0] & 0x20) dy -= 256;
+    mouse_x += dx;
+    mouse_y -= dy;
+    if (mouse_x < 0) mouse_x = 0;
+    if (mouse_y < 0) mouse_y = 0;
+    if (mouse_x > 1023) mouse_x = 1023;
+    if (mouse_y > 767) mouse_y = 767;
+    *(volatile uint32_t *)(uintptr_t)0x602010 = (uint32_t)mouse_x;
+    *(volatile uint32_t *)(uintptr_t)0x602014 = (uint32_t)mouse_y;
+    *(volatile uint32_t *)(uintptr_t)0x602018 = (uint32_t)(mouse_pkt[0] & 7);
+}
+
+static void ps2_irq(void) {
+    uint8_t st = inb(0x64);
+    uint8_t b;
+    if ((st & 1) == 0) return;
+    b = inb(0x60);
+    if (st & 0x20) {
+        mouse_byte(b);
+        return;
+    }
+    if (b == 0x2A || b == 0x36) g_shift = 1;
+    else if (b == 0xAA || b == 0xB6) g_shift = 0;
+    else if ((b & 0x80) == 0) {
+        char c = keymap(b, g_shift);
+        if (c) kbd_push((uint8_t)c);
+    }
+}
+
+static void desk_mbox_fill(void) {
+    volatile uint32_t *box = (volatile uint32_t *)(uintptr_t)0x6030C4;
+    if (*(volatile uint32_t *)(uintptr_t)0x6030C8 == 0) return;
+    if (*box) return;
+    if (kbd_r == kbd_w) return;
+    *box = kbd_q[kbd_r];
+    kbd_r = (kbd_r + 1u) % KBD_Q;
+}
+
 static void kbd_push(uint8_t c) {
-    uint32_t n = (kbd_w + 1u) % KBD_Q;
+    uint32_t n;
+    volatile uint32_t *box = (volatile uint32_t *)(uintptr_t)0x6030C4;
+    if (*(volatile uint32_t *)(uintptr_t)0x6030C8) {
+        desk_mbox_fill();
+        if (*box == 0) {
+            *box = c;
+            return;
+        }
+    } else {
+        *box = c;
+    }
+    n = (kbd_w + 1u) % KBD_Q;
     if (n == kbd_r) return;
     kbd_q[kbd_w] = c;
     kbd_w = n;
 }
+
+void cpu_kbd_push(uint8_t c) { kbd_push(c); }
+void cpu_desk_pump(void) { desk_mbox_fill(); }
 
 int cpu_kbd_get(void) {
     uint8_t c;
@@ -200,40 +274,12 @@ void irq_dispatch(uint64_t vec, uint64_t err, uint64_t *frame) {
         serial_write("\n", 1);
         for (;;) __asm__ volatile("cli; hlt");
     }
-    if (vec == 32) g_ticks++;
-    if (vec == 33) {
-        uint8_t st = inb(0x64);
-        uint8_t sc = inb(0x60);
-        if ((st & 0x20) == 0) {
-            if (sc == 0x2A || sc == 0x36) g_shift = 1;
-            else if (sc == 0xAA || sc == 0xB6) g_shift = 0;
-            else if ((sc & 0x80) == 0) {
-                char c = keymap(sc, g_shift);
-                if (c) kbd_push((uint8_t)c);
-            }
-        }
+    if (vec == 32) {
+        g_ticks++;
+        input_tick();
+        desk_mbox_fill();
     }
-    if (vec == 44) {
-        uint8_t b = inb(0x60);
-        int dx, dy;
-        mouse_pkt[mouse_n++] = b;
-        if (mouse_n >= 3) {
-            mouse_n = 0;
-            dx = mouse_pkt[1];
-            dy = mouse_pkt[2];
-            if (mouse_pkt[0] & 0x10) dx -= 256;
-            if (mouse_pkt[0] & 0x20) dy -= 256;
-            mouse_x += dx;
-            mouse_y -= dy;
-            if (mouse_x < 0) mouse_x = 0;
-            if (mouse_y < 0) mouse_y = 0;
-            if (mouse_x > 1023) mouse_x = 1023;
-            if (mouse_y > 767) mouse_y = 767;
-            *(volatile uint32_t *)(uintptr_t)0x602010 = (uint32_t)mouse_x;
-            *(volatile uint32_t *)(uintptr_t)0x602014 = (uint32_t)mouse_y;
-            *(volatile uint32_t *)(uintptr_t)0x602018 = (uint32_t)(mouse_pkt[0] & 7);
-        }
-    }
+    if (vec == 33 || vec == 44) ps2_irq();
     if (vec >= 40) outb(0xA0, 0x20);
     if (vec >= 32) outb(0x20, 0x20);
 }

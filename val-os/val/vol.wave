@@ -18,6 +18,7 @@ vol_heap = 0
 vol_next = 1
 vol_user = 1
 vol_nfd = 0
+vol_nodes = 256
 
 fn vol_u32 off {
     -> peek(vol_ct + off) + peek(vol_ct + off + 1) * 256 + peek(vol_ct + off + 2) * 65536 + peek(vol_ct + off + 3) * 16777216
@@ -176,7 +177,7 @@ fn vol_save_super {
     poke(vol_sec + 6, 48)
     poke(vol_sec + 7, 50)
     vol_su32(8, 2)
-    vol_su32(12, 256)
+    vol_su32(12, vol_nodes)
     vol_su32(16, 256)
     vol_su32(20, vol_heap)
     vol_su32(24, vol_next)
@@ -194,7 +195,7 @@ fn vol_find path {
     vol_norm(path, vol_path)
     i = 0
     loop {
-        when i >= 256 { -> 0 - 1 }
+        when i >= vol_nodes { -> 0 - 1 }
         vol_load_ct(i)
         when vol_live() {
             vol_copy(vol_ct + 128, vol_tmp, 96)
@@ -208,7 +209,7 @@ fn vol_find path {
 fn vol_alloc {
     i = 0
     loop {
-        when i >= 256 { -> 0 - 1 }
+        when i >= vol_nodes { -> 0 - 1 }
         vol_load_ct(i)
         when vol_u32(0) == 0 { -> i }
         i = i + 1
@@ -291,6 +292,7 @@ fn vol_format {
         vol_wr(n * 512, 512)
         n = n + 1
     }
+    vol_nodes = 256
     vol_heap = 129
     vol_next = 1
     vol_save_super()
@@ -416,7 +418,14 @@ fn vol_boot {
     fresh = 0
     when vol_fd < 0 { fresh = 1 }
     when vol_fd >= 0 {
-        when vol_magic_ok() == 0 { fresh = 1 }
+            when vol_magic_ok() == 0 { fresh = 1 }
+        when fresh == 0 {
+            vol_rd(0, 512)
+            n = peek(vol_sec + 12) + peek(vol_sec + 13) * 256 + peek(vol_sec + 14) * 65536 + peek(vol_sec + 15) * 16777216
+            when n != 128 {
+                when n != 256 { fresh = 1 }
+            }
+        }
     }
     when fresh {
         when vol_fd >= 0 { syscall.close(vol_fd) }
@@ -440,9 +449,15 @@ fn vol_boot {
         poke(vol_tmp, 0)
     } otherwise {
         vol_rd(0, 512)
+        vol_nodes = peek(vol_sec + 12) + peek(vol_sec + 13) * 256 + peek(vol_sec + 14) * 65536 + peek(vol_sec + 15) * 16777216
         vol_heap = peek(vol_sec + 20) + peek(vol_sec + 21) * 256 + peek(vol_sec + 22) * 65536 + peek(vol_sec + 23) * 16777216
         vol_next = peek(vol_sec + 24) + peek(vol_sec + 25) * 256 + peek(vol_sec + 26) * 65536 + peek(vol_sec + 27) * 16777216
-        when vol_heap < 129 { vol_heap = 129 }
+        when vol_nodes == 128 {
+            when vol_heap < 65 { vol_heap = 65 }
+        } otherwise {
+            vol_nodes = 256
+            when vol_heap < 129 { vol_heap = 129 }
+        }
         when vol_next < 1 { vol_next = 1 }
     }
     poke(vol_cwd, 47)
@@ -626,7 +641,7 @@ fn vol_list path dents cap {
     off = 0
     i = 0
     loop {
-        when i >= 256 { -> off }
+        when i >= vol_nodes { -> off }
         vol_load_ct(i)
         when vol_live() {
             vol_copy(vol_ct + 128, vol_path, 96)
@@ -668,7 +683,7 @@ fn vol_gc {
     n = 0
     i = 0
     loop {
-        when i >= 256 { -> n }
+        when i >= vol_nodes { -> n }
         vol_load_ct(i)
         when vol_u32(0) == 1 {
             when vol_u32(16) == 2 {
@@ -736,7 +751,7 @@ fn vol_organize {
     vol_boot()
     i = 0
     loop {
-        when i >= 256 { -> 0 }
+        when i >= vol_nodes { -> 0 }
         vol_load_ct(i)
         when vol_live() {
             vol_copy(vol_ct + 64, vol_name, 64)

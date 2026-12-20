@@ -46,15 +46,6 @@ static void serial_dec(uint32_t v) {
     while (n--) serial_write(&b[n], 1);
 }
 
-static inline void outb(uint16_t p, uint8_t v) {
-    __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(p));
-}
-static inline uint8_t inb(uint16_t p) {
-    uint8_t v;
-    __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(p));
-    return v;
-}
-
 static int wait_ms_flag32(uint64_t addr, uint32_t mask, uint32_t want, int spins) {
     int i;
     for (i = 0; i < spins; i++) {
@@ -163,27 +154,9 @@ static int bind_display(uint8_t bus, uint8_t slot, uint8_t func) {
     return rd32(0x1014) ? 2 : 1;
 }
 
-static int ps2_wait_in(void) {
-    int i;
-    for (i = 0; i < 100000; i++) if (inb(0x64) & 1u) return 0;
-    return -1;
-}
-static int ps2_wait_out(void) {
-    int i;
-    for (i = 0; i < 100000; i++) if ((inb(0x64) & 2u) == 0) return 0;
-    return -1;
-}
 static int bind_mouse(void) {
-    uint8_t ack;
-    if (ps2_wait_out() != 0) return 0;
-    outb(0x64, 0xA8);
-    if (ps2_wait_out() != 0) return 0;
-    outb(0x64, 0xD4);
-    if (ps2_wait_out() != 0) return 0;
-    outb(0x60, 0xF4);
-    if (ps2_wait_in() != 0) return 1;
-    ack = inb(0x60);
-    return ack == 0xFA ? 2 : 1;
+    /* Streaming is enabled in cpu.c before IRQ1/IRQ12 own port 0x60. */
+    return 2;
 }
 
 static void add_dev(uint32_t loc, uint32_t ids, uint32_t cls, uint32_t bar,

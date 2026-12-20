@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
 
     {
         uint8_t *vol = img + (size_t)data_lba * 512;
-        uint32_t heap = data_lba + 1 + 64;
+        uint32_t heap = data_lba + 1 + 128;
         uint32_t next_id = 1;
         int slot = 0;
         const char *seeds[][2] = {

@@ -9,7 +9,7 @@ fn vps_host_wave {
 }
 
 fn vps_host_wave0 {
-    -> "../../wave-stage0/wave0.exe"
+    -> "../../wave-stage0/wave0"
 }
 
 fn vps_run path {
@@ -34,6 +34,7 @@ fn vps_compile src dst {
     when pid < 0 { -> 1 }
     when pid == 0 {
         syscall.exec4(vps_host_wave0(), src, "-o", dst)
+        syscall.exec4("../../wave-stage0/wave0.exe", src, "-o", dst)
         syscall.exec4("./wave0", src, "-o", dst)
         syscall.exit(127)
     }

@@ -12,6 +12,12 @@ fn val_desk_mouse_b {
     -> peek32(8216)
 }
 
+fn val_desk_key {
+    k = peek32(12484)
+    when k != 0 { poke32(12484, 0) }
+    -> k
+}
+
 fn val_desk_paint {
     gl.clear 1056808
     gl.rect 0 0 1024 36 1714750
@@ -25,12 +31,23 @@ fn val_desk_paint {
 
 fn val_desktop {
     gl.init
+    poke32(12488, 1)
+    poke32(12484, 0)
     val_desk_paint()
     loop {
-        c = getchar()
-        when c == 113 { -> 0 }
-        when c == 27 { -> 0 }
+        c = val_desk_key()
+        when c == 113 {
+            poke32(12484, 0)
+            poke32(12488, 0)
+            -> 0
+        }
+        when c == 27 {
+            poke32(12484, 0)
+            poke32(12488, 0)
+            -> 0
+        }
         val_desk_paint()
     }
+    poke32(12488, 0)
     -> 0
 }

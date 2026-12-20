@@ -76,7 +76,12 @@ fn val_login {
         emit "Username: "
         when vuser_read(vuser_line) < 0 { -> 1 }
         emit "Password: "
-        when vuser_read(vuser_pass) < 0 { -> 1 }
+        when platform.probe() == 3 { poke32(12480, 0) }
+        when vuser_read(vuser_pass) < 0 {
+            when platform.probe() == 3 { poke32(12480, 1) }
+            -> 1
+        }
+        when platform.probe() == 3 { poke32(12480, 1) }
         uid = vuser_match()
         when uid >= 0 {
             val_uid = uid

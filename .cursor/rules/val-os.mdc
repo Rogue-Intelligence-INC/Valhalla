@@ -1,0 +1,15 @@
+---
+description: Val OS default route is Wave sources plus QEMU VM testing
+globs: val-os/**
+alwaysApply: false
+---
+
+# Val OS 默认实施路线
+
+Val OS 用 Wave 编写，并在 QEMU 虚拟机里验证。细节以 `val-os/docs/ROUTE.md` 为准。
+
+- 系统策略写在 `val-os/val/*.wave`。C/汇编只保留 BIOS 引导、stage2、IRQ、端口/MMIO 和启动盘 VALVOL2。
+- 修问题后在 `val-os` 运行 `.\build.ps1`，再用 `.\check.ps1` 做虚拟机回归。
+- 通过标准是串口出现登录和 `val-os#`，`uname`/`ls`/`dns`/`run /hello.wave`/`net`/`ping`/`desktop` 可用，且没有 `EXC`。
+- 不要把 Val OS 做成 Linux，不要用 Python 写系统，不要把 `archive/legacy/` 当现行代码。
+- 用户没有要求时不要提交或推送。

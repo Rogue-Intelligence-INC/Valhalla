@@ -318,6 +318,25 @@ fn net_dhcp_send n {
     -> net_eth(net_bcast, 0x0800, 28 + n)
 }
 
+fn net_dhcp_type n {
+    i = 282
+    loop {
+        when i >= n { -> 0 }
+        when net_frame[i] == 255 { -> 0 }
+        op = net_frame[i]
+        when op == 0 {
+            i = i + 1
+        } otherwise {
+            ln = net_frame[i + 1]
+            when op == 53 {
+                when ln >= 1 { -> net_frame[i + 2] }
+            }
+            i = i + 2 + ln
+        }
+    }
+    -> 0
+}
+
 fn net_dhcp {
     net_zero(net_pay, 300)
     net_pay[0] = 1
@@ -366,6 +385,7 @@ fn net_dhcp {
                         when net_frame[23] == 17 {
                             when net_frame[36] == 0 {
                                 when net_frame[37] == 68 {
+                                    when net_dhcp_type(n) == 2 {
                                     net_set_ip(net_ip4(net_frame, 58))
                                     net_set_gw(0x0A000202)
                                     net_set_mask(0xFFFFFF00)
@@ -413,7 +433,10 @@ fn net_dhcp {
                                     net_dhcp_send(250)
                                     start = bridge.ticks()
                                     loop {
-                                        when bridge.ticks() >= start + 2000 { -> 0 }
+                                        when bridge.ticks() >= start + 2000 {
+                                            net_set_ip(0)
+                                            -> 0 - 1
+                                        }
                                         n = net_recv()
                                         when n > 282 {
                                             when net_frame[12] == 8 {
@@ -421,8 +444,10 @@ fn net_dhcp {
                                                     when net_frame[23] == 17 {
                                                         when net_frame[36] == 0 {
                                                             when net_frame[37] == 68 {
-                                                                net_set_ip(net_ip4(net_frame, 58))
-                                                                -> 0
+                                                                when net_dhcp_type(n) == 5 {
+                                                                    net_set_ip(net_ip4(net_frame, 58))
+                                                                    -> 0
+                                                                }
                                                             }
                                                         }
                                                     }
@@ -431,6 +456,7 @@ fn net_dhcp {
                                         }
                                     }
                                     -> 0
+                                    }
                                 }
                             }
                         }
@@ -709,13 +735,25 @@ fn net_tcp_wait flags wait {
                         ihl = hw_and(net_frame[14], 15) * 4
                         tcp = 14 + ihl
                         when net_ip4(net_frame, 26) == net_tcp_ip() {
+                            when net_get16be(net_frame, tcp) == net_tcp_dport() {
                             when net_get16be(net_frame, tcp + 2) == net_tcp_sport() {
                                 got = net_frame[tcp + 13]
                                 when hw_and(got, flags) == flags {
                                     seq = net_frame[tcp + 4] * 16777216 + net_frame[tcp + 5] * 65536 + net_frame[tcp + 6] * 256 + net_frame[tcp + 7]
-                                    net_set_tcp_ack(seq + 1)
-                                    -> n
+                                    ack = net_frame[tcp + 8] * 16777216 + net_frame[tcp + 9] * 65536 + net_frame[tcp + 10] * 256 + net_frame[tcp + 11]
+                                    when ack == net_tcp_seq() + 1 {
+                                        doff = hw_shr(net_frame[tcp + 12], 4) * 4
+                                        ihl = hw_and(net_frame[14], 15) * 4
+                                        total = net_get16be(net_frame, 16)
+                                        plen = total - ihl - doff
+                                        when plen < 0 { plen = 0 }
+                                        when hw_and(got, 2) == 2 { plen = plen + 1 }
+                                        when hw_and(got, 1) == 1 { plen = plen + 1 }
+                                        net_set_tcp_ack(seq + plen)
+                                        -> n
+                                    }
                                 }
+                            }
                             }
                         }
                     }

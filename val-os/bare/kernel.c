@@ -634,6 +634,7 @@ int blk_rw(uint32_t lba, int write, uint8_t *buf);
 static uint32_t g_data_lba;
 static uint32_t g_data_secs;
 static uint32_t g_heap_lba;
+static uint32_t g_vol_nodes = FS_MAX;
 static uint32_t g_next_id = 1;
 static uint32_t g_user = 1;
 static uint8_t *vol_bounce = (uint8_t *)(uintptr_t)FS_BOUNCE;
@@ -723,7 +724,7 @@ static int cache_take(int node) {
             old = cache_owner[i];
             if (old >= 0 && !cache_busy(old)) { slot = i; break; }
         }
-        if (slot < 0) slot = 0;
+        if (slot < 0) return -1;
         old = cache_owner[slot];
         if (old >= 0) {
             if (fs[old].dirty && fs[old].loaded) {
@@ -731,10 +732,13 @@ static int cache_take(int node) {
                     fs[old].extent_secs = (fs[old].size + 4095u) / 4096u * VOL_EXTENT;
                     if (fs[old].extent_secs < VOL_EXTENT) fs[old].extent_secs = VOL_EXTENT;
                     fs[old].extent_lba = vol_alloc_extent(fs[old].extent_secs);
+                    if (!fs[old].extent_lba) return -1;
                 }
                 if (fs[old].extent_lba) {
                     uint32_t secs = (fs[old].size + 511u) / 512u;
-                    if (secs) disk_write(fs[old].extent_lba, secs, fs[old].data);
+                    if (secs && disk_write(fs[old].extent_lba, secs, fs[old].data) != 0) return -1;
+                } else if (fs[old].size) {
+                    return -1;
                 }
                 fs[old].dirty = 0;
             }
@@ -833,7 +837,7 @@ static void vol_free_extent(uint32_t lba, uint32_t secs) {
 static int fs_ensure_data(int i) {
     uint32_t secs;
     if (i < 0 || !fs[i].used || fs[i].dir || fs[i].loaded) return 0;
-    cache_take(i);
+    if (cache_take(i) < 0) return -1;
     if (fs[i].size) {
         if (!g_disk_ready || !fs[i].extent_lba) return -1;
         secs = (fs[i].size + 511u) / 512u;
@@ -870,12 +874,12 @@ static int vol_flush(void) {
     kmemset(super, 0, 512);
     kmemcpy(super, "VALVOL02", 8);
     *(uint32_t *)(super + 8) = 2;
-    *(uint32_t *)(super + 12) = FS_MAX;
+    *(uint32_t *)(super + 12) = g_vol_nodes;
     *(uint32_t *)(super + 16) = VOL_META;
     *(uint32_t *)(super + 20) = g_heap_lba;
     *(uint32_t *)(super + 24) = g_next_id;
     if (disk_write(g_data_lba, 1, super) != 0) return -1;
-    for (int i = 0; i < FS_MAX; i++) {
+    for (int i = 0; i < (int)g_vol_nodes; i++) {
         if (fs[i].dirty && vol_flush_node(i) != 0) return -1;
     }
     return 0;
@@ -885,11 +889,13 @@ static int vol_load(void) {
     if (!g_disk_ready) return 0;
     if (disk_read(g_data_lba, 1, super) != 0) return 0;
     if (super[0] != 'V' || super[1] != 'A' || super[2] != 'L' || super[3] != 'V') return 0;
+    g_vol_nodes = *(uint32_t *)(super + 12);
+    if (g_vol_nodes != 128 && g_vol_nodes != 256) return 0;
     g_heap_lba = *(uint32_t *)(super + 20);
     g_next_id = *(uint32_t *)(super + 24);
-    if (!g_heap_lba) g_heap_lba = g_data_lba + VOL_SUPER + VOL_NODES;
+    if (!g_heap_lba) g_heap_lba = g_data_lba + VOL_SUPER + (g_vol_nodes * VOL_META) / 512;
     if (!g_next_id) g_next_id = 1;
-    for (int i = 0; i < FS_MAX; i++) {
+    for (int i = 0; i < (int)g_vol_nodes; i++) {
         if (vol_rw_ct(i, 0) != 0) return 0;
     }
     return 1;
@@ -1009,7 +1015,10 @@ static int fs_add(const char *path, int dir) {
         fs[i].extent_secs = 0;
         kstrcpy(fs[i].path, n);
         kstrcpy(fs[i].name, base_name(n));
-        if (!dir) cache_take(i);
+        if (!dir && cache_take(i) < 0) {
+            fs[i].used = 0;
+            return -1;
+        }
         return i;
     }
     return -1;
@@ -1126,39 +1135,46 @@ static int usb_hid_get(void) {
     if (c >= 'a' && c <= 'z' && (mods & 0x22)) c = (char)(c - 32);
     return c ? (unsigned char)c : -1;
 }
+void cpu_kbd_push(uint8_t c);
+static void input_echo(int c) {
+    if (rd32(0x30C0) == 0) return;
+    serial_putc((char)c);
+}
+void input_tick(void) {
+    int k, n;
+    if (rd32(0x30C8) == 0) return;
+    for (n = 0; n < 16 && (inb(0x3FD) & 1); n++) {
+        int c = inb(0x3F8);
+        if (c == '\r') c = '\n';
+        cpu_kbd_push((uint8_t)c);
+    }
+    k = usb_hid_get();
+    if (k >= 0) cpu_kbd_push((uint8_t)k);
+}
 static int read_byte(void) {
     for (;;) {
         int k;
         time_refresh();
-        if (inb(0x3FD) & 1) {
+        __asm__ volatile("sti");
+        if (rd32(0x30C8) == 0 && (inb(0x3FD) & 1)) {
             int c = inb(0x3F8);
             if (c == '\r') c = '\n';
-            serial_putc((char)c);
+            input_echo(c);
             return c;
         }
         k = cpu_kbd_get();
         if (k >= 0) {
-            serial_putc((char)k);
+            input_echo(k);
             return k;
         }
-        {
-            uint8_t st = inb(0x64);
-            if (st & 1) {
-                uint8_t sc = inb(0x60);
-                if ((st & 0x20) == 0) {
-                    char c = keymap(sc);
-                    if (c) {
-                        serial_putc(c);
-                        return (unsigned char)c;
-                    }
-                }
+        if (rd32(0x30C8) == 0) {
+            k = usb_hid_get();
+            if (k >= 0) {
+                input_echo(k);
+                return k;
             }
         }
-        k = usb_hid_get();
-        if (k >= 0) {
-            serial_putc((char)k);
-            return k;
-        }
+        __asm__ volatile("hlt");
     }
 }
 
@@ -1750,6 +1766,9 @@ static void os_boot(void) {
     wr32(0x2004, 0);
     wr32(0x2008, 0);
     wr32(0x200C, 1);
+    wr32(0x30C0, 1);
+    wr32(0x30C4, 0);
+    wr32(0x30C8, 0);
     time_refresh();
     wr32(0x3010, 3);
     wr32(0x3014, 0);
@@ -1954,6 +1973,7 @@ void kmain(void) {
     dev_scan();
     svc_boot();
     if (!vol_load()) {
+        g_vol_nodes = FS_MAX;
         g_heap_lba = g_data_lba + VOL_SUPER + VOL_NODES;
         g_next_id = 1;
         fs_add("/", 1);
