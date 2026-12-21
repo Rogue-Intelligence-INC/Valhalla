@@ -1,0 +1,36 @@
+# Val wallpaper. Bands follow the Fate cover of this screen.
+
+use val/gpu
+
+fn val_wall {
+    style = peek32(desk_win + 120)
+    sw = peek32(desk_win + 68)
+    sh = peek32(desk_win + 72)
+    when sw < 1 { sw = 1024 }
+    when sh < 1 { sh = 768 }
+    when style == 2 {
+        val_layer(2, 1056808 + peek32(desk_win + 1604) * 32, 0, 0, 0, 0, 0)
+    } otherwise {
+        val_layer(2, 1056808, 0, 0, 0, 0, 0)
+    }
+    ? style == 0 -> 0
+    rows = peek32(desk_win + 1652)
+    sy = peek32(desk_win + 1660)
+    when rows < 1 { rows = 1 }
+    when sy < 1 { sy = sh }
+    row = 0
+    y = 0
+    loop {
+        when row >= rows { break }
+        when y >= sh { break }
+        bh = sy
+        when y + bh > sh { bh = sh - y }
+        color = 1384758
+        when row - (row / 2) * 2 == 1 { color = 2042428 }
+        when style == 2 { color = color + peek32(desk_win + 1608) * 16 }
+        val_layer(3, 0, y, sw, bh, color, 0)
+        y = y + sy
+        row = row + 1
+    }
+    -> 0
+}

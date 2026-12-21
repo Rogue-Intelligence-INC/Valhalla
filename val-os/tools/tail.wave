@@ -1,0 +1,62 @@
+buf path 192
+buf io 1024
+buf st 144
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+when argc() < 2 {
+    out "tail needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+when syscall.stat(path, st) != 0 {
+    out "tail failed\n"
+    syscall.exit(1)
+}
+size = peek32(st + 48)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "tail failed\n"
+    syscall.exit(1)
+}
+when size > 1024 { syscall.lseek(fd, size - 1024, 0) }
+n = syscall.read(fd, io, 1024)
+syscall.close(fd)
+when n < 0 {
+    out "tail failed\n"
+    syscall.exit(1)
+}
+start = 0
+lines = 0
+i = n
+loop {
+    when i <= 0 { break }
+    i = i - 1
+    when peek(io + i) == 10 {
+        when i + 1 < n {
+            lines = lines + 1
+            when lines >= 10 {
+                start = i + 1
+                break
+            }
+        }
+    }
+}
+i = start
+loop {
+    when i >= n { break }
+    putchar(peek(io + i))
+    i = i + 1
+}
+syscall.exit(0)

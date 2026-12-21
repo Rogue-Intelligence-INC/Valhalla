@@ -1,0 +1,128 @@
+# Val-OS transport for the existing Wave CUDA worker. The worker owns CUDA.
+# Addresses received at the native entry are already validated by the caller.
+
+unified {
+    i: 0.8
+}
+
+fn gpu_fw_u32 {
+    i = 0
+    v = 0
+    loop {
+        ? i == 4 -> v
+        v = v * 256 + bare.in8(0x511)
+        i = i + 1
+    }
+}
+
+fn gpu_fw_discard n {
+    i = 0
+    loop {
+        ? i == n -> 0
+        discarded = bare.in8(0x511)
+        i = i + 1
+    }
+}
+
+fn gpu_uart_enabled {
+    bare.out16(0x510, 0)
+    ? gpu_fw_u32() != 0x51454d55 -> 0
+    bare.out16(0x510, 0x19)
+    count = gpu_fw_u32()
+    ? count > 0x4000 -> 0
+    entry = 0
+    loop {
+        ? entry == count -> 0
+        gpu_fw_discard(8)
+        first = gpu_fw_u32()
+        second = gpu_fw_u32()
+        third = gpu_fw_u32()
+        fourth = gpu_fw_u32()
+        fifth = gpu_fw_u32()
+        # NUL-terminated fw_cfg item name opt/val-os/wave-gpu.
+        ? first == 0x6f70742f && second == 0x76616c2d && third == 0x6f732f77 && fourth == 0x6176652d && fifth == 0x67707500 -> 1
+        gpu_fw_discard(36)
+        entry = entry + 1
+    }
+}
+
+fn gpu_uart_init {
+    bare.out8(0x2fb, 0x03)
+    bare.out8(0x2f9, 0)
+    bare.out8(0x2fb, 0x83)
+    bare.out8(0x2f8, 1)
+    bare.out8(0x2f9, 0)
+    bare.out8(0x2fb, 0x03)
+    bare.out8(0x2fa, 0x07)
+}
+
+fn gpu_uart_wait bit deadline {
+    loop {
+        status = bare.in8(0x2fd)
+        ? status % 32 / 2 != 0 -> 0
+        ? status / bit % 2 != 0 -> 1
+        ? bare.tsc() >= deadline -> 0
+    }
+}
+
+fn gpu_uart_write data size deadline {
+    end = data + size
+    loop {
+        ? data == end -> 1
+        ? gpu_uart_wait(32, deadline) == 0 -> 0
+        bare.out8(0x2f8, peek(data))
+        data = data + 1
+    }
+}
+
+fn gpu_uart_read data size deadline {
+    end = data + size
+    loop {
+        ? data == end -> 1
+        ? gpu_uart_wait(1, deadline) == 0 -> 0
+        poke(data, bare.in8(0x2f8))
+        data = data + 1
+    }
+}
+
+fn gpu_uart_exchange job a b c reply deadline {
+    width = 8
+    when peek32(job + 8) == 9 { width = 4 }
+    size = peek32(job + 12) * width
+    ? gpu_uart_write(job, 40, deadline) == 0 -> 0 - 1
+    ? a != 0 && gpu_uart_write(a - 0x600000, size, deadline) == 0 -> 0 - 1
+    ? b != 0 && gpu_uart_write(b - 0x600000, size, deadline) == 0 -> 0 - 1
+    ? gpu_uart_read(reply, 48, deadline) == 0 -> 0 - 1
+    # Reply magic WAVEGPUR, read as a little-endian integer.
+    ? peek64(reply) != 0x5255504745564157 -> 0 - 1
+    ? peek32(reply + 8) != 1 -> 0
+    ? c != 0 && gpu_uart_read(c - 0x600000, size, deadline) == 0 -> 0 - 1
+    -> peek32(reply + 12) == 1
+}
+
+fn gpu_transport mode state job a b c reply {
+    state = state - 0x600000
+    job = job - 0x600000
+    reply = reply - 0x600000
+    ready = peek64(state)
+    when mode == 0 {
+        ? ready != 0 -> ready > 0
+        # Keep the channel disabled unless the worker returns the probe value.
+        poke64(state, 0 - 1)
+        ? gpu_uart_enabled() == 0 -> 0
+        gpu_uart_init()
+    } otherwise {
+        ? ready <= 0 -> 0
+    }
+    result = gpu_uart_exchange(job, a, b, c, reply, bare.tsc() + peek64(state + 8))
+    when result < 0 {
+        # A partial frame cannot be resumed on this byte stream.
+        poke64(state, 0 - 1)
+        -> 0
+    }
+    when mode == 0 {
+        ? result == 0 || peek64(c - 0x600000) != peek64(job + 24) -> 0
+        poke64(state, 1)
+    }
+    -> result
+}

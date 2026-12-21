@@ -3,7 +3,9 @@
 use val/store
 use val/fs
 use val/dev
+use val/iface
 use val/driver
+use val/adapt
 use val/proc
 use val/gpu
 use val/hw
@@ -11,13 +13,24 @@ use val/svc
 use val/boot
 use val/kernel
 use val/user
+use val/login
+use val/why
+use val/sess
+use val/wm
+use val/wall
+use val/panel
+use val/dfile
+use val/dset
+use val/rend
 use val/desk
+use val/http
+use val/web
 use val/shell
+use val/init
 
 when argc() > 1 {
     val_boot_quiet()
     val_shell_args()
 } otherwise {
-    val_boot()
-    when val_login() == 0 { val_shell() }
+    val_init()
 }

@@ -1,0 +1,51 @@
+# Shared syscall and user-address policy for the Wave kernel service.
+# Native calls use the same code without remapping the caller's pages.
+
+fn k_requires_auth nr a {
+    ? nr == 1 -> a >= 3
+    ? nr == 97 -> a == 28
+    -> nr == 2 || nr == 4 || nr == 80 || nr == 82 || nr == 83 || nr == 84 || nr == 87 || nr == 92 || nr == 217
+}
+
+fn k_inside ptr n first limit {
+    ? n < 0 || ptr < first || ptr > limit -> 0
+    -> n <= limit - ptr
+}
+
+fn k_user_span ptr n write {
+    ? n == 0 -> 1
+    ? write == 0 && k_inside(ptr, n, 0x400000, 0x600000) -> 1
+    ? k_inside(ptr, n, 0x600000, 0x700000) -> 1
+    -> k_inside(ptr, n, 0x8d0000, 0x8f0000)
+}
+
+fn k_user_address ptr n write {
+    ? ptr <= 0 -> 0
+    when ptr < 0x100000 { ptr = ptr + 0x600000 }
+    when n == 0 { n = 1 }
+    ? k_user_span(ptr, n, write) -> ptr
+    -> 0
+}
+
+fn k_dispatch nr a table count user auth {
+    index = nr
+    # The final binding is the Wave GPU extension, available through ring 3.
+    when nr == 0x1000 {
+        ? user == 0 -> 0
+        index = count - 1
+    } otherwise {
+        ? nr < 0 || nr >= count - 1 -> 0
+    }
+    handler = peek64(table - 0x600000 + index * 8)
+    ? handler == 0 -> 0
+    poke64(auth - 0x600000, k_requires_auth(nr, a))
+    -> handler
+}
+
+fn ksvc_abi mode a b c d e f {
+    ? mode == 0 -> k_dispatch(a, b, c, d, e, f)
+    ? mode == 1 -> k_user_span(a, b, c)
+    ? mode == 2 -> k_user_address(a, b, c)
+    ? mode == 3 -> k_inside(a, b, 0, 0x100000)
+    -> 0
+}

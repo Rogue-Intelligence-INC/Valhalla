@@ -1,15 +1,13 @@
 # Bare machine access. Wave drivers read and write hardware through these helpers.
 # The kernel only moves PCI, MMIO, ports, and physical bytes.
 
-fn hw_bare {
-    -> platform.probe() == 3
-}
+fn hw_bare -> platform.probe() == 3
 
 fn hw_pow2 n {
     v = 1
     i = 0
     loop {
-        when i >= n { -> v }
+        ? i >= n -> v
         v = v + v
         i = i + 1
     }
@@ -34,7 +32,7 @@ fn hw_and a b {
     bit = 1
     i = 0
     loop {
-        when i >= 32 { -> r }
+        ? i >= 32 -> r
         when hw_bit(a, i) == 1 {
             when hw_bit(b, i) == 1 { r = r + bit }
         }
@@ -53,12 +51,12 @@ fn hw_pci_loc bus slot func {
 }
 
 fn hw_pci_read bus slot func off {
-    when hw_bare() == 0 { -> 0 }
+    ? hw_bare() == 0 -> 0
     -> syscall.hw(0, hw_pci_loc(bus, slot, func), off)
 }
 
 fn hw_pci_write bus slot func off val {
-    when hw_bare() == 0 { -> 0 }
+    ? hw_bare() == 0 -> 0
     -> syscall.hw(1, hw_pci_loc(bus, slot, func), off + val * 256)
 }
 
@@ -125,7 +123,7 @@ fn hw_to phys src n {
 
 fn hw_bar bus slot func off {
     lo = hw_pci_read(bus, slot, func, off)
-    when hw_bit(lo, 0) == 1 { -> 0 }
+    ? hw_bit(lo, 0) == 1 -> 0
     addr = lo - hw_and(lo, 15)
     when hw_and(lo, 6) == 4 {
         addr = addr + hw_shl(hw_pci_read(bus, slot, func, off + 4), 32)
@@ -133,11 +131,17 @@ fn hw_bar bus slot func off {
     -> addr
 }
 
+fn hw_iobar bus slot func off {
+    lo = hw_pci_read(bus, slot, func, off)
+    ? hw_bit(lo, 0) == 0 -> 0
+    -> lo - hw_and(lo, 3)
+}
+
 fn hw_wait32 addr mask want spins {
     i = 0
     loop {
-        when i >= spins { -> 0 - 1 }
-        when hw_and(hw_r32(addr), mask) == want { -> 0 }
+        ? i >= spins -> 0 - 1
+        ? hw_and(hw_r32(addr), mask) == want -> 0
         i = i + 1
     }
     -> 0 - 1
@@ -146,7 +150,7 @@ fn hw_wait32 addr mask want spins {
 fn hw_delay ms {
     start = bridge.ticks()
     loop {
-        when bridge.ticks() >= start + ms { -> 0 }
+        ? bridge.ticks() >= start + ms -> 0
     }
     -> 0
 }
@@ -162,7 +166,7 @@ fn hw_zero phys n {
     }
     off = 0
     loop {
-        when off >= n { -> 0 }
+        ? off >= n -> 0
         chunk = n - off
         when chunk > 2048 { chunk = 2048 }
         hw_to(phys + off, hw_z, chunk)
@@ -174,8 +178,8 @@ fn hw_zero phys n {
 fn hw_wait_ms addr mask want ms {
     start = bridge.ticks()
     loop {
-        when hw_and(hw_r32(addr), mask) == want { -> 0 }
-        when bridge.ticks() >= start + ms { -> 0 - 1 }
+        ? hw_and(hw_r32(addr), mask) == want -> 0
+        ? bridge.ticks() >= start + ms -> 0 - 1
     }
     -> 0 - 1
 }

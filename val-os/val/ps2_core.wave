@@ -1,0 +1,167 @@
+# Shared keyboard queue, desktop mailbox and PS/2 input.
+unified {
+    i: 0.8
+}
+
+fn ps2_wait {
+    i = 0
+    loop {
+        ? i == 100000 -> 0
+        ? bare.in8(0x64) / 2 % 2 == 0 -> 1
+        i = i + 1
+    }
+}
+
+fn ps2_cmd value {
+    ps2_wait()
+    bare.out8(0x64, value)
+}
+
+fn ps2_data value {
+    ps2_wait()
+    bare.out8(0x60, value)
+}
+
+fn ps2_keymap state {
+    # Scan set 1, scan codes 0–63, with the existing US shift mapping.
+    normal = state + 120
+    upper = state + 184
+    poke64(normal, 0x3635343332311b00)
+    poke64(normal + 8, 0x09083d2d30393837)
+    poke64(normal + 16, 0x6975797472657771)
+    poke64(normal + 24, 0x7361000a5d5b706f)
+    poke64(normal + 32, 0x3b6c6b6a68676664)
+    poke64(normal + 40, 0x7663787a5c006027)
+    poke64(normal + 48, 0x2a002f2e2c6d6e62)
+    poke64(normal + 56, 0x0000000000002000)
+    poke64(upper, 0x5e25242340211b00)
+    poke64(upper + 8, 0x09082b5f29282a26)
+    poke64(upper + 16, 0x4955595452455751)
+    poke64(upper + 24, 0x5341000a7d7b504f)
+    poke64(upper + 32, 0x3a4c4b4a48474644)
+    poke64(upper + 40, 0x5643585a7c007e22)
+    poke64(upper + 48, 0x2a003f3e3c4d4e42)
+    poke64(upper + 56, 0x0000000000002000)
+}
+
+fn ps2_start state {
+    poke64(state + 32, 512)
+    poke64(state + 40, 384)
+    ps2_keymap(state)
+    ps2_cmd(0xad)
+    ps2_cmd(0xa7)
+    i = 0
+    loop {
+        when i == 100000 || bare.in8(0x64) % 2 == 0 { break }
+        discard = bare.in8(0x60)
+        i = i + 1
+    }
+    ps2_cmd(0x20)
+    cfg = 0
+    i = 0
+    loop {
+        when i == 100000 { break }
+        when bare.in8(0x64) % 2 {
+            cfg = bare.in8(0x60)
+            break
+        }
+        i = i + 1
+    }
+    cfg = cfg - cfg % 4 + 3 - (cfg / 16 % 4) * 16
+    ps2_cmd(0x60)
+    ps2_data(cfg)
+    ps2_cmd(0xae)
+    ps2_cmd(0xa8)
+    ps2_cmd(0xd4)
+    ps2_data(0xf4)
+    i = 0
+    loop {
+        when i == 100000 { break }
+        status = bare.in8(0x64)
+        when status % 2 {
+            discard = bare.in8(0x60)
+            when status / 32 % 2 { break }
+        }
+        i = i + 1
+    }
+}
+
+fn ps2_get state {
+    index = peek64(state)
+    ? index == peek64(state + 8) -> 0 - 1
+    value = peek(state + 56 + index)
+    poke64(state, (index + 1) % 64)
+    -> value
+}
+
+fn ps2_desk state {
+    ? peek32(0x30c8) == 0 || peek32(0x30c4) != 0 -> 0
+    value = ps2_get(state)
+    when value >= 0 { poke32(0x30c4, value) }
+    -> 0
+}
+
+fn ps2_push state value {
+    when peek32(0x30c8) {
+        ps2_desk(state)
+        when peek32(0x30c4) == 0 {
+            poke32(0x30c4, value)
+            -> 0
+        }
+    } otherwise {
+        poke32(0x30c4, value)
+    }
+    index = peek64(state + 8)
+    next = (index + 1) % 64
+    ? next == peek64(state) -> 0
+    poke(state + 56 + index, value)
+    poke64(state + 8, next)
+}
+
+fn ps2_mouse state value {
+    n = peek64(state + 24)
+    ? n == 0 && value / 8 % 2 == 0 -> 0
+    poke(state + 48 + n, value)
+    n = n + 1
+    when n < 3 {
+        poke64(state + 24, n)
+        -> 0
+    }
+    poke64(state + 24, 0)
+    flags = peek(state + 48)
+    x = peek64(state + 32) + peek(state + 49) - flags / 16 % 2 * 256
+    y = peek64(state + 40) - peek(state + 50) + flags / 32 % 2 * 256
+    when x < 0 { x = 0 }
+    when x > 1023 { x = 1023 }
+    when y < 0 { y = 0 }
+    when y > 767 { y = 767 }
+    poke64(state + 32, x)
+    poke64(state + 40, y)
+    poke32(0x2010, x)
+    poke32(0x2014, y)
+    poke32(0x2018, flags % 8)
+}
+
+fn ps2_event state {
+    status = bare.in8(0x64)
+    ? status % 2 == 0 -> 0
+    scan = bare.in8(0x60)
+    ? status / 32 % 2 -> ps2_mouse(state, scan)
+    when scan == 0x2a || scan == 0x36 { poke64(state + 16, 1) }
+    when scan == 0xaa || scan == 0xb6 { poke64(state + 16, 0) }
+    when scan < 64 {
+        index = state + 120 + peek64(state + 16) * 64
+        value = peek(index + scan)
+        when value != 0 { ps2_push(state, value) }
+    }
+}
+
+fn ps2_core op state value unused_a unused_b unused_c unused_d {
+    state = state - 0x600000
+    when op == 0 { ps2_start(state) }
+    when op == 1 { ps2_event(state) }
+    when op == 2 { ps2_desk(state) }
+    when op == 3 { ps2_push(state, value % 256) }
+    ? op == 4 -> ps2_get(state)
+    -> 0
+}

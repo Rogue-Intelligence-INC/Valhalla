@@ -1,0 +1,862 @@
+# RTL8180 radio. The network service owns association and the packet rings.
+# Open networks only. The wired card stays the boot path.
+
+use val/hw
+use val/dev
+
+buf wifi_rf 320
+buf wifi_fr 2048
+
+fn wifi_pio { -> peek32(0x1275004) }
+fn wifi_base { -> peek32(0x1275000) }
+
+fn wifi_rd8 off {
+    ? wifi_pio() -> hw_inb(wifi_base() + off)
+    -> hw_r8(wifi_base() + off)
+}
+
+fn wifi_wr8 off v {
+    when wifi_pio() { hw_outb(wifi_base() + off, v) }
+    otherwise { hw_w8(wifi_base() + off, v) }
+    -> 0
+}
+
+fn wifi_rd16 off {
+    ? wifi_pio() -> hw_inw(wifi_base() + off)
+    -> hw_r8(wifi_base() + off) + hw_r8(wifi_base() + off + 1) * 256
+}
+
+fn wifi_wr16 off v {
+    when wifi_pio() { hw_outw(wifi_base() + off, v) }
+    otherwise {
+        hw_w8(wifi_base() + off, v - (v / 256) * 256)
+        hw_w8(wifi_base() + off + 1, v / 256)
+    }
+    -> 0
+}
+
+fn wifi_rd32 off {
+    -> wifi_rd8(off) + wifi_rd8(off + 1) * 256 + wifi_rd8(off + 2) * 65536 + wifi_rd8(off + 3) * 16777216
+}
+
+fn wifi_wr32 off v {
+    when wifi_pio() { hw_outl(wifi_base() + off, v) }
+    otherwise { hw_w32(wifi_base() + off, v) }
+    -> 0
+}
+
+fn wifi_spin n {
+    i = 0
+    loop {
+        ? i >= n -> 0
+        i = i + 1
+    }
+    -> 0
+}
+
+fn wifi_tabs {
+    wifi_rf[0] = 0
+    wifi_rf[1] = 4
+    wifi_rf[2] = 1
+    wifi_rf[3] = 4
+    wifi_rf[4] = 2
+    wifi_rf[5] = 4
+    wifi_rf[6] = 3
+    wifi_rf[7] = 4
+    wifi_rf[8] = 4
+    wifi_rf[9] = 4
+    wifi_rf[10] = 5
+    wifi_rf[11] = 4
+    wifi_rf[12] = 8
+    wifi_rf[13] = 4
+    wifi_rf[14] = 9
+    wifi_rf[15] = 4
+    wifi_rf[16] = 10
+    wifi_rf[17] = 4
+    wifi_rf[18] = 11
+    wifi_rf[19] = 4
+    wifi_rf[20] = 2
+    wifi_rf[21] = 5
+    wifi_rf[22] = 3
+    wifi_rf[23] = 5
+    wifi_rf[24] = 4
+    wifi_rf[25] = 5
+    wifi_rf[26] = 5
+    wifi_rf[27] = 5
+    wifi_rf[28] = 64
+    wifi_rf[29] = 5
+    wifi_rf[30] = 65
+    wifi_rf[31] = 5
+    wifi_rf[32] = 66
+    wifi_rf[33] = 5
+    wifi_rf[34] = 67
+    wifi_rf[35] = 5
+    wifi_rf[36] = 68
+    wifi_rf[37] = 5
+    wifi_rf[38] = 69
+    wifi_rf[39] = 5
+    wifi_rf[40] = 128
+    wifi_rf[41] = 5
+    wifi_rf[42] = 129
+    wifi_rf[43] = 5
+    wifi_rf[44] = 130
+    wifi_rf[45] = 5
+    wifi_rf[46] = 131
+    wifi_rf[47] = 5
+    wifi_rf[48] = 132
+    wifi_rf[49] = 5
+    wifi_rf[50] = 133
+    wifi_rf[51] = 5
+    wifi_rf[52] = 136
+    wifi_rf[53] = 5
+    wifi_rf[54] = 137
+    wifi_rf[55] = 5
+    wifi_rf[56] = 138
+    wifi_rf[57] = 5
+    wifi_rf[58] = 139
+    wifi_rf[59] = 5
+    wifi_rf[60] = 67
+    wifi_rf[61] = 6
+    wifi_rf[62] = 68
+    wifi_rf[63] = 6
+    wifi_rf[64] = 69
+    wifi_rf[65] = 6
+    wifi_rf[66] = 128
+    wifi_rf[67] = 6
+    wifi_rf[68] = 129
+    wifi_rf[69] = 6
+    wifi_rf[70] = 130
+    wifi_rf[71] = 6
+    wifi_rf[72] = 131
+    wifi_rf[73] = 6
+    wifi_rf[74] = 132
+    wifi_rf[75] = 6
+    wifi_rf[76] = 133
+    wifi_rf[77] = 6
+    wifi_rf[78] = 136
+    wifi_rf[79] = 6
+    wifi_rf[80] = 137
+    wifi_rf[81] = 6
+    wifi_rf[82] = 138
+    wifi_rf[83] = 6
+    wifi_rf[84] = 139
+    wifi_rf[85] = 6
+    wifi_rf[86] = 140
+    wifi_rf[87] = 6
+    wifi_rf[88] = 66
+    wifi_rf[89] = 7
+    wifi_rf[90] = 67
+    wifi_rf[91] = 7
+    wifi_rf[92] = 68
+    wifi_rf[93] = 7
+    wifi_rf[94] = 69
+    wifi_rf[95] = 7
+    wifi_rf[96] = 128
+    wifi_rf[97] = 7
+    wifi_rf[98] = 129
+    wifi_rf[99] = 7
+    wifi_rf[100] = 130
+    wifi_rf[101] = 7
+    wifi_rf[102] = 131
+    wifi_rf[103] = 7
+    wifi_rf[104] = 132
+    wifi_rf[105] = 7
+    wifi_rf[106] = 133
+    wifi_rf[107] = 7
+    wifi_rf[108] = 136
+    wifi_rf[109] = 7
+    wifi_rf[110] = 137
+    wifi_rf[111] = 7
+    wifi_rf[112] = 138
+    wifi_rf[113] = 7
+    wifi_rf[114] = 139
+    wifi_rf[115] = 7
+    wifi_rf[116] = 140
+    wifi_rf[117] = 7
+    wifi_rf[118] = 141
+    wifi_rf[119] = 7
+    wifi_rf[120] = 144
+    wifi_rf[121] = 7
+    wifi_rf[122] = 145
+    wifi_rf[123] = 7
+    wifi_rf[124] = 146
+    wifi_rf[125] = 7
+    wifi_rf[126] = 147
+    wifi_rf[127] = 7
+    wifi_rf[128] = 148
+    wifi_rf[129] = 7
+    wifi_rf[130] = 149
+    wifi_rf[131] = 7
+    wifi_rf[132] = 152
+    wifi_rf[133] = 7
+    wifi_rf[134] = 153
+    wifi_rf[135] = 7
+    wifi_rf[136] = 154
+    wifi_rf[137] = 7
+    wifi_rf[138] = 155
+    wifi_rf[139] = 7
+    wifi_rf[140] = 156
+    wifi_rf[141] = 7
+    wifi_rf[142] = 157
+    wifi_rf[143] = 7
+    wifi_rf[144] = 160
+    wifi_rf[145] = 7
+    wifi_rf[146] = 161
+    wifi_rf[147] = 7
+    wifi_rf[148] = 162
+    wifi_rf[149] = 7
+    wifi_rf[150] = 163
+    wifi_rf[151] = 7
+    wifi_rf[152] = 164
+    wifi_rf[153] = 7
+    wifi_rf[154] = 165
+    wifi_rf[155] = 7
+    wifi_rf[156] = 168
+    wifi_rf[157] = 7
+    wifi_rf[158] = 169
+    wifi_rf[159] = 7
+    wifi_rf[160] = 170
+    wifi_rf[161] = 7
+    wifi_rf[162] = 171
+    wifi_rf[163] = 7
+    wifi_rf[164] = 172
+    wifi_rf[165] = 7
+    wifi_rf[166] = 173
+    wifi_rf[167] = 7
+    wifi_rf[168] = 176
+    wifi_rf[169] = 7
+    wifi_rf[170] = 177
+    wifi_rf[171] = 7
+    wifi_rf[172] = 178
+    wifi_rf[173] = 7
+    wifi_rf[174] = 179
+    wifi_rf[175] = 7
+    wifi_rf[176] = 180
+    wifi_rf[177] = 7
+    wifi_rf[178] = 181
+    wifi_rf[179] = 7
+    wifi_rf[180] = 184
+    wifi_rf[181] = 7
+    wifi_rf[182] = 185
+    wifi_rf[183] = 7
+    wifi_rf[184] = 186
+    wifi_rf[185] = 7
+    wifi_rf[186] = 187
+    wifi_rf[187] = 7
+    i = 0
+    loop {
+        when i >= 8 { break }
+        wifi_rf[192 + i] = 158
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 30 { break }
+        wifi_rf[200 + i] = 157 - i
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 63 { break }
+        wifi_rf[230 + i] = 63 - i
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 27 { break }
+        wifi_rf[293 + i] = 1
+        i = i + 1
+    }
+    -> 0
+}
+
+fn wifi_find {
+    i = 0
+    loop {
+        ? i >= dev_count() -> 0 - 1
+        rec = dev_rec(i)
+        when peek32(rec + 16) == 16 {
+            ids = peek32(rec + 4)
+            vendor = ids - (ids / 65536) * 65536
+            device = ids / 65536
+            when vendor == 4332 {
+                when device == 33152 {
+                    loc = peek32(rec)
+                    bus = loc / 65536
+                    slot = (loc - bus * 65536) / 256
+                    func = loc - bus * 65536 - slot * 256
+                    hw_pci_enable(bus, slot, func)
+                    io = hw_iobar(bus, slot, func, 16)
+                    bar = hw_bar(bus, slot, func, 16)
+                    when io != 0 {
+                        poke32(0x1275000, io)
+                        poke32(0x1275004, 1)
+                        poke32(rec + 12, io)
+                        -> 0
+                    }
+                    when bar != 0 {
+                        poke32(0x1275000, bar)
+                        poke32(0x1275004, 0)
+                        poke32(rec + 12, bar)
+                        -> 0
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn wifi_rings {
+    hw_zero(0x1270000, 256)
+    hw_zero(0x1270200, 256)
+    i = 0
+    loop {
+        when i >= 8 { break }
+        desc = 0x1270000 + i * 16
+        bufp = 0x1271000 + i * 2048
+        flags = 2147483648 + 2048
+        when i == 7 { flags = flags + 1073741824 }
+        hw_w32(desc, flags)
+        hw_w32(desc + 4, 0)
+        hw_w32(desc + 8, bufp)
+        hw_w32(desc + 12, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 4 { break }
+        desc = 0x1270200 + i * 32
+        nxt = 0x1270200 + ((i + 1) - ((i + 1) / 4) * 4) * 32
+        hw_zero(desc, 32)
+        hw_w32(desc + 16, nxt)
+        i = i + 1
+    }
+    poke32(0x1275008, 0)
+    poke32(0x127500C, 0)
+    -> 0
+}
+
+fn wifi_rf_write addr data {
+    bang = data * 16 + (addr - (addr / 16) * 16)
+    reg80 = wifi_rd16(128) - hw_and(wifi_rd16(128), 12)
+    reg82 = wifi_rd16(130)
+    wifi_wr16(130, hw_or(reg82, 7))
+    reg84 = wifi_rd16(132)
+    wifi_wr16(132, hw_or(reg84, 1031))
+    wifi_rd8(80)
+    wifi_spin(400)
+    wifi_wr16(128, hw_or(reg80, 4))
+    wifi_rd8(80)
+    wifi_spin(200)
+    wifi_wr16(128, reg80)
+    wifi_rd8(80)
+    wifi_spin(400)
+    k = 0
+    loop {
+        when k >= 16 { break }
+        bit = 15 - k
+        reg = reg80
+        when hw_bit(bang, bit) == 1 { reg = reg + 1 }
+        odd = bit - (bit / 2) * 2
+        when odd == 1 { wifi_wr16(128, reg) }
+        wifi_wr16(128, hw_or(reg, 2))
+        wifi_wr16(128, hw_or(reg, 2))
+        when odd == 0 { wifi_wr16(128, reg) }
+        k = k + 1
+    }
+    wifi_wr16(128, hw_or(reg80, 4))
+    wifi_rd8(80)
+    wifi_spin(400)
+    wifi_wr16(128, hw_or(reg80, 4))
+    wifi_wr16(132, hw_or(reg84, 1024))
+    wifi_wr16(130, 8191)
+    -> 0
+}
+
+fn wifi_phy addr data cck {
+    word = data * 256 + addr
+    when cck { word = word + 65536 }
+    wifi_wr32(124, word + 128)
+    i = 0
+    loop {
+        ? i >= 10 -> 0
+        wifi_wr32(124, word)
+        ? wifi_rd8(126) == data - (data / 256) * 256 -> 0
+        i = i + 1
+    }
+    -> 0
+}
+
+fn wifi_ana {
+    wifi_wr8(80, 192)
+    reg = wifi_rd8(89)
+    wifi_wr8(89, hw_or(reg, 64))
+    wifi_wr32(92, 2684357465)
+    wifi_wr8(89, reg - hw_and(reg, 64))
+    wifi_wr8(80, 0)
+    -> 0
+}
+
+fn wifi_rf_init {
+    wifi_tabs()
+    wifi_ana()
+    wifi_wr16(128, 1152)
+    wifi_wr16(130, 8191)
+    wifi_wr16(132, 1160)
+    wifi_wr8(144, 0)
+    wifi_rd8(80)
+    hw_delay(200)
+    wifi_wr8(144, 191)
+    wifi_wr32(140, 688136)
+    wifi_rd16(44)
+    wifi_wr16(44, 65535)
+    wifi_wr32(136, 1048644)
+    wifi_wr8(80, 192)
+    wifi_wr8(89, 68)
+    wifi_wr8(80, 0)
+    wifi_rf_write(0, 103)
+    wifi_rf_write(1, 4064)
+    wifi_rf_write(2, 1101)
+    wifi_rf_write(3, 1089)
+    wifi_rf_write(4, 2238)
+    wifi_rf_write(5, 3056)
+    wifi_rf_write(6, 2790)
+    wifi_rf_write(7, 2140)
+    wifi_rf_write(8, 31)
+    wifi_rf_write(9, 820)
+    wifi_rf_write(10, 4052)
+    wifi_rf_write(11, 913)
+    wifi_rf_write(12, 80)
+    wifi_rf_write(13, 1755)
+    wifi_rf_write(14, 41)
+    wifi_rf_write(15, 2324)
+    hw_delay(2)
+    wifi_rf_write(2, 3149)
+    hw_delay(100)
+    wifi_rf_write(0, 295)
+    i = 0
+    loop {
+        when i >= 93 { break }
+        wifi_rf_write(1, i + 1)
+        wifi_rf_write(2, wifi_rf[i * 2] + wifi_rf[i * 2 + 1] * 256)
+        i = i + 1
+    }
+    wifi_rf_write(0, 39)
+    wifi_rf_write(0, 559)
+    wifi_wr16(130, 8191)
+    i = 0
+    loop {
+        when i >= 128 { break }
+        wifi_phy(11, wifi_rf[192 + i], 0)
+        wifi_phy(10, 128 + i, 0)
+        i = i + 1
+    }
+    wifi_phy(0, 1, 0)
+    wifi_phy(1, 2, 0)
+    wifi_phy(2, 98, 0)
+    wifi_phy(3, 0, 0)
+    wifi_phy(4, 0, 0)
+    wifi_phy(5, 0, 0)
+    wifi_phy(6, 0, 0)
+    wifi_phy(7, 0, 0)
+    wifi_phy(8, 0, 0)
+    wifi_phy(9, 254, 0)
+    wifi_phy(10, 9, 0)
+    wifi_phy(11, 128, 0)
+    wifi_phy(12, 1, 0)
+    wifi_phy(14, 211, 0)
+    wifi_phy(15, 56, 0)
+    wifi_phy(16, 132, 0)
+    wifi_phy(17, 3, 0)
+    wifi_phy(18, 32, 0)
+    wifi_phy(19, 32, 0)
+    wifi_phy(20, 0, 0)
+    wifi_phy(21, 64, 0)
+    wifi_phy(22, 0, 0)
+    wifi_phy(23, 64, 0)
+    wifi_phy(24, 239, 0)
+    wifi_phy(25, 25, 0)
+    wifi_phy(26, 32, 0)
+    wifi_phy(27, 118, 0)
+    wifi_phy(28, 4, 0)
+    wifi_phy(30, 149, 0)
+    wifi_phy(31, 117, 0)
+    wifi_phy(32, 31, 0)
+    wifi_phy(33, 39, 0)
+    wifi_phy(34, 22, 0)
+    wifi_phy(36, 70, 0)
+    wifi_phy(37, 32, 0)
+    wifi_phy(38, 144, 0)
+    wifi_phy(39, 136, 0)
+    wifi_phy(0, 152, 1)
+    wifi_phy(3, 32, 1)
+    wifi_phy(4, 126, 1)
+    wifi_phy(5, 18, 1)
+    wifi_phy(6, 252, 1)
+    wifi_phy(7, 120, 1)
+    wifi_phy(8, 46, 1)
+    wifi_phy(16, 147, 1)
+    wifi_phy(17, 136, 1)
+    wifi_phy(18, 71, 1)
+    wifi_phy(19, 208, 1)
+    wifi_phy(25, 0, 1)
+    wifi_phy(26, 160, 1)
+    wifi_phy(27, 8, 1)
+    wifi_phy(64, 134, 1)
+    wifi_phy(65, 141, 1)
+    wifi_phy(66, 21, 1)
+    wifi_phy(67, 24, 1)
+    wifi_phy(68, 31, 1)
+    wifi_phy(69, 30, 1)
+    wifi_phy(70, 26, 1)
+    wifi_phy(71, 21, 1)
+    wifi_phy(72, 16, 1)
+    wifi_phy(73, 10, 1)
+    wifi_phy(74, 5, 1)
+    wifi_phy(75, 2, 1)
+    wifi_phy(76, 5, 1)
+    wifi_wr8(94, 13)
+    wifi_wr8(157, 7)
+    wifi_phy(68, 31, 1)
+    wifi_phy(69, 30, 1)
+    wifi_phy(70, 26, 1)
+    wifi_phy(71, 21, 1)
+    wifi_phy(72, 16, 1)
+    wifi_phy(73, 10, 1)
+    wifi_phy(74, 5, 1)
+    wifi_phy(75, 2, 1)
+    wifi_wr8(80, 192)
+    reg = wifi_rd8(89)
+    wifi_wr8(89, hw_or(reg, 64))
+    wifi_wr32(96, 2249059345)
+    wifi_wr8(89, reg - hw_and(reg, 64))
+    wifi_wr8(80, 0)
+    wifi_wr8(158, 15)
+    wifi_phy(5, 162, 0)
+    wifi_phy(7, 162, 0)
+    wifi_phy(16, 155, 1)
+    wifi_phy(38, 144, 0)
+    wifi_wr8(159, 3)
+    wifi_wr32(148, 364904450)
+    wifi_wr16(130, 8191)
+    wifi_rf_write(12, 80)
+    wifi_phy(13, 67, 0)
+    wifi_phy(35, 136, 0)
+    wifi_phy(27, 124, 0)
+    wifi_phy(29, 165, 0)
+    wifi_phy(65, 141, 1)
+    -> 0
+}
+
+fn wifi_chan ch {
+    word = 2140
+    when ch == 2 { word = 2268 }
+    when ch == 3 { word = 2396 }
+    when ch == 4 { word = 2524 }
+    when ch == 5 { word = 2652 }
+    when ch == 6 { word = 2780 }
+    when ch == 7 { word = 2908 }
+    when ch == 8 { word = 3036 }
+    when ch == 9 { word = 3164 }
+    when ch == 10 { word = 3292 }
+    when ch == 11 { word = 3420 }
+    wifi_rf_write(7, word)
+    poke32(0x1275018, ch)
+    -> 0
+}
+
+fn wifi_init {
+    ? wifi_base() == 0 -> 0 - 1
+    wifi_wr8(55, 0)
+    wifi_rd8(55)
+    hw_delay(10)
+    wifi_wr16(60, 0)
+    wifi_wr8(55, 16)
+    wifi_rd8(55)
+    hw_delay(200)
+    ? hw_bit(wifi_rd8(55), 4) == 1 -> 0 - 1
+    wifi_wr8(80, 64)
+    wifi_rd8(55)
+    hw_delay(200)
+    i = 0
+    loop {
+        when i >= 6 { break }
+        poke(0x1275070 + i, wifi_rd8(i))
+        i = i + 1
+    }
+    wifi_wr8(88, 0)
+    wifi_rings()
+    wifi_wr32(228, 0x1270000)
+    wifi_wr32(76, 0x1270200)
+    wifi_wr32(40, 0x1270200)
+    wifi_wr32(36, 0x1270200)
+    wifi_wr32(32, 0x1270200)
+    wifi_wr8(80, 192)
+    wifi_wr8(82, wifi_rd8(82) - hw_and(wifi_rd8(82), 8))
+    wifi_wr8(80, 0)
+    wifi_wr32(72, 0)
+    wifi_wr16(44, 1)
+    wifi_wr8(95, 0)
+    wifi_wr8(120, 6)
+    wifi_wr8(121, 76)
+    wifi_rf_init()
+    wifi_wr32(8, 4294967295)
+    wifi_wr32(12, 4294967295)
+    reg = 2147483648 + 268435456 + 1048576 + 262144 + 8 + 2 + 1
+    wifi_wr32(68, reg)
+    wifi_wr32(64, 524288)
+    wifi_wr8(55, 12)
+    poke32(0x1275010, 1)
+    poke32(0x1275014, 0)
+    -> 0
+}
+
+fn wifi_tx len {
+    slot = peek32(0x127500C)
+    desc = 0x1270200 + slot * 32
+    bufp = 0x1274400
+    hw_to(bufp, wifi_fr, len)
+    flags = 2147483648 + 536870912 + 268435456 + len
+    hw_w32(desc + 4, 0)
+    hw_w32(desc + 8, bufp)
+    hw_w32(desc + 12, len)
+    hw_w32(desc, flags)
+    wifi_wr8(217, 16)
+    start = bridge.ticks()
+    loop {
+        when hw_bit(hw_r32(desc), 31) == 0 { break }
+        ? bridge.ticks() >= start + 400 -> 0 - 1
+    }
+    slot = slot + 1
+    when slot >= 4 { slot = 0 }
+    poke32(0x127500C, slot)
+    -> 0
+}
+
+fn wifi_rx {
+    idx = peek32(0x1275008)
+    desc = 0x1270000 + idx * 16
+    flags = hw_r32(desc)
+    ? hw_bit(flags, 31) == 1 -> 0
+    n = 0
+    when hw_bit(flags, 15) == 0 {
+        when hw_bit(flags, 28) == 1 {
+            n = flags - (flags / 4096) * 4096
+            when n > 4 { n = n - 4 }
+            when n > 1600 { n = 1600 }
+            hw_from(0x1271000 + idx * 2048, wifi_fr, n)
+        }
+    }
+    own = 2147483648 + 2048
+    when idx == 7 { own = own + 1073741824 }
+    hw_w32(desc + 8, 0x1271000 + idx * 2048)
+    hw_w32(desc, own)
+    idx = idx + 1
+    when idx >= 8 { idx = 0 }
+    poke32(0x1275008, idx)
+    -> n
+}
+
+fn wifi_want src {
+    n = 0
+    loop {
+        when n >= 32 { break }
+        when src[n] == 0 { break }
+        poke(0x1275050 + n, src[n])
+        n = n + 1
+    }
+    poke32(0x1275020, n)
+    -> n
+}
+
+fn wifi_same {
+    n = peek32(0x1275020)
+    ? n == 0 -> 1
+    ? n != peek32(0x127501C) -> 0
+    i = 0
+    loop {
+        ? i >= n -> 1
+        ? peek(0x1275050 + i) != peek(0x1275030 + i) -> 0
+        i = i + 1
+    }
+    -> 1
+}
+
+fn wifi_beacon n {
+    ? n < 38 -> 0
+    ? wifi_fr[0] != 128 -> 0
+    ? hw_bit(wifi_fr[34], 4) == 1 -> 0
+    i = 36
+    ssid_n = 0
+    loop {
+        when i + 1 >= n { break }
+        id = wifi_fr[i]
+        ln = wifi_fr[i + 1]
+        when i + 2 + ln > n { break }
+        when id == 0 {
+            ssid_n = ln
+            when ssid_n > 32 { ssid_n = 32 }
+            k = 0
+            loop {
+                when k >= ssid_n { break }
+                poke(0x1275030 + k, wifi_fr[i + 2 + k])
+                k = k + 1
+            }
+        }
+        when id == 3 {
+            when ln >= 1 { poke32(0x1275018, wifi_fr[i + 2]) }
+        }
+        i = i + 2 + ln
+    }
+    ? ssid_n == 0 -> 0
+    poke32(0x127501C, ssid_n)
+    i = 0
+    loop {
+        when i >= 6 { break }
+        poke(0x1275028 + i, wifi_fr[16 + i])
+        i = i + 1
+    }
+    -> wifi_same()
+}
+
+fn wifi_scan {
+    ch = 1
+    loop {
+        ? ch > 11 -> 0 - 1
+        wifi_chan(ch)
+        start = bridge.ticks()
+        loop {
+            when bridge.ticks() >= start + 280 { break }
+            n = wifi_rx()
+            when n > 0 {
+                ? wifi_beacon(n) -> 0
+            }
+        }
+        ch = ch + 1
+        when ch == 2 { ch = 6 }
+        when ch == 7 { ch = 11 }
+        when ch == 12 { ch = 12 }
+    }
+    -> 0 - 1
+}
+
+fn wifi_mgmt kind n {
+    i = 0
+    loop {
+        when i >= 6 { break }
+        wifi_fr[4 + i] = peek(0x1275028 + i)
+        wifi_fr[10 + i] = peek(0x1275070 + i)
+        wifi_fr[16 + i] = peek(0x1275028 + i)
+        i = i + 1
+    }
+    wifi_fr[0] = kind
+    wifi_fr[1] = 0
+    wifi_fr[2] = 0
+    wifi_fr[3] = 0
+    seq = peek32(0x1275078)
+    wifi_fr[22] = (seq * 16) - ((seq * 16) / 256) * 256
+    wifi_fr[23] = (seq * 16) / 256
+    poke32(0x1275078, seq + 1)
+    -> wifi_tx(n)
+}
+
+fn wifi_wait kind ms {
+    start = bridge.ticks()
+    loop {
+        ? bridge.ticks() >= start + ms -> 0
+        n = wifi_rx()
+        when n >= 30 {
+            when wifi_fr[0] == kind {
+                i = 0
+                same = 1
+                loop {
+                    when i >= 6 { break }
+                    when wifi_fr[10 + i] != peek(0x1275028 + i) { same = 0 }
+                    i = i + 1
+                }
+                ? same -> n
+            }
+        }
+    }
+    -> 0
+}
+
+fn wifi_join {
+    ? peek32(0x1275010) == 0 -> 0 - 1
+    wifi_wr32(68, hw_or(wifi_rd32(68), 1))
+    ? wifi_scan() != 0 -> 0 - 1
+    wifi_chan(peek32(0x1275018))
+    i = 0
+    loop {
+        when i >= 24 { break }
+        wifi_fr[i] = 0
+        i = i + 1
+    }
+    wifi_fr[24] = 0
+    wifi_fr[25] = 0
+    wifi_fr[26] = 1
+    wifi_fr[27] = 0
+    wifi_fr[28] = 0
+    wifi_fr[29] = 0
+    ? wifi_mgmt(176, 30) != 0 -> 0 - 1
+    n = wifi_wait(176, 800)
+    ? n < 30 -> 0 - 1
+    ? wifi_fr[26] != 2 -> 0 - 1
+    ? wifi_fr[28] != 0 -> 0 - 1
+    i = 0
+    loop {
+        when i >= 24 { break }
+        wifi_fr[i] = 0
+        i = i + 1
+    }
+    wifi_fr[24] = 1
+    wifi_fr[25] = 4
+    wifi_fr[26] = 10
+    wifi_fr[27] = 0
+    ssid_n = peek32(0x127501C)
+    wifi_fr[28] = 0
+    wifi_fr[29] = ssid_n
+    i = 0
+    loop {
+        when i >= ssid_n { break }
+        wifi_fr[30 + i] = peek(0x1275030 + i)
+        i = i + 1
+    }
+    off = 30 + ssid_n
+    wifi_fr[off] = 1
+    wifi_fr[off + 1] = 4
+    wifi_fr[off + 2] = 130
+    wifi_fr[off + 3] = 132
+    wifi_fr[off + 4] = 139
+    wifi_fr[off + 5] = 150
+    ? wifi_mgmt(0, off + 6) != 0 -> 0 - 1
+    n = wifi_wait(16, 800)
+    ? n < 30 -> 0 - 1
+    ? wifi_fr[26] != 0 -> 0 - 1
+    ? wifi_fr[27] != 0 -> 0 - 1
+    i = 0
+    loop {
+        when i >= 6 { break }
+        wifi_wr8(46 + i, peek(0x1275028 + i))
+        i = i + 1
+    }
+    wifi_wr8(88, 8)
+    reg = 2147483648 + 268435456 + 1048576 + 262144 + 8388608 + 8 + 2
+    wifi_wr32(68, reg)
+    poke32(0x1275014, 1)
+    -> 0
+}
+
+fn wifi_mac dst {
+    i = 0
+    loop {
+        ? i >= 6 -> 0
+        dst[i] = peek(0x1275070 + i)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn wifi_linked { -> peek32(0x1275014) }

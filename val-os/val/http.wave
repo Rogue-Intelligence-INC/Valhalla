@@ -1,0 +1,212 @@
+# HTTP over the Wave TCP stack.
+
+use val/fs
+
+buf http_req 512
+buf http_rsp 2048
+buf http_host 64
+buf http_path 96
+buf http_body 1024
+
+fn http_copy src dst cap {
+    i = 0
+    loop {
+        when i >= cap { break }
+        c = peek(src + i)
+        poke(dst + i, c)
+        ? c == 0 -> i
+        i = i + 1
+    }
+    poke(dst + cap - 1, 0)
+    -> i
+}
+
+fn http_ip4 host {
+    n = 0
+    part = 0
+    dots = 0
+    i = 0
+    loop {
+        c = peek(host + i)
+        when c == 0 { break }
+        when c == 46 {
+            n = n * 256 + part
+            part = 0
+            dots = dots + 1
+        } otherwise {
+            ? c < 48 -> 0
+            ? c > 57 -> 0
+            part = part * 10 + c - 48
+        }
+        i = i + 1
+        ? i > 15 -> 0
+    }
+    ? dots != 3 -> 0
+    -> n * 256 + part
+}
+
+fn http_ip host {
+    ip = http_ip4(host)
+    ? ip != 0 -> ip
+    i = 0
+    loop {
+        poke(262144 + i, peek(host + i))
+        when peek(host + i) == 0 { break }
+        i = i + 1
+        when i > 90 { break }
+    }
+    -> syscall.hw(54, 262144, 0)
+}
+
+fn http_build host path {
+    i = 0
+    poke(http_req + 0, 71)
+    poke(http_req + 1, 69)
+    poke(http_req + 2, 84)
+    poke(http_req + 3, 32)
+    i = 4
+    j = 0
+    loop {
+        c = peek(path + j)
+        when c == 0 { break }
+        poke(http_req + i, c)
+        i = i + 1
+        j = j + 1
+        when i > 200 { break }
+    }
+    poke(http_req + i, 32)
+    poke(http_req + i + 1, 72)
+    poke(http_req + i + 2, 84)
+    poke(http_req + i + 3, 84)
+    poke(http_req + i + 4, 80)
+    poke(http_req + i + 5, 47)
+    poke(http_req + i + 6, 49)
+    poke(http_req + i + 7, 46)
+    poke(http_req + i + 8, 48)
+    poke(http_req + i + 9, 13)
+    poke(http_req + i + 10, 10)
+    poke(http_req + i + 11, 72)
+    poke(http_req + i + 12, 111)
+    poke(http_req + i + 13, 115)
+    poke(http_req + i + 14, 116)
+    poke(http_req + i + 15, 58)
+    poke(http_req + i + 16, 32)
+    i = i + 17
+    j = 0
+    loop {
+        c = peek(host + j)
+        when c == 0 { break }
+        poke(http_req + i, c)
+        i = i + 1
+        j = j + 1
+        when i > 400 { break }
+    }
+    poke(http_req + i, 13)
+    poke(http_req + i + 1, 10)
+    poke(http_req + i + 2, 13)
+    poke(http_req + i + 3, 10)
+    -> i + 4
+}
+
+fn val_http_get host path port {
+    when platform.probe() != 3 {
+        out "http needs bare Val\n"
+        -> 1
+    }
+    ? syscall.hw(50, 0, 0) < 0 -> 1
+    ip = http_ip(host)
+    ? ip == 0 -> 1
+    when port <= 0 { port = 80 }
+    slot = syscall.hw(56, ip, port)
+    ? slot < 0 -> 1
+    n = http_build(host, path)
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(262144 + i, peek(http_req + i))
+        i = i + 1
+    }
+    when syscall.hw(57, slot, n) < 0 {
+        syscall.hw(59, slot, 0)
+        -> 1
+    }
+    total = 0
+    loop {
+        got = syscall.hw(58, slot, 2000)
+        when got <= 0 { break }
+        syscall.hw(63, slot, 0)
+        i = 0
+        loop {
+            when i >= got { break }
+            when total >= 2047 { break }
+            poke(http_rsp + total, peek(262144 + i))
+            total = total + 1
+            i = i + 1
+        }
+        when total >= 2047 { break }
+    }
+    syscall.hw(59, slot, 0)
+    i = 0
+    loop {
+        when i >= total { break }
+        putchar(peek(http_rsp + i))
+        i = i + 1
+    }
+    ? total == 0 -> 1
+    -> 0
+}
+
+fn val_http_serve port path {
+    when platform.probe() != 3 {
+        out "httpd needs bare Val\n"
+        -> 1
+    }
+    ? syscall.hw(60, port, 0) != 0 -> 1
+    out "httpd listen\n"
+    ? syscall.hw(61, 8000, 0) != 0 -> 1
+    got = syscall.hw(58, 0, 2000)
+    when got > 0 {
+        syscall.hw(63, 0, 0)
+        i = 0
+        loop {
+            when i >= got { break }
+            when i >= 511 { break }
+            poke(http_req + i, peek(262144 + i))
+            i = i + 1
+        }
+    }
+    n = vfs_get(path, http_body, 400)
+    when n < 0 { n = 0 }
+    i = 0
+    poke(262144 + 0, 72)
+    poke(262144 + 1, 84)
+    poke(262144 + 2, 84)
+    poke(262144 + 3, 80)
+    poke(262144 + 4, 47)
+    poke(262144 + 5, 49)
+    poke(262144 + 6, 46)
+    poke(262144 + 7, 48)
+    poke(262144 + 8, 32)
+    poke(262144 + 9, 50)
+    poke(262144 + 10, 48)
+    poke(262144 + 11, 48)
+    poke(262144 + 12, 32)
+    poke(262144 + 13, 79)
+    poke(262144 + 14, 75)
+    poke(262144 + 15, 13)
+    poke(262144 + 16, 10)
+    poke(262144 + 17, 13)
+    poke(262144 + 18, 10)
+    i = 19
+    j = 0
+    loop {
+        when j >= n { break }
+        poke(262144 + i, peek(http_body + j))
+        i = i + 1
+        j = j + 1
+    }
+    syscall.hw(57, 0, i)
+    syscall.hw(59, 0, 0)
+    out "httpd done\n"
+    -> 0
+}

@@ -1,0 +1,7 @@
+# User program network interface. Prints the DHCP address from the network service.
+when syscall.hw(50, 0, 0) < 0 {
+    out "net failed\n"
+    syscall.exit(1)
+}
+out syscall.hw(51, 0, 0)
+syscall.exit(0)

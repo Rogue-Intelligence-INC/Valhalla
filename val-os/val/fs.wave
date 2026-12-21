@@ -11,7 +11,7 @@ fn vfs_bare {
 buf vfs_io 4096
 buf vfs_dents 4096
 buf vfs_cwd 256
-buf vfs_full 128
+buf vfs_full 192
 buf vfs_head 64
 
 fn vfs_puts addr {
@@ -38,7 +38,7 @@ fn vfs_putn addr {
     i = 0
     loop {
         c = peek(addr + i)
-        when c == 0 { -> i }
+        ? c == 0 -> i
         putchar(c)
         i = i + 1
     }
@@ -52,7 +52,7 @@ fn vfs_join dir name dst {
         poke(dst + i, c)
         when c == 0 { break }
         i = i + 1
-        when i > 94 { break }
+        when i > 190 { break }
     }
     when i > 0 {
         when peek(dst + i - 1) != 47 {
@@ -64,12 +64,12 @@ fn vfs_join dir name dst {
     loop {
         c = name[j]
         poke(dst + i, c)
-        when c == 0 { -> i }
+        ? c == 0 -> i
         i = i + 1
         j = j + 1
-        when i > 94 {
-            poke(dst + 95, 0)
-            -> 95
+        when i > 190 {
+            poke(dst + 191, 0)
+            -> 191
         }
     }
     poke(dst + i, 0)
@@ -77,83 +77,52 @@ fn vfs_join dir name dst {
 }
 
 fn vfs_skip_dot name {
-    when peek(name) != 46 { -> 0 }
-    when peek(name + 1) == 0 { -> 1 }
+    ? peek(name) != 46 -> 0
+    ? peek(name + 1) == 0 -> 1
     when peek(name + 1) == 46 {
-        when peek(name + 2) == 0 { -> 1 }
+        ? peek(name + 2) == 0 -> 1
     }
     -> 0
 }
 
 fn vfs_open path flags {
-    when vfs_bare() { -> syscall.open(path, flags, 420) }
+    ? vfs_bare() -> syscall.open(path, flags, 420)
     -> vol_open(path, flags)
 }
 
 fn vfs_read fd buf n {
-    when vfs_bare() { -> syscall.read(fd, buf, n) }
+    ? vfs_bare() -> syscall.read(fd, buf, n)
     -> vol_read(fd, buf, n)
 }
 
 fn vfs_write fd buf n {
-    when vfs_bare() { -> syscall.write(fd, buf, n) }
+    ? vfs_bare() -> syscall.write(fd, buf, n)
     -> vol_write(fd, buf, n)
 }
 
 fn vfs_close fd {
-    when vfs_bare() { -> syscall.close(fd) }
+    ? vfs_bare() -> syscall.close(fd)
     -> vol_close(fd)
 }
 
 fn vfs_dents_of path buf cap {
     when vfs_bare() {
-        fd = syscall.open(path, 0, 0)
-        when fd < 0 { -> 0 - 1 }
-        n = syscall.getdents(fd, buf, cap)
-        syscall.close(fd)
+        n = syscall.getdents(path, buf, cap)
         -> n
     }
     -> vol_list(path, buf, cap)
 }
 
 fn vfs_list path {
-    store_touch(path, 1)
+    ? peek(path) == 0 -> 1
     n = vfs_dents_of(path, vfs_dents, 4096)
-    when n < 0 { -> 1 }
+    ? n <= 0 -> 1
     off = 0
     loop {
         when off >= n { break }
         reclen = peek(vfs_dents + off + 16) + peek(vfs_dents + off + 17) * 256
         when reclen <= 0 { break }
-        name = vfs_dents + off + 19
-        when vfs_skip_dot(name) == 0 { vfs_puts(name) }
-        off = off + reclen
-    }
-    -> 0
-}
-
-fn vfs_list_fate path {
-    store_touch(path, 1)
-    n = vfs_dents_of(path, vfs_dents, 4096)
-    when n < 0 { -> 1 }
-    off = 0
-    loop {
-        when off >= n { break }
-        reclen = peek(vfs_dents + off + 16) + peek(vfs_dents + off + 17) * 256
-        when reclen <= 0 { break }
-        name = vfs_dents + off + 19
-        when vfs_skip_dot(name) == 0 {
-            vfs_join(path, name, vfs_full)
-            store_touch(vfs_full, 1)
-            vfs_putn(name)
-            putchar(32)
-            vfs_num(store_pool_of(vfs_full))
-            putchar(32)
-            vfs_num(store_medium_of(vfs_full))
-            putchar(32)
-            vfs_num(store_importance_of(vfs_full))
-            putchar(10)
-        }
+        vfs_puts(vfs_dents + off + 19)
         off = off + reclen
     }
     -> 0
@@ -167,7 +136,7 @@ fn vfs_pwd {
 }
 
 fn vfs_cd path {
-    when vfs_bare() { -> syscall.chdir(path) }
+    ? vfs_bare() -> syscall.chdir(path)
     -> vol_chdir(path)
 }
 
@@ -204,12 +173,12 @@ fn vfs_mv a b {
 fn vfs_printable n {
     i = 0
     loop {
-        when i >= n { -> 1 }
+        ? i >= n -> 1
         c = peek(vfs_head + i)
-        when c == 0 { -> 0 }
-        when c < 9 { -> 0 }
+        ? c == 0 -> 0
+        ? c < 9 -> 0
         when c > 13 {
-            when c < 32 { -> 0 }
+            ? c < 32 -> 0
         }
         i = i + 1
     }
@@ -217,17 +186,27 @@ fn vfs_printable n {
 }
 
 fn vfs_magic4 a b c d {
-    when peek(vfs_head) != a { -> 0 }
-    when peek(vfs_head + 1) != b { -> 0 }
-    when peek(vfs_head + 2) != c { -> 0 }
-    when peek(vfs_head + 3) != d { -> 0 }
+    ? peek(vfs_head) != a -> 0
+    ? peek(vfs_head + 1) != b -> 0
+    ? peek(vfs_head + 2) != c -> 0
+    ? peek(vfs_head + 3) != d -> 0
     -> 1
 }
 
+fn vfs_cat_in {
+    loop {
+        n = vfs_read(0, vfs_io, 256)
+        ? n <= 0 -> 0
+        syscall.write(1, vfs_io, n)
+    }
+    -> 0
+}
+
 fn vfs_cat path {
+    # A concrete document is returned as stored. Search recombines records.
     store_touch(path, 1)
     fd = vfs_open(path, 0)
-    when fd < 0 { -> 1 }
+    ? fd < 0 -> 1
     n = vfs_read(fd, vfs_head, 16)
     when n <= 0 {
         vfs_close(fd)
@@ -268,7 +247,7 @@ fn vfs_cat path {
 fn vfs_cp src dst {
     store_touch(src, 1)
     in = vfs_open(src, 0)
-    when in < 0 { -> 1 }
+    ? in < 0 -> 1
     outfd = vfs_open(dst, 577)
     when outfd < 0 {
         vfs_close(in)
@@ -287,25 +266,59 @@ fn vfs_cp src dst {
 
 fn vfs_digits addr {
     i = 0
-    when peek(addr) == 0 { -> 0 }
+    ? peek(addr) == 0 -> 0
     loop {
         c = peek(addr + i)
-        when c == 0 { -> 1 }
-        when c < 48 { -> 0 }
-        when c > 57 { -> 0 }
+        ? c == 0 -> 1
+        ? c < 48 -> 0
+        ? c > 57 -> 0
         i = i + 1
     }
     -> 0
 }
 
+fn vfs_dec n {
+    when n == 0 {
+        putchar(48)
+        -> 0
+    }
+    d = 1
+    loop {
+        when n / d < 10 { break }
+        d = d * 10
+    }
+    loop {
+        putchar(48 + n / d)
+        n = n - (n / d) * d
+        d = d / 10
+        when d == 0 { break }
+    }
+    -> 0
+}
+
 fn vfs_ps {
-    out "  PID\n"
+    out "PID STATE UID POOL\n"
     when vfs_bare() {
-        out "1\n"
+        i = 0
+        loop {
+            rec = syscall.hw(22, i, 0)
+            when rec != 0 {
+                vfs_dec(rec - (rec / 65536) * 65536)
+                putchar(32)
+                vfs_dec((rec / 65536) - (rec / 16777216) * 256)
+                putchar(32)
+                vfs_dec((rec / 16777216) - (rec / 4294967296) * 256)
+                putchar(32)
+                vfs_dec(rec / 4294967296)
+                putchar(10)
+            }
+            i = i + 1
+            ? i >= 8 -> 0
+        }
         -> 0
     }
     fd = syscall.open("/proc", 0, 0)
-    when fd < 0 { -> 1 }
+    ? fd < 0 -> 1
     loop {
         n = syscall.getdents(fd, vfs_dents, 4096)
         when n <= 0 { break }
@@ -324,31 +337,24 @@ fn vfs_ps {
 }
 
 fn vfs_gc {
-    when vfs_bare() { -> syscall.gc() }
+    ? vfs_bare() -> syscall.gc()
     -> vol_gc()
 }
 
 fn vfs_preserve path on {
-    when vfs_bare() {
-        -> syscall.preserve(path, on)
-    }
+    ? vfs_bare() -> syscall.preserve(path, on)
     -> vol_preserve(path, on)
 }
 
 fn vfs_organize {
-    when vfs_bare() {
-        argp = vfs_cwd
-        poke(argp, 47)
-        poke(argp + 1, 0)
-        -> vfs_list_fate(argp)
-    }
+    ? vfs_bare() -> syscall.hw(44, 0, 0)
     -> vol_organize()
 }
 
 fn vfs_put path src n {
     when vfs_bare() {
         fd = syscall.open(path, 577, 420)
-        when fd < 0 { -> 1 }
+        ? fd < 0 -> 1
         syscall.write(fd, src, n)
         syscall.close(fd)
         -> 0
@@ -359,7 +365,7 @@ fn vfs_put path src n {
 fn vfs_get path dst cap {
     when vfs_bare() {
         fd = syscall.open(path, 0, 0)
-        when fd < 0 { -> 0 }
+        ? fd < 0 -> 0
         n = syscall.read(fd, dst, cap)
         syscall.close(fd)
         -> n

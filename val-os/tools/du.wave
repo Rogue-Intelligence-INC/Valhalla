@@ -1,0 +1,27 @@
+buf path 192
+buf st 144
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+when argc() < 2 {
+    out "du needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+when syscall.stat(path, st) != 0 {
+    out "du failed\n"
+    syscall.exit(1)
+}
+out peek32(st + 48)
+syscall.exit(0)

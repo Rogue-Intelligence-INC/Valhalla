@@ -1,0 +1,72 @@
+# Primary ATA PIO driver for the Val-OS boot volume.
+unified {
+    i: 0.8
+}
+
+fn ata_delay {
+    base = 0x1f7
+    i = 0
+    loop {
+        ? i == 4 -> 0
+        status = bare.in8(base)
+        i = i + 1
+    }
+}
+
+fn ata_ready data {
+    i = 0
+    loop {
+        ? i >= 1000000 -> 0
+        status = bare.in8(0x1f7)
+        ? status % 2 != 0 -> 0
+        when status / 128 == 0 {
+            ? data == 0 || status / 8 % 2 != 0 -> 1
+        }
+        i = i + 1
+    }
+}
+
+fn ata_probe {
+    bare.out8(0x1f6, 0xa0)
+    ata_delay()
+    status = bare.in8(0x1f7)
+    -> status != 0 && status != 255
+}
+
+fn ata_sector lba write address {
+    ? lba < 0 || lba >= 0x10000000 || ata_ready(0) == 0 -> 0 - 1
+    bare.out8(0x1f6, 0xe0 + lba / 0x1000000)
+    ata_delay()
+    bare.out8(0x1f2, 1)
+    bare.out8(0x1f3, lba % 256)
+    bare.out8(0x1f4, lba / 256 % 256)
+    bare.out8(0x1f5, lba / 65536 % 256)
+    command = 0x20
+    when write { command = 0x30 }
+    bare.out8(0x1f7, command)
+    ? ata_ready(1) == 0 -> 0 - 1
+
+    cursor = address - 0x600000
+    end = cursor + 512
+    loop {
+        when cursor == end { break }
+        when write {
+            bare.out16(0x1f0, peek(cursor) + peek(cursor + 1) * 256)
+        } otherwise {
+            word = bare.in16(0x1f0)
+            poke(cursor, word % 256)
+            poke(cursor + 1, word / 256)
+        }
+        cursor = cursor + 2
+    }
+    when write {
+        bare.out8(0x1f7, 0xe7)
+        ? ata_ready(0) == 0 -> 0 - 1
+    }
+    -> 0
+}
+
+fn ata_core mode lba write address reserved_a reserved_b reserved_c {
+    ? mode == 0 -> ata_probe()
+    -> ata_sector(lba, write, address)
+}

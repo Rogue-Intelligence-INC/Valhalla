@@ -1,0 +1,186 @@
+# Fate placement. Four pools use the same score. None of them is the fallback.
+
+fn place_free idx {
+    size = peek64(888960 + idx * 32 + 8)
+    bump = peek64(888960 + idx * 32 + 16)
+    ? size <= bump -> 0
+    -> size - bump
+}
+
+fn place_score idx need hits {
+    free = place_free(idx)
+    when need < 8 { need = 8 }
+    ? free < need -> 0
+    fit = free - need
+    when fit > 1000000 { fit = 1000000 }
+    mix = fate.i() * (idx + 1) + fate.e() * (idx + 2) + fate.r() * (idx + 4)
+    mix = mix + fate.ticks() * (idx + 3) + hits * (idx + 5)
+    mix = mix - (mix / 251) * 251
+    score = 1000 + fit / 64 + mix
+    mode = peek32(0x1213020)
+    when mode < 1 { mode = 2 }
+    when mode == 1 {
+        when idx == 3 { score = score + 80 }
+        when idx == 0 { score = score + 20 }
+    }
+    when mode == 3 {
+        when idx == 1 { score = score + 80 }
+        when idx == 2 { score = score + 40 }
+    }
+    -> score
+}
+
+fn place_better(sc, idx, bests, best) ? best < 0 -> 1
+fn place_better(sc, idx, bests, best) ? sc > bests -> 1
+fn place_better(sc, idx, bests, best) ? sc < bests -> 0
+fn place_better(sc, idx, bests, best) ? place_free(idx) > place_free(best) -> 1
+fn place_better(sc, idx, bests, best) ? place_free(idx) < place_free(best) -> 0
+fn place_better(sc, idx, bests, best) ? idx == fate.ticks() - (fate.ticks() / 4) * 4 -> 1
+fn place_better(sc, idx, bests, best) -> 0
+
+fn place_pool need hits {
+    best = 0 - 1
+    bests = 0
+    idx = 0
+    loop {
+        when idx >= 4 { break }
+        sc = place_score(idx, need, hits)
+        when sc > 0 {
+            when place_better(sc, idx, bests, best) {
+                best = idx
+                bests = sc
+            }
+        }
+        idx = idx + 1
+    }
+    ? best < 0 -> 0 - 1
+    poke32(0x1213018, best)
+    poke32(0x121301c, 1)
+    -> best
+}
+
+fn place_medium hits writes {
+    mode = peek32(0x1213020)
+    ? mode == 1 -> 0
+    when mode == 3 {
+        ? hits >= writes -> 1
+        -> 2
+    }
+    t = fate.ticks()
+    s0 = writes * 3 + fate.e() / 5 + (t - (t / 3) * 3)
+    s1 = hits * 3 + fate.i() / 5 + (t + 1 - ((t + 1) / 3) * 3)
+    s2 = hits + writes + fate.r() / 5 + (t + 2 - ((t + 2) / 3) * 3)
+    m = 0
+    best = s0
+    when s1 > best {
+        m = 1
+        best = s1
+    }
+    when s1 == best {
+        when (t + 1) - ((t + 1) / 3) * 3 == 0 { m = 1 }
+    }
+    when s2 > best {
+        m = 2
+        best = s2
+    }
+    when s2 == best {
+        when (t + 2) - ((t + 2) / 3) * 3 == 0 { m = 2 }
+    }
+    -> m
+}
+
+fn place_apply {
+    start = peek64(888960)
+    end = peek64(888960 + 96) + peek64(888960 + 96 + 8)
+    ? start == 0 -> 0
+    ? end <= start -> 0
+    span = end - start
+    mode = peek32(0x1213020)
+    when mode < 1 { mode = 2 }
+    b0 = start
+    acc = 0
+    idx = 1
+    loop {
+        when idx >= 4 { break }
+        share = 25
+        prev = idx - 1
+        when mode == 1 {
+            share = 15
+            when prev == 0 { share = 40 }
+            when prev == 3 { share = 30 }
+        }
+        when mode == 3 {
+            share = 20
+            when prev == 0 { share = 15 }
+            when prev == 1 { share = 35 }
+            when prev == 2 { share = 30 }
+        }
+        acc = acc + share
+        want = start + span * acc / 100
+        want = want - (want - (want / 16) * 16)
+        lo = peek64(888960 + prev * 32) + peek64(888960 + prev * 32 + 16)
+        hi = end
+        when peek64(888960 + idx * 32 + 16) > 0 { hi = peek64(888960 + idx * 32) }
+        when want < lo { want = lo }
+        when want > hi { want = hi }
+        when idx == 1 { b1 = want }
+        when idx == 2 { b2 = want }
+        when idx == 3 { b3 = want }
+        idx = idx + 1
+    }
+    when b1 < b0 { b1 = b0 }
+    when b2 < b1 { b2 = b1 }
+    when b3 < b2 { b3 = b2 }
+    ? end < b3 -> 0
+    poke64(888960, b0)
+    poke64(888960 + 8, b1 - b0)
+    poke64(888960 + 32, b1)
+    poke64(888960 + 40, b2 - b1)
+    poke64(888960 + 64, b2)
+    poke64(888960 + 72, b3 - b2)
+    poke64(888960 + 96, b3)
+    poke64(888960 + 104, end - b3)
+    poke64(888912, 4)
+    -> 1
+}
+
+fn place_core n {
+    ? n <= 1 -> 0
+    ? peek32(0x1213020) == 1 -> 0
+    best = 0
+    bests = 0 - 1
+    core = 0
+    loop {
+        when core >= n { break }
+        busy = 0
+        when core > 0 {
+            when peek32(12508 + core * 4) != 0 { busy = 1 }
+        }
+        when busy == 0 {
+            mix = fate.i() * (core + 1) + fate.e() * (core + 2) + fate.r() * (core + 4)
+            mix = mix + fate.ticks() * (core + 3)
+            mix = mix - (mix / 251) * 251
+            when mix > bests {
+                best = core
+                bests = mix
+            }
+            when mix == bests {
+                slot = fate.ticks() - (fate.ticks() / n) * n
+                when core == slot { best = core }
+            }
+        }
+        core = core + 1
+    }
+    when best > 0 {
+        when peek32(12508 + best * 4) != 0 {
+            best = 0
+            core = 1
+            loop {
+                ? core >= n -> best
+                ? peek32(12508 + core * 4) == 0 -> core
+                core = core + 1
+            }
+        }
+    }
+    -> best
+}

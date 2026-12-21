@@ -1,0 +1,275 @@
+# SHA-256 for Val login. Digests stay on the volume as hex.
+
+use val/hw
+
+buf sha_k 256
+buf sha_h 32
+buf sha_w 256
+buf sha_blk 64
+buf sha_hex 65
+sha_ready = 0
+
+fn sha_mask v {
+    -> v - (v / 4294967296) * 4294967296
+}
+
+fn sha_shr v n {
+    -> sha_mask(v) / hw_pow2(n)
+}
+
+fn sha_shl v n {
+    -> sha_mask(sha_mask(v) * hw_pow2(n))
+}
+
+fn sha_rotr v n {
+    x = sha_mask(v)
+    -> hw_or(sha_shr(x, n), sha_shl(x, 32 - n))
+}
+
+fn sha_xor a b {
+    r = 0
+    bit = 1
+    i = 0
+    loop {
+        ? i >= 32 -> r
+        aa = sha_mask(a) - (sha_mask(a) / 2) * 2
+        bb = sha_mask(b) - (sha_mask(b) / 2) * 2
+        when aa != bb { r = r + bit }
+        bit = bit + bit
+        a = sha_mask(a) / 2
+        b = sha_mask(b) / 2
+        i = i + 1
+    }
+    -> r
+}
+
+fn sha_not v {
+    -> 4294967295 - sha_mask(v)
+}
+
+fn sha_ch x y z {
+    -> sha_xor(hw_and(x, y), hw_and(sha_not(x), z))
+}
+
+fn sha_maj x y z {
+    -> sha_xor(sha_xor(hw_and(x, y), hw_and(x, z)), hw_and(y, z))
+}
+
+fn sha_s0 x {
+    -> sha_xor(sha_xor(sha_rotr(x, 2), sha_rotr(x, 13)), sha_rotr(x, 22))
+}
+
+fn sha_s1 x {
+    -> sha_xor(sha_xor(sha_rotr(x, 6), sha_rotr(x, 11)), sha_rotr(x, 25))
+}
+
+fn sha_g0 x {
+    -> sha_xor(sha_xor(sha_rotr(x, 7), sha_rotr(x, 18)), sha_shr(x, 3))
+}
+
+fn sha_g1 x {
+    -> sha_xor(sha_xor(sha_rotr(x, 17), sha_rotr(x, 19)), sha_shr(x, 10))
+}
+
+fn sha_put32 dst off v {
+    v = sha_mask(v)
+    poke(dst + off, sha_shr(v, 24))
+    poke(dst + off + 1, sha_shr(v, 16) - sha_shr(v, 24) * 256)
+    poke(dst + off + 2, sha_shr(v, 8) - sha_shr(v, 16) * 256)
+    poke(dst + off + 3, v - sha_shr(v, 8) * 256)
+}
+
+fn sha_get32 src off {
+    -> peek(src + off) * 16777216 + peek(src + off + 1) * 65536 + peek(src + off + 2) * 256 + peek(src + off + 3)
+}
+
+fn sha_init_k {
+    ? sha_ready -> 0
+    poke32(sha_k + 0, 1116352408)
+    poke32(sha_k + 4, 1899447441)
+    poke32(sha_k + 8, 3049323471)
+    poke32(sha_k + 12, 3921009573)
+    poke32(sha_k + 16, 961987163)
+    poke32(sha_k + 20, 1508970993)
+    poke32(sha_k + 24, 2453635748)
+    poke32(sha_k + 28, 2870763221)
+    poke32(sha_k + 32, 3624381080)
+    poke32(sha_k + 36, 310598401)
+    poke32(sha_k + 40, 607225278)
+    poke32(sha_k + 44, 1426881987)
+    poke32(sha_k + 48, 1925078388)
+    poke32(sha_k + 52, 2162078206)
+    poke32(sha_k + 56, 2614888103)
+    poke32(sha_k + 60, 3248222580)
+    poke32(sha_k + 64, 3835390401)
+    poke32(sha_k + 68, 4022224774)
+    poke32(sha_k + 72, 264347078)
+    poke32(sha_k + 76, 604807628)
+    poke32(sha_k + 80, 770255983)
+    poke32(sha_k + 84, 1249150122)
+    poke32(sha_k + 88, 1555081692)
+    poke32(sha_k + 92, 1996064986)
+    poke32(sha_k + 96, 2554220882)
+    poke32(sha_k + 100, 2821834349)
+    poke32(sha_k + 104, 2952996808)
+    poke32(sha_k + 108, 3210313671)
+    poke32(sha_k + 112, 3336571891)
+    poke32(sha_k + 116, 3584528711)
+    poke32(sha_k + 120, 113926993)
+    poke32(sha_k + 124, 338241895)
+    poke32(sha_k + 128, 666307205)
+    poke32(sha_k + 132, 773529912)
+    poke32(sha_k + 136, 1294757372)
+    poke32(sha_k + 140, 1396182291)
+    poke32(sha_k + 144, 1695183700)
+    poke32(sha_k + 148, 1986661051)
+    poke32(sha_k + 152, 2177026350)
+    poke32(sha_k + 156, 2456956037)
+    poke32(sha_k + 160, 2730485921)
+    poke32(sha_k + 164, 2820302411)
+    poke32(sha_k + 168, 3259730800)
+    poke32(sha_k + 172, 3345764771)
+    poke32(sha_k + 176, 3516065817)
+    poke32(sha_k + 180, 3600352804)
+    poke32(sha_k + 184, 4094571909)
+    poke32(sha_k + 188, 275423344)
+    poke32(sha_k + 192, 430227734)
+    poke32(sha_k + 196, 506948616)
+    poke32(sha_k + 200, 659060556)
+    poke32(sha_k + 204, 883997877)
+    poke32(sha_k + 208, 958139571)
+    poke32(sha_k + 212, 1322822218)
+    poke32(sha_k + 216, 1537002063)
+    poke32(sha_k + 220, 1747873779)
+    poke32(sha_k + 224, 1955562222)
+    poke32(sha_k + 228, 2024104815)
+    poke32(sha_k + 232, 2227730452)
+    poke32(sha_k + 236, 2361852424)
+    poke32(sha_k + 240, 2428436474)
+    poke32(sha_k + 244, 2756734187)
+    poke32(sha_k + 248, 3204031479)
+    poke32(sha_k + 252, 3329325298)
+    sha_ready = 1
+    -> 0
+}
+
+fn sha_compress {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke32(sha_w + i * 4, sha_get32(sha_blk, i * 4))
+        i = i + 1
+    }
+    loop {
+        when i >= 64 { break }
+        s0 = sha_g0(peek32(sha_w + (i - 15) * 4))
+        s1 = sha_g1(peek32(sha_w + (i - 2) * 4))
+        poke32(sha_w + i * 4, sha_mask(peek32(sha_w + (i - 16) * 4) + s0 + peek32(sha_w + (i - 7) * 4) + s1))
+        i = i + 1
+    }
+    a = sha_get32(sha_h, 0)
+    b = sha_get32(sha_h, 4)
+    c = sha_get32(sha_h, 8)
+    d = sha_get32(sha_h, 12)
+    e = sha_get32(sha_h, 16)
+    f = sha_get32(sha_h, 20)
+    g = sha_get32(sha_h, 24)
+    hh = sha_get32(sha_h, 28)
+    i = 0
+    loop {
+        when i >= 64 { break }
+        t1 = sha_mask(hh + sha_s1(e) + sha_ch(e, f, g) + peek32(sha_k + i * 4) + peek32(sha_w + i * 4))
+        t2 = sha_mask(sha_s0(a) + sha_maj(a, b, c))
+        hh = g
+        g = f
+        f = e
+        e = sha_mask(d + t1)
+        d = c
+        c = b
+        b = a
+        a = sha_mask(t1 + t2)
+        i = i + 1
+    }
+    sha_put32(sha_h, 0, sha_mask(sha_get32(sha_h, 0) + a))
+    sha_put32(sha_h, 4, sha_mask(sha_get32(sha_h, 4) + b))
+    sha_put32(sha_h, 8, sha_mask(sha_get32(sha_h, 8) + c))
+    sha_put32(sha_h, 12, sha_mask(sha_get32(sha_h, 12) + d))
+    sha_put32(sha_h, 16, sha_mask(sha_get32(sha_h, 16) + e))
+    sha_put32(sha_h, 20, sha_mask(sha_get32(sha_h, 20) + f))
+    sha_put32(sha_h, 24, sha_mask(sha_get32(sha_h, 24) + g))
+    sha_put32(sha_h, 28, sha_mask(sha_get32(sha_h, 28) + hh))
+    -> 0
+}
+
+fn sha_nibble n {
+    ? n < 10 -> 48 + n
+    -> 87 + n
+}
+
+fn val_sha256 src n dst {
+    use_hw = 0
+    when platform.probe() == 3 { use_hw = 1 }
+    sha_init_k()
+    sha_put32(sha_h, 0, 1779033703)
+    sha_put32(sha_h, 4, 3144134277)
+    sha_put32(sha_h, 8, 1013904242)
+    sha_put32(sha_h, 12, 2773480762)
+    sha_put32(sha_h, 16, 1359893119)
+    sha_put32(sha_h, 20, 2600822924)
+    sha_put32(sha_h, 24, 528734635)
+    sha_put32(sha_h, 28, 1541459225)
+    off = 0
+    loop {
+        when off + 64 > n { break }
+        i = 0
+        loop {
+            when i >= 64 { break }
+            poke(sha_blk + i, peek(src + off + i))
+            i = i + 1
+        }
+        sha_compress()
+        off = off + 64
+    }
+    left = n - off
+    i = 0
+    loop {
+        when i >= 64 { break }
+        poke(sha_blk + i, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= left { break }
+        poke(sha_blk + i, peek(src + off + i))
+        i = i + 1
+    }
+    poke(sha_blk + left, 128)
+    when left >= 56 {
+        sha_compress()
+        i = 0
+        loop {
+            when i >= 64 { break }
+            poke(sha_blk + i, 0)
+            i = i + 1
+        }
+    }
+    bits = n * 8
+    poke(sha_blk + 63, bits - (bits / 256) * 256)
+    bits = bits / 256
+    poke(sha_blk + 62, bits - (bits / 256) * 256)
+    bits = bits / 256
+    poke(sha_blk + 61, bits - (bits / 256) * 256)
+    bits = bits / 256
+    poke(sha_blk + 60, bits - (bits / 256) * 256)
+    sha_compress()
+    i = 0
+    loop {
+        when i >= 32 { break }
+        b = peek(sha_h + i)
+        poke(dst + i * 2, sha_nibble(b / 16))
+        poke(dst + i * 2 + 1, sha_nibble(b - (b / 16) * 16))
+        i = i + 1
+    }
+    poke(dst + 64, 0)
+    -> 64
+}

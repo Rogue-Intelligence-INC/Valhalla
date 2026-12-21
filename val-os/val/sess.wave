@@ -1,0 +1,56 @@
+# Per-user Fate session. Login restores the last field for that uid.
+
+use val/fs
+use val/why
+
+buf sess_path 16
+buf sess_mem 64
+sess_uid = 0
+
+fn val_sess_save {
+    when platform.probe() == 3 {
+        sess_uid = syscall.hw(27, 0, 0)
+    }
+    poke64(sess_mem, 0x56414C5345535331)
+    poke64(sess_mem + 8, sess_uid)
+    poke64(sess_mem + 16, fate.i())
+    poke64(sess_mem + 24, fate.e())
+    poke64(sess_mem + 32, fate.r())
+    poke64(sess_mem + 40, val_mode)
+    poke64(sess_mem + 48, fate.limit())
+    poke64(sess_mem + 56, store_last_pool)
+    poke(sess_path, 47)
+    poke(sess_path + 1, 118)
+    poke(sess_path + 2, 97)
+    poke(sess_path + 3, 114)
+    poke(sess_path + 4, 47)
+    poke(sess_path + 5, 117)
+    poke(sess_path + 6, 48 + sess_uid)
+    poke(sess_path + 7, 0)
+    -> vfs_put(sess_path, sess_mem, 64)
+}
+
+fn val_sess_load uid {
+    sess_uid = uid
+    when platform.probe() == 3 {
+        syscall.mkdir("/var", 493)
+        syscall.hw(28, "/var", 511)
+    } otherwise { vfs_mkdir("/var") }
+    poke(sess_path, 47)
+    poke(sess_path + 1, 118)
+    poke(sess_path + 2, 97)
+    poke(sess_path + 3, 114)
+    poke(sess_path + 4, 47)
+    poke(sess_path + 5, 117)
+    poke(sess_path + 6, 48 + uid)
+    poke(sess_path + 7, 0)
+    n = vfs_get(sess_path, sess_mem, 64)
+    ? n < 64 -> 0
+    ? peek64(sess_mem) != 0x56414C5345535331 -> 0
+    fate.field(peek64(sess_mem + 16), peek64(sess_mem + 24), peek64(sess_mem + 32))
+    val_mode = peek64(sess_mem + 40)
+    fate.limit(peek64(sess_mem + 48))
+    why_note(3)
+    out "session restored\n"
+    -> 1
+}

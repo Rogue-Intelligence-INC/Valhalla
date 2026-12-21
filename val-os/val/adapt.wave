@@ -1,0 +1,511 @@
+# Unknown device self-detect and Wave driver adaptation.
+# The system probes PCI, writes a driver, compiles it, then runs the compiled driver.
+
+use val/hw
+use val/dev
+use val/fs
+use val/proc
+
+buf ad_mem 4352
+
+fn ad_text s {
+    n = len(s)
+    i = 0
+    loop {
+        ? i >= n -> peek32(ad_mem + 4248)
+        ? peek32(ad_mem + 4248) >= 4000 -> peek32(ad_mem + 4248)
+        ad_mem[peek32(ad_mem + 4248)] = s[i]
+        poke32(ad_mem + 4248, peek32(ad_mem + 4248) + 1)
+        i = i + 1
+    }
+    -> peek32(ad_mem + 4248)
+}
+
+fn ad_dec v {
+    when v >= 10 { ad_dec(v / 10) }
+    when peek32(ad_mem + 4248) < 4000 {
+        ad_mem[peek32(ad_mem + 4248)] = 48 + v - (v / 10) * 10
+        poke32(ad_mem + 4248, peek32(ad_mem + 4248) + 1)
+    }
+    -> peek32(ad_mem + 4248)
+}
+
+fn ad_name vendor device bin dst {
+    s = "/adapt/d"
+    i = 0
+    loop {
+        when i >= 8 { break }
+        dst[i] = s[i]
+        i = i + 1
+    }
+    n = i
+    v = vendor
+    digits = 1
+    t = v
+    loop {
+        when t < 10 { break }
+        digits = digits + 1
+        t = t / 10
+    }
+    t = v
+    k = digits
+    loop {
+        when k <= 0 { break }
+        dst[n + k - 1] = 48 + t - (t / 10) * 10
+        t = t / 10
+        k = k - 1
+    }
+    n = n + digits
+    dst[n] = 95
+    n = n + 1
+    v = device
+    digits = 1
+    t = v
+    loop {
+        when t < 10 { break }
+        digits = digits + 1
+        t = t / 10
+    }
+    t = v
+    k = digits
+    loop {
+        when k <= 0 { break }
+        dst[n + k - 1] = 48 + t - (t / 10) * 10
+        t = t / 10
+        k = k - 1
+    }
+    n = n + digits
+    when bin {
+        dst[n] = 98
+        n = n + 1
+    }
+    s = ".wave"
+    i = 0
+    loop {
+        when i >= 5 { break }
+        dst[n] = s[i]
+        n = n + 1
+        i = i + 1
+    }
+    dst[n] = 0
+    -> n
+}
+
+fn val_adapt_scan verbose {
+    poke32(ad_mem + 4252, 0)
+    ? platform.probe() != 3 -> 0
+    i = 0
+    loop {
+        when i >= dev_count() { break }
+        rec = dev_rec(i)
+        when peek32(rec + 16) == 14 {
+            poke32(ad_mem + 4252, peek32(ad_mem + 4252) + 1)
+            loc = peek32(rec)
+            ids = peek32(rec + 4)
+            vendor = ids - (ids / 65536) * 65536
+            device = ids / 65536
+            bus = loc / 65536
+            slot = (loc - bus * 65536) / 256
+            func = loc - bus * 65536 - slot * 256
+            hw_pci_enable(bus, slot, func)
+            bar = 0
+            id = 0
+            caps = 0
+            bi = 0
+            loop {
+                when bi >= 6 { break }
+                off = 16 + bi * 4
+                raw = hw_pci_read(bus, slot, func, off)
+                when raw != 0 {
+                    when hw_bit(raw, 0) == 1 {
+                        when bar == 0 {
+                            bar = raw - hw_and(raw, 3)
+                            id = hw_inl(bar)
+                        }
+                    } otherwise {
+                        addr = hw_bar(bus, slot, func, off)
+                        when addr != 0 {
+                            when bar == 0 {
+                                bar = addr
+                                id = hw_r32(addr)
+                            }
+                            hw_pci_write(bus, slot, func, off, 4294967295)
+                            hw_pci_write(bus, slot, func, off, raw)
+                        }
+                        when hw_and(raw, 6) == 4 { bi = bi + 1 }
+                    }
+                }
+                bi = bi + 1
+            }
+            cmdsts = hw_pci_read(bus, slot, func, 4)
+            status = cmdsts / 65536
+            when hw_bit(status, 4) == 1 {
+                ptr = hw_and(hw_pci_read(bus, slot, func, 52), 255)
+                hops = 0
+                loop {
+                    when ptr < 64 { break }
+                    when hops >= 16 { break }
+                    caps = caps + 1
+                    nxt = hw_pci_read(bus, slot, func, ptr)
+                    ptr = hw_and(nxt / 256, 255)
+                    hops = hops + 1
+                }
+            }
+            poke32(rec + 12, bar)
+            poke32(rec + 28, id)
+            when verbose {
+                out "UNK "
+                dev_hex8(bus)
+                emit ":"
+                dev_hex8(slot)
+                emit "."
+                dev_hex8(func)
+                emit " "
+                dev_hex16(vendor)
+                emit ":"
+                dev_hex16(device)
+                emit " bar "
+                dev_num(bar)
+                emit " id "
+                dev_num(id)
+                emit " caps "
+                dev_num(caps)
+                putchar(10)
+            }
+        }
+        i = i + 1
+    }
+    when verbose {
+        out "UNK "
+        out peek32(ad_mem + 4252)
+    }
+    -> peek32(ad_mem + 4252)
+}
+
+fn val_adapt_build {
+    poke32(ad_mem + 4256, 0)
+    poke32(ad_mem + 4260, 0)
+    ? platform.probe() != 3 -> 0
+    val_adapt_scan(1)
+    when peek32(ad_mem + 4252) == 0 {
+        out "adapt bound 0\n"
+        -> 0
+    }
+    ad_mem[4240] = 47
+    ad_mem[4241] = 97
+    ad_mem[4242] = 100
+    ad_mem[4243] = 97
+    ad_mem[4244] = 112
+    ad_mem[4245] = 116
+    ad_mem[4246] = 0
+    vfs_mkdir(ad_mem + 4240)
+    syscall.hw(28, ad_mem + 4240, 511)
+    i = 0
+    loop {
+        when i >= dev_count() { break }
+        rec = dev_rec(i)
+        when peek32(rec + 16) == 14 {
+            loc = peek32(rec)
+            ids = peek32(rec + 4)
+            vendor = ids - (ids / 65536) * 65536
+            device = ids / 65536
+            bus = loc / 65536
+            slot = (loc - bus * 65536) / 256
+            func = loc - bus * 65536 - slot * 256
+            bar = peek32(rec + 12)
+            cls = peek32(rec + 8)
+            base = cls / 16777216
+            ad_name(vendor, device, 0, ad_mem + 4096)
+            ad_name(vendor, device, 1, ad_mem + 4160)
+            ad_mem[4280] = 47
+            ad_mem[4281] = 97
+            ad_mem[4282] = 100
+            ad_mem[4283] = 97
+            ad_mem[4284] = 112
+            ad_mem[4285] = 116
+            ad_mem[4286] = 47
+            ad_mem[4287] = 112
+            ad_mem[4288] = 114
+            ad_mem[4289] = 101
+            ad_mem[4290] = 118
+            ad_mem[4291] = 46
+            ad_mem[4292] = 119
+            ad_mem[4293] = 97
+            ad_mem[4294] = 118
+            ad_mem[4295] = 101
+            ad_mem[4296] = 0
+            ad_mem[4312] = 47
+            ad_mem[4313] = 97
+            ad_mem[4314] = 100
+            ad_mem[4315] = 97
+            ad_mem[4316] = 112
+            ad_mem[4317] = 116
+            ad_mem[4318] = 47
+            ad_mem[4319] = 116
+            ad_mem[4320] = 114
+            ad_mem[4321] = 121
+            ad_mem[4322] = 46
+            ad_mem[4323] = 119
+            ad_mem[4324] = 97
+            ad_mem[4325] = 118
+            ad_mem[4326] = 101
+            ad_mem[4327] = 0
+            kept = 0
+            got = vfs_get(ad_mem + 4160, ad_mem + 4224, 4)
+            when got >= 4 {
+                when ad_mem[4224] == 87 {
+                    in = syscall.open(ad_mem + 4160, 0, 0)
+                    when in >= 0 {
+                        outfd = syscall.open(ad_mem + 4280, 577, 420)
+                        when outfd >= 0 {
+                            loop {
+                                n = syscall.read(in, ad_mem, 512)
+                                when n <= 0 { break }
+                                syscall.write(outfd, ad_mem, n)
+                            }
+                            syscall.close(outfd)
+                            syscall.hw(28, ad_mem + 4280, 438)
+                            kept = 1
+                        }
+                        syscall.close(in)
+                    }
+                }
+            }
+            src_ok = 0
+            got = vfs_get(ad_mem + 4096, ad_mem + 4224, 1)
+            when got > 0 { src_ok = 1 }
+            when src_ok == 0 {
+                poke32(ad_mem + 4248, 0)
+                ad_text("# adapted Wave driver\n")
+                ad_text("buf ok 8\n")
+                ad_text("loc = ")
+                ad_dec(bus * 65536 + slot * 256 + func)
+                ad_text("\nvendor = ")
+                ad_dec(vendor)
+                ad_text("\ndevice = ")
+                ad_dec(device)
+                ad_text("\nbar = ")
+                ad_dec(bar)
+                ad_text("\nbase = ")
+                ad_dec(base)
+                ad_text("\nid = 0\n")
+                ad_text("st = 0\n")
+                ad_text("fd = 0\n")
+                ad_text("syscall.hw(1, loc, 1792)\n")
+                ad_text("st = syscall.hw(0, loc, 4)\n")
+                ad_text("when bar != 0 {\n")
+                ad_text("    when bar < 65536 { id = syscall.hw(12, bar, 0) }\n")
+                ad_text("    otherwise { id = syscall.hw(4, bar, 0) }\n")
+                ad_text("    when base == 1 { id = syscall.hw(4, bar, 0) }\n")
+                ad_text("    when base == 2 { id = syscall.hw(4, bar + 8, 0) }\n")
+                ad_text("    when base == 12 { id = syscall.hw(4, bar, 0) }\n")
+                ad_text("}\n")
+                ad_text("when id == 0 { id = st }\n")
+                ad_text("when id == 4294967295 { id = st }\n")
+                ad_text("out \"adapt driver \"\n")
+                ad_text("out vendor\n")
+                ad_text("out device\n")
+                ad_text("out id\n")
+                ad_text("when id != 0 {\n")
+                ad_text("    when id != 4294967295 {\n")
+                ad_text("        ok[0] = 76\n")
+                ad_text("        ok[1] = 73\n")
+                ad_text("        ok[2] = 86\n")
+                ad_text("        ok[3] = 69\n")
+                ad_text("        fd = syscall.open(\"/adapt/ok\", 577, 420)\n")
+                ad_text("        when fd >= 0 {\n")
+                ad_text("            syscall.write(fd, ok, 4)\n")
+                ad_text("            syscall.close(fd)\n")
+                ad_text("        }\n")
+                ad_text("        ok[0] = id - (id / 256) * 256\n")
+                ad_text("        ok[1] = (id / 256) - (id / 65536) * 256\n")
+                ad_text("        ok[2] = (id / 65536) - (id / 16777216) * 256\n")
+                ad_text("        ok[3] = id / 16777216\n")
+                ad_text("        fd = syscall.open(\"/adapt/id\", 577, 420)\n")
+                ad_text("        when fd >= 0 {\n")
+                ad_text("            syscall.write(fd, ok, 4)\n")
+                ad_text("            syscall.close(fd)\n")
+                ad_text("        }\n")
+                ad_text("        syscall.exit(0)\n")
+                ad_text("    }\n")
+                ad_text("}\n")
+                ad_text("syscall.exit(1)\n")
+                vfs_put(ad_mem + 4096, ad_mem, peek32(ad_mem + 4248))
+                syscall.hw(28, ad_mem + 4096, 438)
+            }
+            vfs_rm(ad_mem + 4312)
+            rc = vps_compile(ad_mem + 4096, ad_mem + 4312)
+            when rc >= 0 { syscall.hw(28, ad_mem + 4312, 438) }
+            passed = 0
+            got = 0
+            when rc >= 0 { got = vfs_get(ad_mem + 4312, ad_mem + 4224, 4) }
+            when got >= 4 {
+                when ad_mem[4224] == 87 {
+                    poke32(ad_mem + 4256, peek32(ad_mem + 4256) + 1)
+                    ad_mem[4224] = 47
+                    ad_mem[4225] = 97
+                    ad_mem[4226] = 100
+                    ad_mem[4227] = 97
+                    ad_mem[4228] = 112
+                    ad_mem[4229] = 116
+                    ad_mem[4230] = 47
+                    ad_mem[4231] = 111
+                    ad_mem[4232] = 107
+                    ad_mem[4233] = 0
+                    ad_mem[0] = 0
+                    ad_mem[1] = 0
+                    ad_mem[2] = 0
+                    ad_mem[3] = 0
+                    vfs_put(ad_mem + 4224, ad_mem, 4)
+                    vps_run(ad_mem + 4312)
+                    syscall.hw(28, ad_mem + 4224, 438)
+                    n = vfs_get(ad_mem + 4224, ad_mem, 4)
+                    when n >= 4 {
+                        when ad_mem[0] == 76 {
+                            id_ok = 1
+                            ad_mem[4224] = 47
+                            ad_mem[4225] = 97
+                            ad_mem[4226] = 100
+                            ad_mem[4227] = 97
+                            ad_mem[4228] = 112
+                            ad_mem[4229] = 116
+                            ad_mem[4230] = 47
+                            ad_mem[4231] = 105
+                            ad_mem[4232] = 100
+                            ad_mem[4233] = 0
+                            got = vfs_get(ad_mem + 4224, ad_mem + 4336, 4)
+                            when kept {
+                                ad_mem[4224] = 47
+                                ad_mem[4225] = 97
+                                ad_mem[4226] = 100
+                                ad_mem[4227] = 97
+                                ad_mem[4228] = 112
+                                ad_mem[4229] = 116
+                                ad_mem[4230] = 47
+                                ad_mem[4231] = 112
+                                ad_mem[4232] = 114
+                                ad_mem[4233] = 101
+                                ad_mem[4234] = 118
+                                ad_mem[4235] = 46
+                                ad_mem[4236] = 105
+                                ad_mem[4237] = 100
+                                ad_mem[4238] = 0
+                                when vfs_get(ad_mem + 4224, ad_mem + 4344, 4) >= 4 {
+                                    when peek32(ad_mem + 4344) != peek32(ad_mem + 4336) { id_ok = 0 }
+                                }
+                            }
+                            when got < 4 { id_ok = 0 }
+                            when id_ok {
+                            in = syscall.open(ad_mem + 4312, 0, 0)
+                            when in >= 0 {
+                                outfd = syscall.open(ad_mem + 4160, 577, 420)
+                                when outfd >= 0 {
+                                    loop {
+                                        n = syscall.read(in, ad_mem, 512)
+                                        when n <= 0 { break }
+                                        syscall.write(outfd, ad_mem, n)
+                                    }
+                                    syscall.close(outfd)
+                                    syscall.hw(28, ad_mem + 4160, 438)
+                                    ad_mem[4224] = 47
+                                    ad_mem[4225] = 97
+                                    ad_mem[4226] = 100
+                                    ad_mem[4227] = 97
+                                    ad_mem[4228] = 112
+                                    ad_mem[4229] = 116
+                                    ad_mem[4230] = 47
+                                    ad_mem[4231] = 112
+                                    ad_mem[4232] = 114
+                                    ad_mem[4233] = 101
+                                    ad_mem[4234] = 118
+                                    ad_mem[4235] = 46
+                                    ad_mem[4236] = 105
+                                    ad_mem[4237] = 100
+                                    ad_mem[4238] = 0
+                                    vfs_put(ad_mem + 4224, ad_mem + 4336, 4)
+                                    syscall.hw(28, ad_mem + 4224, 438)
+                                    passed = 1
+                                }
+                                syscall.close(in)
+                            }
+                            }
+                        }
+                    }
+                }
+            }
+            when passed {
+                poke32(rec + 16, 15)
+                poke32(rec + 20, 3)
+                poke32(dev_route(i), 3)
+                poke32(ad_mem + 4260, peek32(ad_mem + 4260) + 1)
+            } otherwise {
+                when kept {
+                    in = syscall.open(ad_mem + 4280, 0, 0)
+                    when in >= 0 {
+                        outfd = syscall.open(ad_mem + 4160, 577, 420)
+                        when outfd >= 0 {
+                            loop {
+                                n = syscall.read(in, ad_mem, 512)
+                                when n <= 0 { break }
+                                syscall.write(outfd, ad_mem, n)
+                            }
+                            syscall.close(outfd)
+                            syscall.hw(28, ad_mem + 4160, 438)
+                            ad_mem[4224] = 47
+                            ad_mem[4225] = 97
+                            ad_mem[4226] = 100
+                            ad_mem[4227] = 97
+                            ad_mem[4228] = 112
+                            ad_mem[4229] = 116
+                            ad_mem[4230] = 47
+                            ad_mem[4231] = 111
+                            ad_mem[4232] = 107
+                            ad_mem[4233] = 0
+                            ad_mem[0] = 0
+                            ad_mem[1] = 0
+                            ad_mem[2] = 0
+                            ad_mem[3] = 0
+                            vfs_put(ad_mem + 4224, ad_mem, 4)
+                            vps_run(ad_mem + 4160)
+                            syscall.hw(28, ad_mem + 4224, 438)
+                            n = vfs_get(ad_mem + 4224, ad_mem, 4)
+                            when n >= 4 {
+                                when ad_mem[0] == 76 {
+                                    poke32(rec + 16, 15)
+                                    poke32(rec + 20, 3)
+                                    poke32(dev_route(i), 3)
+                                    poke32(ad_mem + 4260, peek32(ad_mem + 4260) + 1)
+                                    out "gate hold\n"
+                                }
+                            }
+                        }
+                        syscall.close(in)
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    n = 0
+    i = 0
+    loop {
+        when i >= dev_count() { break }
+        when peek32(dev_rec(i) + 20) >= 2 { n = n + 1 }
+        i = i + 1
+    }
+    poke32(12808, n)
+    drv_bound = n
+    dev_publish()
+    drv_unknown = 0
+    i = 0
+    loop {
+        when i >= dev_count() { break }
+        when peek32(dev_rec(i) + 16) == 14 { drv_unknown = drv_unknown + 1 }
+        i = i + 1
+    }
+    out "adapt compiled "
+    out peek32(ad_mem + 4256)
+    out "adapt bound "
+    out peek32(ad_mem + 4260)
+    -> peek32(ad_mem + 4260)
+}

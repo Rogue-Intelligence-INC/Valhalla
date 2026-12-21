@@ -1,52 +1,798 @@
-# Val desktop. Wave compositor on the VBE framebuffer and software GL.
+# Val desktop session. The manager starts the modules and runs the input loop.
+# Wallpaper, renderer, panel, files, settings, and the window manager stay in their own files.
 
-fn val_desk_mouse_x {
-    -> peek32(8208)
-}
+use val/fs
+use val/user
+use val/gpu
+use val/wm
+use val/wall
+use val/panel
+use val/dfile
+use val/dset
+use val/rend
+use val/usb
+use val/bt
+use val/office
+use val/web
+use val/proc
 
-fn val_desk_mouse_y {
-    -> peek32(8212)
-}
+buf desk_win 2048
 
-fn val_desk_mouse_b {
-    -> peek32(8216)
-}
-
-fn val_desk_key {
-    k = peek32(12484)
-    when k != 0 { poke32(12484, 0) }
-    -> k
+fn val_desk_say {
+    putchar(100)
+    putchar(101)
+    putchar(115)
+    putchar(107)
+    putchar(32)
+    putchar(115)
+    putchar(101)
+    putchar(97)
+    putchar(114)
+    putchar(99)
+    putchar(104)
+    putchar(10)
+    -> 0
 }
 
 fn val_desk_paint {
-    gl.clear 1056808
-    gl.rect 0 0 1024 36 1714750
-    gl.rect 24 72 280 180 2438686
-    gl.rect 328 72 320 220 2438686
-    gl.rect 672 72 328 280 2438686
-    gl.rect 24 720 976 28 1714750
-    gl.rect val_desk_mouse_x() val_desk_mouse_y() 8 8 16777215
-    gl.present
+    val_layer(8, peek32(desk_win + 1024), peek32(desk_win + 1028), peek32(desk_win + 120), 0, 0, 0)
+    when peek32(desk_win + 156) { poke32(desk_win + 104, 0) }
+    when peek32(desk_win + 104) {
+        val_layer(13, peek32(desk_win + 108), peek32(desk_win + 112), peek32(8208), peek32(8212))
+    }
+    sw = peek32(desk_win + 68)
+    sh = peek32(desk_win + 72)
+    when sw < 1 { sw = 1024 }
+    when sh < 1 { sh = 768 }
+    glass = 140
+    when peek32(desk_win + 124) == 0 { glass = 0 }
+    val_wall()
+    val_rend(2, 0, 0)
+    val_rend(3, 0, 0)
+    bit = peek32(desk_win + 184) - peek32(desk_win + 184) / 2 * 2
+    when bit == 0 {
+        val_round(peek32(desk_win), peek32(desk_win + 4), peek32(desk_win + 8), peek32(desk_win + 12), 2438686, glass)
+        val_layer(3, peek32(desk_win) + 10, peek32(desk_win + 4) + 8, peek32(desk_win + 8) - 20, 3, 8421504, 180)
+        poke(desk_win + 600, 70)
+        poke(desk_win + 601, 73)
+        poke(desk_win + 602, 76)
+        poke(desk_win + 603, 69)
+        poke(desk_win + 604, 83)
+        poke(desk_win + 605, 0)
+        val_layer(6, peek32(desk_win) + 16, peek32(desk_win + 4) + 16, desk_win + 600, 16777215, 5, 0)
+        val_dfile(2, 0, 0)
+        when peek(desk_win + 400) {
+            val_layer(11, (peek32(desk_win) + 8) * 1000 / sw, (peek32(desk_win + 4) + 168) * 1000 / sh, desk_win + 400, 16764006, 24, 0)
+            val_layer(11, (peek32(desk_win) + 8) * 1000 / sw, (peek32(desk_win + 4) + 188) * 1000 / sh, vfs_io, 16777215, 28, 0)
+        }
+        when peek32(desk_win + 340) == 7 { val_office(7, 0, 0) }
+        when peek32(desk_win + 76) == 1 {
+            val_layer(11, (peek32(desk_win) + 8) * 1000 / sw, (peek32(desk_win + 4) + 168) * 1000 / sh, vfs_full, 16777215, 24, 0)
+        }
+    }
+    bit = peek32(desk_win + 184) / 4
+    bit = bit - bit / 2 * 2
+    when bit == 0 {
+        poke32(desk_win + 48, peek32(desk_win + 32))
+        poke32(desk_win + 52, peek32(desk_win + 36))
+        poke32(desk_win + 56, peek32(desk_win + 40))
+        poke32(desk_win + 60, peek32(desk_win + 44))
+        val_round(peek32(desk_win + 32), peek32(desk_win + 36), peek32(desk_win + 40), peek32(desk_win + 44), 2438686, glass)
+        val_layer(3, peek32(desk_win + 32) + 10, peek32(desk_win + 36) + 8, peek32(desk_win + 40) - 20, 3, 8421504, 180)
+        when peek32(desk_win + 76) == 4 {
+            poke(desk_win + 600, 83)
+            poke(desk_win + 601, 69)
+            poke(desk_win + 602, 84)
+            poke(desk_win + 603, 0)
+            val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 16, desk_win + 600, 16777215, 3, 0)
+            val_dset(2, 0, 0)
+        } otherwise {
+            when peek32(desk_win + 336) {
+                poke(desk_win + 600, 82)
+                poke(desk_win + 601, 65)
+                poke(desk_win + 602, 68)
+                poke(desk_win + 603, 73)
+                poke(desk_win + 604, 79)
+                poke(desk_win + 605, 0)
+                val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 16, desk_win + 600, 16777215, 5, 0)
+                poke(desk_win + 600, 87)
+                poke(desk_win + 601, 73)
+                poke(desk_win + 602, 70)
+                poke(desk_win + 603, 73)
+                poke(desk_win + 604, 32)
+                poke(desk_win + 605, 48 + val_wifi_radios())
+                poke(desk_win + 606, 0)
+                val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 48, desk_win + 600, 16777215, 6, 0)
+                poke(desk_win + 600, 66)
+                poke(desk_win + 601, 84)
+                poke(desk_win + 602, 32)
+                poke(desk_win + 603, 48 + val_bt_count())
+                poke(desk_win + 604, 0)
+                val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 72, desk_win + 600, 16777215, 4, 0)
+            } otherwise {
+                when peek32(desk_win + 340) == 9 { val_web(2, 0, 0) }
+                otherwise {
+                    when peek32(desk_win + 340) == 5 { val_office(2, 0, 0) }
+                    otherwise {
+                    when peek32(desk_win + 340) == 6 { val_office(4, 0, 0) }
+                    otherwise {
+                        when peek32(desk_win + 340) == 8 {
+                            poke(desk_win + 600, 83)
+                            poke(desk_win + 601, 84)
+                            poke(desk_win + 602, 65)
+                            poke(desk_win + 603, 84)
+                            poke(desk_win + 604, 0)
+                            val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 16, desk_win + 600, 16777215, 4, 0)
+                            val_layer(7, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 48, peek32(12288) / 1000, 16777215, 0, 0)
+                            poke(desk_win + 600, 87)
+                            poke(desk_win + 601, 73)
+                            poke(desk_win + 602, 70)
+                            poke(desk_win + 603, 73)
+                            poke(desk_win + 604, 32)
+                            poke(desk_win + 605, 48 + val_wifi_radios())
+                            poke(desk_win + 606, 0)
+                            val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 80, desk_win + 600, 16777215, 6, 0)
+                            poke(desk_win + 600, 66)
+                            poke(desk_win + 601, 84)
+                            poke(desk_win + 602, 32)
+                            poke(desk_win + 603, 48 + val_bt_count())
+                            poke(desk_win + 604, 0)
+                            val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 104, desk_win + 600, 16777215, 4, 0)
+                        } otherwise {
+                            poke(desk_win + 600, 78)
+                            poke(desk_win + 601, 79)
+                            poke(desk_win + 602, 84)
+                            poke(desk_win + 603, 69)
+                            poke(desk_win + 604, 0)
+                            val_layer(6, peek32(desk_win + 32) + 16, peek32(desk_win + 36) + 16, desk_win + 600, 16777215, 4, 0)
+                            val_layer(11, (peek32(desk_win + 32) + 16) * 1000 / sw, (peek32(desk_win + 36) + 48) * 1000 / sh, vfs_io, 16777215, 28, 0)
+                        }
+                    }
+                }
+            }
+        }
+    }
+        }
+    val_rend(9, 0, 0)
+    val_panel()
+    val_layer(3, peek32(8208), peek32(8212), 2, 14, 16777215, 0)
+    val_layer(3, peek32(8208), peek32(8212), 10, 2, 16777215, 0)
+    val_layer(3, peek32(8208) + 2, peek32(8212) + 2, 2, 8, 16777215, 0)
+    val_layer(3, peek32(8208) + 4, peek32(8212) + 6, 4, 2, 16777215, 0)
+    val_layer(5, 0, 0, 0, 0, 0, 0)
+    -> 0
 }
 
 fn val_desktop {
-    gl.init
+    val_layer(1, 0, 0, 0, 0, 0, 0)
     poke32(12488, 1)
     poke32(12484, 0)
+    poke32(desk_win + 68, peek32(desk_win + 1024))
+    poke32(desk_win + 72, peek32(desk_win + 1028))
+    val_wm(1, 0, 0)
+    val_rend(1, 0, 0)
+    val_dset(1, 0, 0)
+    poke32(desk_win + 192, peek32(12288))
+    val_wm(3, 2, 0)
+    poke32(desk_win + 76, 0)
+    poke32(desk_win + 100, 0)
+    poke32(desk_win + 104, 0)
+    poke32(desk_win + 116, 0)
+    poke32(desk_win + 128, 0)
+    poke32(desk_win + 132, 0)
+    poke32(desk_win + 136, 0)
+    poke32(desk_win + 324, 0)
+    poke32(desk_win + 328, 0)
+    poke32(desk_win + 332, 0)
+    poke32(desk_win + 336, 0)
+    poke32(desk_win + 340, 0)
+    poke32(desk_win + 348, 0)
+    poke32(desk_win + 352, 0)
+    poke(vfs_io, 0)
+    poke(vfs_full, 0)
+    poke(vfs_head, 0)
+    poke(desk_win + 200, 0)
+    poke(desk_win + 400, 0)
+    when peek32(web_state) {
+        poke32(web_state, 0)
+        poke32(desk_win + 340, 9)
+        poke32(desk_win + 76, 7)
+        poke32(desk_win + 336, 0)
+        val_wm(11, 2, 0)
+        val_web(1, 0, 0)
+    }
+    fate.observe()
+    poke32(desk_win + 152, peek32(12288))
     val_desk_paint()
+    fate.observe()
+    poke32(desk_win + 116, peek32(12288) - peek32(desk_win + 152))
+    when peek32(8208) == 0 {
+        when peek32(8212) == 0 {
+            poke32(8208, 512)
+            poke32(8212, 384)
+        }
+    }
+    poke32(desk_win + 80, peek32(8208))
+    poke32(desk_win + 84, peek32(8212))
+    poke32(desk_win + 88, 0)
+    val_usb_mouse_arm()
     loop {
-        c = val_desk_key()
-        when c == 113 {
+        val_usb_mouse_poll()
+        poke32(desk_win + 92, 0)
+        c = peek32(12484)
+        when c != 0 {
             poke32(12484, 0)
-            poke32(12488, 0)
-            -> 0
+            poke32(desk_win + 92, 1)
+        }
+        when c == 113 {
+            when peek32(desk_win + 76) == 0 {
+                poke32(12484, 0)
+                poke32(12488, 0)
+                -> 0
+            }
         }
         when c == 27 {
-            poke32(12484, 0)
-            poke32(12488, 0)
-            -> 0
+            when peek32(desk_win + 328) {
+                poke32(desk_win + 328, 0)
+                c = 0
+            } otherwise {
+                when peek32(desk_win + 324) {
+                    poke32(desk_win + 324, 0)
+                    c = 0
+                } otherwise {
+                    when peek32(desk_win + 76) != 0 {
+                        poke32(desk_win + 76, 0)
+                        c = 0
+                    } otherwise {
+                        poke32(12484, 0)
+                        poke32(12488, 0)
+                        -> 0
+                    }
+                }
+            }
         }
-        val_desk_paint()
+        when peek32(desk_win + 76) == 0 {
+            when c == 102 {
+                val_wm(3, 0, 0)
+                val_desk_say()
+                poke32(desk_win + 76, 3)
+                mask = peek32(desk_win + 332)
+                when mask - mask / 2 * 2 == 0 { poke32(desk_win + 332, mask + 1) }
+                poke(vfs_full, 0)
+                poke(desk_win + 200, 0)
+                c = 0
+            }
+            when c == 110 {
+                poke32(desk_win + 76, 2)
+                poke32(desk_win + 340, 0)
+                poke32(desk_win + 336, 0)
+                val_wm(3, 2, 0)
+                val_wm(11, 2, 0)
+                mask = peek32(desk_win + 332)
+                when mask / 2 - mask / 4 * 2 == 0 { poke32(desk_win + 332, mask + 2) }
+                poke(vfs_io, 0)
+                c = 0
+            }
+            when c == 116 {
+                poke32(desk_win + 76, 1)
+                val_wm(3, 0, 0)
+                mask = peek32(desk_win + 332)
+                when mask / 8 - mask / 16 * 2 == 0 { poke32(desk_win + 332, mask + 8) }
+                poke(vfs_full, 0)
+                c = 0
+            }
+            when c == 114 {
+                when peek(desk_win + 400) {
+                    vps_run(desk_win + 400)
+                    poke32(desk_win + 92, 1)
+                }
+                c = 0
+            }
+            when c == 115 {
+                poke32(desk_win + 76, 4)
+                poke32(desk_win + 336, 0)
+                val_wm(3, 2, 0)
+                val_wm(11, 2, 0)
+                mask = peek32(desk_win + 332)
+                when mask / 4 - mask / 8 * 2 == 0 { poke32(desk_win + 332, mask + 4) }
+                c = 0
+            }
+            when c == 109 {
+                val_wm(10, 0, 0)
+                c = 0
+            }
+            when c == 98 {
+                poke32(desk_win + 340, 9)
+                poke32(desk_win + 76, 7)
+                poke32(desk_win + 336, 0)
+                val_wm(11, 2, 0)
+                val_web(1, 0, 0)
+                c = 0
+            }
+        }
+        when c != 0 {
+            when peek32(desk_win + 76) == 2 {
+                when c == 10 {
+                    vuser_home_of(syscall.hw(27, 0, 0), vfs_cwd)
+                    poke(vfs_head, 110)
+                    poke(vfs_head + 1, 111)
+                    poke(vfs_head + 2, 116)
+                    poke(vfs_head + 3, 101)
+                    poke(vfs_head + 4, 46)
+                    poke(vfs_head + 5, 116)
+                    poke(vfs_head + 6, 120)
+                    poke(vfs_head + 7, 116)
+                    poke(vfs_head + 8, 0)
+                    vfs_join(vfs_cwd, vfs_head, vfs_full)
+                    hit = vfs_open(vfs_full, 577)
+                    when hit >= 0 {
+                        i = 0
+                        loop {
+                            when peek(vfs_io + i) == 0 { break }
+                            i = i + 1
+                        }
+                        vfs_write(hit, vfs_io, i)
+                        vfs_close(hit)
+                    }
+                    putchar(100)
+                    putchar(101)
+                    putchar(115)
+                    putchar(107)
+                    putchar(32)
+                    putchar(110)
+                    putchar(111)
+                    putchar(116)
+                    putchar(101)
+                    putchar(10)
+                    poke(vfs_head, 0)
+                    poke32(desk_win + 76, 0)
+                }
+                otherwise {
+                    i = 0
+                    loop {
+                        when peek(vfs_io + i) == 0 { break }
+                        i = i + 1
+                    }
+                    when c == 8 {
+                        when i > 0 { poke(vfs_io + i - 1, 0) }
+                    }
+                    when c != 8 {
+                        when c >= 32 {
+                            when i < 250 {
+                                poke(vfs_io + i, c)
+                                poke(vfs_io + i + 1, 0)
+                            }
+                        }
+                    }
+                }
+            }
+            when peek32(desk_win + 76) == 3 {
+                when c == 10 {
+                    i = 0
+                    loop {
+                        poke(desk_win + 200 + i, peek(vfs_full + i))
+                        when peek(vfs_full + i) == 0 { break }
+                        i = i + 1
+                        when i >= 120 { break }
+                    }
+                    poke(desk_win + 200 + i, 0)
+                    val_dfile(1, 0, 0)
+                    poke32(desk_win + 76, 0)
+                    poke(vfs_full, 0)
+                }
+                otherwise {
+                    i = 0
+                    loop {
+                        when peek(vfs_full + i) == 0 { break }
+                        i = i + 1
+                    }
+                    when c == 8 {
+                        when i > 0 {
+                            poke(vfs_full + i - 1, 0)
+                            poke(desk_win + 200 + i - 1, 0)
+                        }
+                    }
+                    when c != 8 {
+                        when c >= 32 {
+                            when i < 120 {
+                                poke(vfs_full + i, c)
+                                poke(vfs_full + i + 1, 0)
+                                poke(desk_win + 200 + i, c)
+                                poke(desk_win + 200 + i + 1, 0)
+                            }
+                        }
+                    }
+                }
+            }
+            when peek32(desk_win + 76) == 1 {
+                when c == 10 {
+                    when peek(vfs_full) == 115 {
+                        when peek(vfs_full + 6) == 32 {
+                            vfs_list(vfs_full + 7)
+                            n = vfs_dents_of(vfs_full + 7, vfs_dents, 4096)
+                            when n > 0 { poke32(desk_win + 100, n) }
+                        }
+                    }
+                    when peek(vfs_full) == 112 {
+                        vfs_pwd()
+                        putchar(10)
+                    }
+                    when peek(vfs_full) == 99 {
+                        when peek(vfs_full + 3) == 32 {
+                            i = 0
+                            loop {
+                                poke(desk_win + 400 + i, peek(vfs_full + 4 + i))
+                                when peek(vfs_full + 4 + i) == 0 { break }
+                                i = i + 1
+                                when i >= 120 { break }
+                            }
+                            poke(desk_win + 400 + i, 0)
+                            vfs_cat(vfs_full + 4)
+                            n = vfs_get(vfs_full + 4, vfs_head, 48)
+                            when n >= 0 {
+                                when n < 64 { poke(vfs_head + n, 0) }
+                            }
+                        }
+                    }
+                    poke32(desk_win + 76, 0)
+                    poke(vfs_full, 0)
+                }
+                otherwise {
+                    i = 0
+                    loop {
+                        when peek(vfs_full + i) == 0 { break }
+                        i = i + 1
+                    }
+                    when c == 8 {
+                        when i > 0 { poke(vfs_full + i - 1, 0) }
+                    }
+                    when c != 8 {
+                        when c >= 32 {
+                            when i < 120 {
+                                poke(vfs_full + i, c)
+                                poke(vfs_full + i + 1, 0)
+                            }
+                        }
+                    }
+                }
+            }
+            when peek32(desk_win + 76) == 4 {
+                val_dset(3, c, 0)
+                when c == 10 { poke32(desk_win + 76, 0) }
+            }
+            when peek32(desk_win + 76) == 5 { val_office(3, c, 0) }
+            when peek32(desk_win + 76) == 6 { val_office(5, c, 0) }
+            when peek32(desk_win + 76) == 7 { val_web(3, c, 0) }
+        }
+        ox = peek32(desk_win + 80)
+        oy = peek32(desk_win + 84)
+        mx = peek32(8208)
+        my = peek32(8212)
+        btn = peek32(8216)
+        when c != 0 { poke32(desk_win + 92, 1) }
+        when mx != ox { poke32(desk_win + 92, 1) }
+        when my != oy { poke32(desk_win + 92, 1) }
+        when btn != peek32(desk_win + 88) { poke32(desk_win + 92, 1) }
+        when peek32(desk_win + 156) {
+            when peek32(12288) - peek32(desk_win + 192) >= 120 {
+                poke32(desk_win + 92, 1)
+                poke32(desk_win + 192, peek32(12288))
+            }
+        }
+        poke32(desk_win + 80, mx)
+        poke32(desk_win + 84, my)
+        poke32(desk_win + 88, btn)
+        when btn != 0 {
+            when peek32(desk_win + 132) == 0 {
+                sw = peek32(desk_win + 68)
+                sh = peek32(desk_win + 72)
+                app = 0
+                when my >= 10 {
+                    when my < 38 {
+                        when mx >= 16 {
+                            when mx < 94 { app = 8 }
+                        }
+                        when mx >= 120 {
+                            when mx < sw - 130 { app = 1 }
+                        }
+                        when mx >= sw - 108 {
+                            when mx < sw - 20 { app = 7 }
+                        }
+                    }
+                }
+                when peek32(desk_win + 324) {
+                    when mx >= 16 {
+                        when mx < 164 {
+                            when my >= 48 {
+                                when my < 216 {
+                                    item = (my - 48) / 28
+                                    when item == 0 { app = 1 }
+                                    when item == 1 { app = 2 }
+                                    when item == 2 { app = 3 }
+                                    when item == 3 { app = 4 }
+                                    when item == 4 { app = 5 }
+                                    when item == 5 { app = 7 }
+                                }
+                            }
+                        }
+                    }
+                }
+                when peek32(desk_win + 328) {
+                    lx = 150
+                    ly = 110
+                    n = 0
+                    loop {
+                        when n >= 12 { break }
+                        tx = lx + 28 + (n - n / 3 * 3) * 190
+                        ty = ly + 52 + n / 3 * 100
+                        when mx >= tx {
+                            when mx < tx + 170 {
+                                when my >= ty {
+                                    when my < ty + 88 {
+                                        app = n + 1
+                                        when n == 1 { app = 10 }
+                                        when n == 2 { app = 11 }
+                                        when n == 3 { app = 12 }
+                                        when n == 4 { app = 2 }
+                                        when n == 5 { app = 3 }
+                                        when n == 6 { app = 4 }
+                                        when n == 7 { app = 5 }
+                                        when n == 8 { app = 13 }
+                                        when n == 9 { app = 14 }
+                                    }
+                                }
+                            }
+                        }
+                        n = n + 1
+                    }
+                    when app == 0 { app = 9 }
+                }
+                k = 0
+                bit = 1
+                loop {
+                    when bit > 32 { break }
+                    mask = peek32(desk_win + 332)
+                    cur = mask
+                    when bit == 2 { cur = cur / 2 }
+                    when bit == 4 { cur = cur / 4 }
+                    when bit == 8 { cur = cur / 8 }
+                    when bit == 16 { cur = cur / 16 }
+                    cur = cur - cur / 2 * 2
+                    when cur {
+                        ix = 24 + k * 64
+                        iy = sh - 72
+                        when mx >= ix {
+                            when mx < ix + 48 {
+                                when my >= iy {
+                                    when my < iy + 48 {
+                                        when bit == 1 { app = 1 }
+                                        when bit == 2 { app = 2 }
+                                        when bit == 4 { app = 3 }
+                                        when bit == 8 { app = 6 }
+                                        when bit == 16 { app = 4 }
+                                        when bit == 32 { app = 14 }
+                                    }
+                                }
+                            }
+                        }
+                        k = k + 1
+                    }
+                    bit = bit * 2
+                }
+                when app == 9 {
+                    poke32(desk_win + 328, 0)
+                }
+                when app == 8 {
+                    when peek32(desk_win + 324) { poke32(desk_win + 324, 0) }
+                    otherwise { poke32(desk_win + 324, 1) }
+                    poke32(desk_win + 328, 0)
+                }
+                when app == 7 {
+                    when peek32(desk_win + 328) { poke32(desk_win + 328, 0) }
+                    otherwise { poke32(desk_win + 328, 1) }
+                    poke32(desk_win + 324, 0)
+                }
+                when app == 1 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    val_wm(11, 0, 0)
+                    poke32(desk_win + 76, 3)
+                    mask = peek32(desk_win + 332)
+                    when mask - mask / 2 * 2 == 0 { poke32(desk_win + 332, mask + 1) }
+                    val_desk_say()
+                }
+                when app == 2 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 0)
+                    val_wm(11, 2, 0)
+                    poke32(desk_win + 76, 2)
+                    mask = peek32(desk_win + 332)
+                    when mask / 2 - mask / 4 * 2 == 0 { poke32(desk_win + 332, mask + 2) }
+                }
+                when app == 3 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 0)
+                    val_wm(11, 2, 0)
+                    poke32(desk_win + 76, 4)
+                    mask = peek32(desk_win + 332)
+                    when mask / 4 - mask / 8 * 2 == 0 { poke32(desk_win + 332, mask + 4) }
+                }
+                when app == 4 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 1)
+                    poke32(desk_win + 76, 0)
+                    val_wm(11, 2, 0)
+                    mask = peek32(desk_win + 332)
+                    when mask / 16 - mask / 32 * 2 == 0 { poke32(desk_win + 332, mask + 16) }
+                }
+                when app == 5 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 2)
+                    poke32(desk_win + 76, 0)
+                    val_wm(11, 2, 0)
+                    mask = peek32(desk_win + 332)
+                    when mask / 16 - mask / 32 * 2 == 0 { poke32(desk_win + 332, mask + 16) }
+                }
+                when app == 10 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 0)
+                    poke32(desk_win + 340, 5)
+                    poke32(desk_win + 76, 5)
+                    val_wm(11, 2, 0)
+                    val_office(1, 0, 0)
+                }
+                when app == 11 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 340, 7)
+                    poke32(desk_win + 76, 0)
+                    val_wm(11, 0, 0)
+                }
+                when app == 12 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 0)
+                    poke32(desk_win + 340, 6)
+                    poke32(desk_win + 76, 6)
+                    val_wm(11, 2, 0)
+                }
+                when app == 13 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 0)
+                    poke32(desk_win + 340, 8)
+                    poke32(desk_win + 76, 0)
+                    val_wm(11, 2, 0)
+                }
+                when app == 14 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    poke32(desk_win + 336, 0)
+                    poke32(desk_win + 340, 9)
+                    poke32(desk_win + 76, 7)
+                    val_wm(11, 2, 0)
+                    mask = peek32(desk_win + 332)
+                    when mask / 32 - mask / 64 * 2 == 0 { poke32(desk_win + 332, mask + 32) }
+                    val_web(1, 0, 0)
+                }
+                when app == 6 {
+                    poke32(desk_win + 324, 0)
+                    poke32(desk_win + 328, 0)
+                    val_wm(11, 0, 0)
+                    poke32(desk_win + 76, 1)
+                    mask = peek32(desk_win + 332)
+                    when mask / 8 - mask / 16 * 2 == 0 { poke32(desk_win + 332, mask + 8) }
+                }
+                when app == 0 {
+                    when my >= peek32(desk_win + 4) {
+                        when my < peek32(desk_win + 4) + 28 {
+                            when mx >= peek32(desk_win) {
+                                when mx < peek32(desk_win) + peek32(desk_win + 8) {
+                                    poke32(desk_win + 64, 0)
+                                    poke32(desk_win + 128, 1)
+                                    poke32(desk_win + 144, mx - peek32(desk_win))
+                                    poke32(desk_win + 148, my - peek32(desk_win + 4))
+                                }
+                            }
+                        }
+                    }
+                    when my >= peek32(desk_win + 36) {
+                        when my < peek32(desk_win + 36) + 28 {
+                            when mx >= peek32(desk_win + 32) {
+                                when mx < peek32(desk_win + 32) + peek32(desk_win + 40) {
+                                    poke32(desk_win + 64, 2)
+                                    poke32(desk_win + 128, 1)
+                                    poke32(desk_win + 144, mx - peek32(desk_win + 32))
+                                    poke32(desk_win + 148, my - peek32(desk_win + 36))
+                                }
+                            }
+                        }
+                    }
+                    when peek32(desk_win + 128) == 0 {
+                        when mx >= peek32(desk_win) {
+                            when mx < peek32(desk_win) + peek32(desk_win + 8) {
+                                when my >= peek32(desk_win + 4) {
+                                    when my < peek32(desk_win + 4) + peek32(desk_win + 12) {
+                                        when peek32(desk_win + 340) == 7 { val_office(6, mx, my) }
+                                        poke32(desk_win + 76, 3)
+                                        mask = peek32(desk_win + 332)
+                                        when mask - mask / 2 * 2 == 0 { poke32(desk_win + 332, mask + 1) }
+                                        when val_dfile(3, mx, my) {
+                                            poke32(desk_win + 76, 1)
+                                            mask = peek32(desk_win + 332)
+                                            when mask / 8 - mask / 16 * 2 == 0 { poke32(desk_win + 332, mask + 8) }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        when mx >= peek32(desk_win + 32) {
+                            when mx < peek32(desk_win + 32) + peek32(desk_win + 40) {
+                                when my >= peek32(desk_win + 36) {
+                                    when my < peek32(desk_win + 36) + peek32(desk_win + 44) {
+                                        when peek32(desk_win + 340) == 6 {
+                                            val_office(8, mx, my)
+                                        }
+                                        when peek32(desk_win + 340) == 5 {
+                                            poke32(desk_win + 76, 5)
+                                        }
+                                        when peek32(desk_win + 76) == 4 {
+                                            poke32(desk_win + 48, peek32(desk_win + 32))
+                                            poke32(desk_win + 52, peek32(desk_win + 36))
+                                            poke32(desk_win + 56, peek32(desk_win + 40))
+                                            poke32(desk_win + 60, peek32(desk_win + 44))
+                                            val_dset(4, mx, my)
+                                        } otherwise {
+                                            when peek32(desk_win + 340) == 9 {
+                                                poke32(desk_win + 76, 7)
+                                            }
+                                            when peek32(desk_win + 340) == 0 {
+                                                poke32(desk_win + 336, 0)
+                                                poke32(desk_win + 76, 2)
+                                                mask = peek32(desk_win + 332)
+                                                when mask / 2 - mask / 4 * 2 == 0 { poke32(desk_win + 332, mask + 2) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            when peek32(desk_win + 128) { val_wm(4, mx, my) }
+            poke32(desk_win + 132, 1)
+        } otherwise {
+            poke32(desk_win + 132, 0)
+            poke32(desk_win + 128, 0)
+            poke32(desk_win + 188, 0)
+        }
+        poke32(desk_win + 104, 0)
+        when peek32(desk_win + 92) {
+            when c == 0 {
+                when btn == 0 {
+                    when peek32(desk_win + 128) == 0 {
+                        when mx != ox { poke32(desk_win + 104, 1) }
+                        when my != oy { poke32(desk_win + 104, 1) }
+                    }
+                }
+            }
+            when peek32(desk_win + 104) {
+                poke32(desk_win + 108, ox)
+                poke32(desk_win + 112, oy)
+            }
+            fate.observe()
+            poke32(desk_win + 152, peek32(12288))
+            val_desk_paint()
+            fate.observe()
+            poke32(desk_win + 116, peek32(12288) - peek32(desk_win + 152))
+        }
+        otherwise { syscall.hw(79, 0, 0) }
     }
     poke32(12488, 0)
     -> 0

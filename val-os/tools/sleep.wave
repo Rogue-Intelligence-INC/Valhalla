@@ -1,0 +1,25 @@
+fn arg_num i {
+    n = arglen(i)
+    v = 0
+    j = 0
+    loop {
+        ? j >= n -> v
+        c = argbyte(i, j)
+        ? c < 48 -> v
+        ? c > 57 -> v
+        v = v * 10 + c - 48
+        j = j + 1
+    }
+    -> v
+}
+
+when argc() < 2 {
+    out "sleep needs milliseconds\n"
+    syscall.exit(1)
+}
+ms = arg_num(1)
+start = bridge.ticks()
+loop {
+    when bridge.ticks() >= start + ms { break }
+}
+syscall.exit(0)

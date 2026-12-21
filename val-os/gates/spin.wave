@@ -1,0 +1,6 @@
+start = bridge.ticks()
+loop {
+    when bridge.ticks() >= start + 1800 { break }
+}
+out "spin done\n"
+syscall.exit(0)

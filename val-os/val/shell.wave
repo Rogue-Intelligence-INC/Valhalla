@@ -1,21 +1,33 @@
 # Val Fate shell. Commands follow the original Val OS CLI.
 
+use val/why
+use val/proc
+use val/adapt
+use val/cpu
+use val/kernel
+use val/bt
+
 buf line 256
 buf arg 256
 buf arg2 256
+buf ipc 256
+buf pipefd 16
+buf saved 256
 line_n = 0
+saved_n = 0
 stopped = 0
+shell_bg = 0
 
 fn cmd_is name {
     n = len(name)
-    when line_n < n { -> 0 }
+    ? line_n < n -> 0
     i = 0
     loop {
         when i >= n {
-            when line_n == n { -> 1 }
+            ? line_n == n -> 1
             -> line[n] == 32
         }
-        when line[i] != name[i] { -> 0 }
+        ? line[i] != name[i] -> 0
         i = i + 1
     }
     -> 0
@@ -24,8 +36,8 @@ fn cmd_is name {
 fn skip_word start {
     i = start
     loop {
-        when i >= line_n { -> i }
-        when line[i] == 32 { -> i }
+        ? i >= line_n -> i
+        ? line[i] == 32 -> i
         i = i + 1
     }
     -> i
@@ -34,8 +46,8 @@ fn skip_word start {
 fn skip_space start {
     i = start
     loop {
-        when i >= line_n { -> i }
-        when line[i] != 32 { -> i }
+        ? i >= line_n -> i
+        ? line[i] != 32 -> i
         i = i + 1
     }
     -> i
@@ -121,22 +133,24 @@ fn read_line {
 }
 
 fn do_help {
-    out "help ls cd pwd cat mkdir rm cp mv echo\n"
+    out "help search cd pwd cat mkdir rm cp mv echo\n"
+    out "touch head tail wc grep find date sleep df du\n"
+    out "sort uniq cut tr tee more diff basename dirname hexdump\n"
     out "uname ps top free fate mode gpu boot probe time pid run compile store clear exit\n"
-    out "preserve gc organize net ping audio usb disk hw drivers\n"
-    out "dns tcp udp desktop\n"
+    out "preserve gc organize net ping wifi bt audio usb disk vol hw drivers adapt gate settings\n"
+    out "dns tcp udp http httpd web desktop nic\n"
+    out "whoami passwd chmod kill halt reboot send recv\n"
+    out "runbg wait jobs fg bg stop why\n"
+    out "id groups useradd userdel fsck stat\n"
 }
 
-fn do_ls {
-    p = first_arg()
-    when p >= line_n {
-        arg[0] = 46
-        arg[1] = 0
-        vfs_list_fate(arg)
-    } otherwise {
-        copy_from(p, arg)
-        vfs_list_fate(arg)
+fn do_search {
+    when first_arg() >= line_n {
+        out "search needs a name\n"
+        -> 0
     }
+    copy_from(first_arg(), arg)
+    when vfs_list(arg) != 0 { out "search found nothing\n" }
 }
 
 fn do_cd {
@@ -150,7 +164,7 @@ fn do_cd {
 
 fn do_cat {
     when first_arg() >= line_n {
-        out "cat needs a file\n"
+        vfs_cat_in()
         -> 0
     }
     copy_from(first_arg(), arg)
@@ -229,16 +243,26 @@ fn do_fate {
     out fate.quality()
     out fate.batch()
     out fate.collapsed()
-    out fate_decide_pool(16)
+    out place_pool(16, 0)
 }
 
 fn do_gpu {
     val_gpu_probe()
     val_gpu_status()
+    when platform.probe() == 3 {
+        val_layer(12, 0, 0, 0, 0, 0, 0)
+        when peek32((desk_win + 1024) + 600) { out "layer ok\n" }
+        otherwise { out "layer fail\n" }
+        val_rend(1, 0, 0)
+        val_rend(4, 0, 0)
+        when peek32(desk_win + 196) { out "rend ok\n" }
+        otherwise { out "rend fail\n" }
+    }
 }
 
 fn do_store {
     val_store_optimize()
+    store_save()
     val_store_status()
 }
 
@@ -257,13 +281,31 @@ fn do_gc {
 
 fn do_organize {
     vfs_organize()
+    why_note(4)
 }
 
 fn do_net {
     when platform.probe() == 3 {
-        out val_net_ip()
-        out val_net_gw()
-        out peek32(12368)
+        prim = syscall.hw(51, 0, 0)
+        out prim
+        out syscall.hw(52, 0, 0)
+        out syscall.hw(62, 0, 0)
+        n = 0
+        j = 0
+        loop {
+            when j >= dev_count() { break }
+            cls = peek32(dev_rec(j) + 8)
+            when cls / 16777216 == 2 { n = n + 1 }
+            j = j + 1
+        }
+        i = 1
+        loop {
+            when i >= n { break }
+            ip = syscall.hw(77, i, 0)
+            when ip > 0 { out ip }
+            i = i + 1
+        }
+        syscall.hw(77, 0, 0)
         -> 0
     }
     out peek32(12364)
@@ -271,9 +313,29 @@ fn do_net {
     out peek32(12372)
 }
 
+fn shell_num addr {
+    n = 0
+    i = 0
+    loop {
+        c = peek(addr + i)
+        ? c < 48 -> n
+        ? c > 57 -> n
+        n = n * 10 + c - 48
+        i = i + 1
+    }
+    -> n
+}
+
 fn do_ping {
     when platform.probe() == 3 {
-        out val_net_ping(0)
+        ip = 0
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            ip = shell_num(arg)
+        }
+        rc = syscall.hw(53, ip, 0)
+        when rc != 0 { out "ping failed\n" }
+        otherwise { out rc }
         -> 0
     }
     out "ping needs bare Val\n"
@@ -310,7 +372,7 @@ fn do_dns {
     }
     copy_from(first_arg(), arg)
     when platform.probe() == 3 {
-        out val_net_dns(arg)
+        out syscall.hw(54, arg, 0)
         -> 0
     }
     out "dns needs bare Val\n"
@@ -318,10 +380,10 @@ fn do_dns {
 
 fn do_udp {
     when platform.probe() == 3 {
-        net_pay[0] = 86
-        net_pay[1] = 65
-        net_pay[2] = 76
-        out val_net_udp(val_net_gw(), 40001, 7, 3)
+        poke(262144, 86)
+        poke(262145, 65)
+        poke(262146, 76)
+        out syscall.hw(55, syscall.hw(52, 0, 0), 40001 + 7 * 65536)
         -> 0
     }
     out "udp needs bare Val\n"
@@ -329,10 +391,64 @@ fn do_udp {
 
 fn do_tcp {
     when platform.probe() == 3 {
-        out val_net_tcp_connect(val_net_gw(), 7)
+        ip = syscall.hw(52, 0, 0)
+        port = 7
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            ip = shell_num(arg)
+        }
+        when second_arg() < line_n {
+            copy_from(second_arg(), arg)
+            port = shell_num(arg)
+        }
+        rc = syscall.hw(56, ip, port)
+        when rc < 0 {
+            out "tcp failed\n"
+            -> 0
+        }
+        syscall.hw(59, rc, 0)
+        out "tcp ok\n"
         -> 0
     }
     out "tcp needs bare Val\n"
+}
+
+fn do_bt {
+    n = val_bt_count()
+    out "bt "
+    out n
+    when n == 0 { out "bt no radio\n" }
+    otherwise {
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            cls = peek32(dev_rec(i) + 8)
+            base = cls / 16777216
+            sub = (cls / 65536) - base * 256
+            when base == 13 {
+                when sub == 17 {
+                    out "bt radio "
+                    out peek32(dev_rec(i))
+                    out peek32(dev_rec(i) + 4)
+                }
+            }
+            i = i + 1
+        }
+        i = 0
+        loop {
+            when i >= val_usb_count() { break }
+            when val_usb_class(i) == 224 {
+                out "bt usb "
+                out i
+            }
+            i = i + 1
+        }
+        when val_bt_start() {
+            out "bt ready\n"
+            out val_bt_addr()
+        }
+    }
+    -> 0
 }
 
 fn do_desktop {
@@ -341,6 +457,33 @@ fn do_desktop {
         -> 0
     }
     out "desktop needs bare Val\n"
+}
+
+fn do_web {
+    when platform.probe() == 3 {
+        when first_arg() < line_n {
+            copy_from(first_arg(), web_host)
+        }
+        when second_arg() < line_n {
+            copy_from(second_arg(), web_path)
+        }
+        when line_n > skip_space(skip_word(second_arg())) {
+            copy_from(skip_space(skip_word(second_arg())), arg)
+            port = 0
+            i = 0
+            loop {
+                c = peek(arg + i)
+                when c == 0 { break }
+                port = port * 10 + c - 48
+                i = i + 1
+            }
+            poke32(web_state + 4, port)
+        }
+        poke32(web_state, 1)
+        val_desktop()
+        -> 0
+    }
+    out "web needs bare Val\n"
 }
 
 fn do_disk {
@@ -354,13 +497,25 @@ fn do_disk {
     out "disk needs bare Val\n"
 }
 
+fn do_vol {
+    when platform.probe() == 3 {
+        out val_disk_backend()
+        when syscall.hw(76, 0, 0) > 0 { out "aux\n" }
+        -> 0
+    }
+    out "vol needs bare Val\n"
+}
+
 fn do_hw {
     val_hw_list()
+    when platform.probe() == 3 { out val_disk_backend() }
 }
 
 fn do_drivers {
-    val_driver_adapt()
+    val_large()
+    val_driver_pipe()
     val_driver_status()
+    why_note(5)
 }
 
 fn do_boot {
@@ -368,6 +523,8 @@ fn do_boot {
     out boot_mode_bits
     out val_kernel_base
     out val_gpu_ok
+    out val_disk_backend()
+    out dev_count()
 }
 
 fn do_mode {
@@ -376,6 +533,10 @@ fn do_mode {
         -> 0
     }
     copy_from(first_arg(), arg)
+    when arg[0] == 109 {
+        when arg[1] == 105 { val_set_mode(1) }
+    }
+    when arg[0] == 102 { val_set_mode(3) }
     when arg[0] == 112 {
         when arg[1] == 101 { val_set_mode(1) }
         when arg[1] == 111 { val_set_mode(3) }
@@ -409,7 +570,15 @@ fn do_run {
         -> 0
     }
     copy_from(first_arg(), arg)
-    out vps_run(arg)
+    when shell_bg {
+        rc = vps_spawn(arg)
+        when rc < 0 { out "run failed\n" }
+        otherwise { out rc }
+        -> 0
+    }
+    rc = vps_run(arg)
+    when rc < 0 { out "run failed\n" }
+    otherwise { out rc }
 }
 
 fn do_compile {
@@ -424,182 +593,838 @@ fn do_compile {
 
 fn dispatch {
     fate on
-    when line_n == 0 { -> 0 }
+    took = 0
+    ? line_n == 0 -> 0
     when cmd_is("help") {
         do_help()
-        -> 0
+        took = 1
+    }
+    when cmd_is("search") {
+        do_search()
+        took = 1
     }
     when cmd_is("ls") {
-        do_ls()
-        -> 0
+        out "files are found by search\n"
+        took = 1
     }
     when cmd_is("cd") {
         do_cd()
-        -> 0
+        took = 1
     }
     when cmd_is("pwd") {
         vfs_pwd()
-        -> 0
+        took = 1
     }
     when cmd_is("cat") {
         do_cat()
-        -> 0
+        took = 1
     }
     when cmd_is("mkdir") {
         do_mkdir()
-        -> 0
+        took = 1
     }
     when cmd_is("rm") {
         do_rm()
-        -> 0
+        took = 1
     }
     when cmd_is("cp") {
         do_cp()
-        -> 0
+        took = 1
     }
     when cmd_is("mv") {
         do_mv()
-        -> 0
+        took = 1
     }
     when cmd_is("echo") {
         do_echo()
-        -> 0
+        took = 1
     }
     when cmd_is("uname") {
         do_uname()
-        -> 0
+        took = 1
     }
     when cmd_is("ps") {
         vfs_ps()
-        -> 0
+        took = 1
     }
     when cmd_is("top") {
         do_top()
-        -> 0
+        took = 1
     }
     when cmd_is("free") {
         do_free()
-        -> 0
+        took = 1
     }
     when cmd_is("fate") {
         do_fate()
-        -> 0
+        took = 1
     }
     when cmd_is("mode") {
         do_mode()
-        -> 0
+        took = 1
     }
     when cmd_is("gpu") {
         do_gpu()
-        -> 0
+        took = 1
     }
     when cmd_is("store") {
         do_store()
-        -> 0
+        took = 1
     }
     when cmd_is("preserve") {
         do_preserve()
-        -> 0
+        took = 1
     }
     when cmd_is("gc") {
         do_gc()
-        -> 0
+        took = 1
     }
     when cmd_is("organize") {
         do_organize()
-        -> 0
+        took = 1
     }
     when cmd_is("net") {
         do_net()
-        -> 0
+        took = 1
     }
     when cmd_is("ping") {
         do_ping()
-        -> 0
+        took = 1
     }
     when cmd_is("audio") {
         do_audio()
-        -> 0
+        took = 1
     }
     when cmd_is("usb") {
         do_usb()
-        -> 0
+        took = 1
     }
     when cmd_is("disk") {
         do_disk()
-        -> 0
+        took = 1
     }
     when cmd_is("dns") {
         do_dns()
-        -> 0
+        took = 1
     }
     when cmd_is("udp") {
         do_udp()
-        -> 0
+        took = 1
     }
     when cmd_is("tcp") {
         do_tcp()
-        -> 0
+        took = 1
     }
     when cmd_is("desktop") {
         do_desktop()
-        -> 0
+        took = 1
+    }
+    when cmd_is("web") {
+        do_web()
+        took = 1
     }
     when cmd_is("hw") {
         do_hw()
-        -> 0
+        took = 1
     }
     when cmd_is("drivers") {
         do_drivers()
-        -> 0
+        took = 1
+    }
+    when cmd_is("adapt") {
+        val_large()
+        took = 1
     }
     when cmd_is("boot") {
         do_boot()
-        -> 0
+        took = 1
     }
     when cmd_is("probe") {
         do_probe()
-        -> 0
+        took = 1
     }
     when cmd_is("time") {
         do_time()
-        -> 0
+        took = 1
     }
     when cmd_is("pid") {
         out vps_pid()
-        -> 0
+        took = 1
     }
     when cmd_is("run") {
         do_run()
-        -> 0
+        took = 1
     }
     when cmd_is("compile") {
         do_compile()
-        -> 0
+        took = 1
     }
     when cmd_is("clear") {
         emit "\x1b[2J\x1b[H"
-        -> 0
+        took = 1
     }
     when cmd_is("exit") {
+        when platform.probe() == 3 {
+            when syscall.hw(30, 0, 0) > 1 {
+                out "exit needs wait\n"
+                -> 0
+            }
+        }
         stopped = 1
+        took = 1
+    }
+    when cmd_is("whoami") {
+        val_whoami()
+        took = 1
+    }
+    when cmd_is("http") {
+        when first_arg() >= line_n {
+            out "http needs a host\n"
+            -> 0
+        }
+        copy_from(first_arg(), arg)
+        when second_arg() >= line_n {
+            arg2[0] = 47
+            arg2[1] = 0
+        } otherwise {
+            copy_from(second_arg(), arg2)
+        }
+        port = 80
+        when line_n > skip_space(skip_word(second_arg())) {
+            copy_from(skip_space(skip_word(second_arg())), arg)
+            port = 0
+            i = 0
+            loop {
+                c = peek(arg + i)
+                when c == 0 { break }
+                port = port * 10 + c - 48
+                i = i + 1
+            }
+            copy_from(first_arg(), arg)
+        }
+        when val_http_get(arg, arg2, port) != 0 { out "http failed\n" }
+        took = 1
+    }
+    when cmd_is("httpd") {
+        copy_from(first_arg(), arg)
+        when first_arg() >= line_n {
+            arg[0] = 47
+            arg[1] = 119
+            arg[2] = 119
+            arg[3] = 119
+            arg[4] = 46
+            arg[5] = 116
+            arg[6] = 120
+            arg[7] = 116
+            arg[8] = 0
+        }
+        val_http_serve(80, arg)
+        took = 1
+    }
+    when cmd_is("kill") {
+        when first_arg() >= line_n {
+            out "kill needs a pid\n"
+            -> 0
+        }
+        copy_from(first_arg(), arg)
+        pid = 0
+        i = 0
+        loop {
+            c = peek(arg + i)
+            when c == 0 { break }
+            when c < 48 { break }
+            when c > 57 { break }
+            pid = pid * 10 + c - 48
+            i = i + 1
+        }
+        when vps_kill(pid) != 0 { out "kill failed\n" }
+        took = 1
+    }
+    when cmd_is("chmod") {
+        when second_arg() >= line_n {
+            out "chmod needs mode and path\n"
+            -> 0
+        }
+        copy_from(first_arg(), arg2)
+        mode = 0
+        i = 0
+        loop {
+            c = peek(arg2 + i)
+            when c == 0 { break }
+            when c < 48 { break }
+            when c > 55 { break }
+            mode = mode * 8 + c - 48
+            i = i + 1
+        }
+        copy_from(second_arg(), arg)
+        when platform.probe() == 3 {
+            when syscall.hw(28, arg, mode) != 0 { out "chmod failed\n" }
+        }
+        took = 1
+    }
+    when cmd_is("passwd") {
+        val_passwd()
+        took = 1
+    }
+    when cmd_is("send") {
+        when second_arg() >= line_n {
+            out "send needs a pid and text\n"
+            -> 0
+        }
+        copy_from(first_arg(), arg)
+        pid = 0
+        i = 0
+        loop {
+            c = peek(arg + i)
+            when c == 0 { break }
+            when c < 48 { break }
+            when c > 57 { break }
+            pid = pid * 10 + c - 48
+            i = i + 1
+        }
+        n = copy_from(second_arg(), arg)
+        poke(ipc, n - (n / 256) * 256)
+        poke(ipc + 1, n / 256)
+        i = 0
+        loop {
+            when i >= n { break }
+            poke(ipc + 2 + i, peek(arg + i))
+            i = i + 1
+        }
+        when vps_send(pid, ipc) < 0 { out "send failed\n" }
+        took = 1
+    }
+    when cmd_is("recv") {
+        n = vps_recv(ipc)
+        when n < 0 {
+            out "recv empty\n"
+            -> 0
+        }
+        i = 0
+        loop {
+            when i >= n { break }
+            putchar(peek(ipc + 2 + i))
+            i = i + 1
+        }
+        putchar(10)
+        took = 1
+    }
+    when cmd_is("halt") {
+        when vps_halt() != 0 { out "halt needs root\n" }
+        took = 1
+    }
+    when cmd_is("reboot") {
+        when vps_reboot() != 0 { out "reboot needs root\n" }
+        took = 1
+    }
+    when cmd_is("runbg") {
+        when first_arg() >= line_n {
+            out "runbg needs a wave file\n"
+            -> 0
+        }
+        copy_from(first_arg(), arg)
+        rc = vps_spawn(arg)
+        when rc < 0 { out "runbg failed\n" }
+        otherwise { out rc }
+        took = 1
+    }
+    when cmd_is("wait") {
+        rc = vps_waitjob(0)
+        when rc == 0 - 2 { out "job stopped\n" }
+        otherwise {
+            when rc < 0 { out "wait failed\n" }
+        }
+        took = 1
+    }
+    when cmd_is("jobs") {
+        out "PID STATE UID POOL CORE\n"
+        jobs_n = 0
+        i = 0
+        loop {
+            rec = syscall.hw(22, i, 0)
+            when rec != 0 {
+                pid = rec - (rec / 65536) * 65536
+                when pid != 1 {
+                    vfs_dec(pid)
+                    putchar(32)
+                    vfs_dec((rec / 65536) - (rec / 16777216) * 256)
+                    putchar(32)
+                    vfs_dec((rec / 16777216) - (rec / 4294967296) * 256)
+                    putchar(32)
+                    vfs_dec((rec / 4294967296) - (rec / 1099511627776) * 256)
+                    putchar(32)
+                    vfs_dec(rec / 1099511627776)
+                    putchar(10)
+                    jobs_n = jobs_n + 1
+                }
+            }
+            i = i + 1
+            when i >= 8 { break }
+        }
+        when jobs_n == 0 { out "no jobs\n" }
+        took = 1
+    }
+    when cmd_is("why") {
+        why_show()
+        took = 1
+    }
+    when took == 0 {
+        n = 0
+        loop {
+            when n >= line_n { break }
+            when line[n] == 32 { break }
+            when n >= 24 { break }
+            ipc[n] = line[n]
+            n = n + 1
+        }
+        when n > 0 {
+            ipc[n] = 0
+            arg[0] = 47
+            arg[1] = 116
+            arg[2] = 111
+            arg[3] = 111
+            arg[4] = 108
+            arg[5] = 115
+            arg[6] = 47
+            i = 0
+            loop {
+                when i >= n { break }
+                arg[7 + i] = ipc[i]
+                i = i + 1
+            }
+            arg[7 + n] = 46
+            arg[8 + n] = 119
+            arg[9 + n] = 97
+            arg[10 + n] = 118
+            arg[11 + n] = 101
+            arg[12 + n] = 0
+            when syscall.stat(arg, ipc) == 0 {
+                copy_from(first_arg(), arg2)
+                when second_arg() >= line_n { ipc[0] = 0 }
+                otherwise { copy_from(second_arg(), ipc) }
+                p = skip_space(skip_word(second_arg()))
+                ipc[128] = 0
+                when p < line_n {
+                    i = 0
+                    loop {
+                        when p + i >= line_n { break }
+                        when line[p + i] == 32 { break }
+                        when i >= 120 { break }
+                        ipc[128 + i] = line[p + i]
+                        i = i + 1
+                    }
+                    ipc[128 + i] = 0
+                }
+                vps_observe()
+                when platform.probe() == 3 {
+                    when peek(ipc + 128) != 0 { rc = syscall.exec4(arg, arg2, ipc, ipc + 128) }
+                    otherwise {
+                        when peek(ipc) != 0 { rc = syscall.exec4(arg, arg2, ipc, "") }
+                        otherwise {
+                            when peek(arg2) != 0 { rc = syscall.exec2(arg, arg2) }
+                            otherwise { rc = syscall.exec2("wave", arg) }
+                        }
+                    }
+                    syscall.wait(rc)
+                    when rc < 0 { out "tool failed\n" }
+                }
+                otherwise {
+                    rc = vps_run(arg)
+                    when rc < 0 { out "tool failed\n" }
+                }
+                took = 1
+            }
+        }
+        when took == 0 {
+            when shell_admin() == 0 { out "unknown command\n" }
+        }
+    }
+    -> 0
+}
+
+fn shell_admin {
+    when cmd_is("vol") {
+        do_vol()
+        -> 1
+    }
+    when cmd_is("gate") {
+        when peek32(0x1213000) { out "small pass\n" } otherwise { out "small hold\n" }
+        when peek32(0x1213004) { out "large pass\n" } otherwise { out "large hold\n" }
+        when peek32(0x1213008) == 0 { out "held none\n" } otherwise { out "held some\n" }
+        -> 1
+    }
+    when cmd_is("settings") {
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            when arg[0] == 109 { val_set_mode(1) }
+            when arg[0] == 98 { val_set_mode(2) }
+            when arg[0] == 102 { val_set_mode(3) }
+            when arg[0] == 108 {
+                p = skip_word(first_arg())
+                when p < line_n {
+                    copy_from(p, arg2)
+                    n = shell_num(arg2)
+                    when n < 40 { n = 40 }
+                    when n > 100 { n = 100 }
+                    fate.limit(n)
+                    val_adapt()
+                }
+            }
+        }
+        out "mode "
+        out val_mode
+        out "limit "
+        out fate.limit()
+        out "pool0 "
+        out peek64(888968)
+        out "pool1 "
+        out peek64(889000)
+        out "pool2 "
+        out peek64(889032)
+        out "pool3 "
+        out peek64(889064)
+        wifi_n = 0
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            when peek32(dev_rec(i) + 16) == 16 { wifi_n = wifi_n + 1 }
+            i = i + 1
+        }
+        out "wifi "
+        out wifi_n
+        -> 1
+    }
+    when cmd_is("bt") {
+        do_bt()
+        -> 1
+    }
+    when cmd_is("wifi") {
+        wifi_n = 0
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            rec = dev_rec(i)
+            when peek32(rec + 16) == 16 {
+                out "wifi radio "
+                out peek32(rec)
+                out peek32(rec + 4)
+                out peek32(rec + 20)
+                wifi_n = wifi_n + 1
+            }
+            i = i + 1
+        }
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            when arg[0] == 99 {
+                when wifi_n == 0 { out "wifi no radio\n" }
+                otherwise {
+                    arg2[0] = 0
+                    when second_arg() < line_n { copy_from(second_arg(), arg2) }
+                    rc = syscall.hw(78, arg2, 0)
+                    when rc > 0 {
+                        if_mark(16, 3)
+                        out "wifi connected\n"
+                        out rc
+                    } otherwise { out "wifi connect failed\n" }
+                }
+                -> 1
+            }
+        }
+        out wifi_n
+        when wifi_n == 0 { out "wifi no radio\n" }
+        -> 1
+    }
+    when cmd_is("id") {
+        val_id()
+        -> 1
+    }
+    when cmd_is("groups") {
+        val_groups()
+        -> 1
+    }
+    when cmd_is("useradd") {
+        when first_arg() >= line_n { out "useradd needs a name\n" }
+        otherwise {
+            copy_from(first_arg(), arg)
+            val_useradd(arg)
+        }
+        -> 1
+    }
+    when cmd_is("userdel") {
+        when first_arg() >= line_n { out "userdel needs a name\n" }
+        otherwise {
+            copy_from(first_arg(), arg)
+            val_userdel(arg)
+        }
+        -> 1
+    }
+    when cmd_is("fsck") {
+        rc = syscall.hw(98, 0, 0)
+        when rc == 0 { out "fsck clean\n" }
+        otherwise { out "fsck repaired\n" }
+        -> 1
+    }
+    when cmd_is("stat") {
+        when first_arg() >= line_n { out "stat needs a path\n" }
+        otherwise {
+            copy_from(first_arg(), arg)
+            when syscall.stat(arg, ipc) != 0 { out "stat failed\n" }
+            otherwise {
+                out "size "
+                out peek32(ipc + 48)
+                out "time "
+                out peek32(ipc + 56)
+                out "gid "
+                out peek32(ipc + 32)
+            }
+        }
+        -> 1
+    }
+    when cmd_is("stop") {
+        when first_arg() >= line_n { out "stop needs a pid\n" }
+        otherwise {
+            copy_from(first_arg(), arg)
+            when syscall.hw(45, shell_num(arg), 19) != 0 { out "stop failed\n" }
+        }
+        -> 1
+    }
+    when cmd_is("bg") {
+        when first_arg() >= line_n { out "bg needs a pid\n" }
+        otherwise {
+            copy_from(first_arg(), arg)
+            when syscall.hw(45, shell_num(arg), 18) != 0 { out "bg failed\n" }
+        }
+        -> 1
+    }
+    when cmd_is("cpus") {
+        out cpu_count()
+        -> 1
+    }
+    when cmd_is("core") {
+        out syscall.hw(67, 0, 0)
+        -> 1
+    }
+    when cmd_is("cards") {
+        out cpu_cards()
+        -> 1
+    }
+    when cmd_is("nic") {
+        n = 0
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            n = shell_num(arg)
+        }
+        out syscall.hw(77, n, 0)
+        -> 1
+    }
+    when cmd_is("nics") {
+        n = 0
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            cls = peek32(dev_rec(i) + 8)
+            when cls / 16777216 == 2 { n = n + 1 }
+            i = i + 1
+        }
+        out n
+        -> 1
+    }
+    when cmd_is("fg") {
+        when first_arg() >= line_n { out "fg needs a pid\n" }
+        otherwise {
+            copy_from(first_arg(), arg)
+            pid = shell_num(arg)
+            syscall.hw(45, pid, 18)
+            rc = vps_waitjob(pid)
+            when rc < 0 { out "fg failed\n" }
+        }
+        -> 1
+    }
+    -> 0
+}
+
+fn shell_exec {
+    shell_bg = 0
+    loop {
+        when line_n <= 0 { break }
+        when line[line_n - 1] != 32 { break }
+        line_n = line_n - 1
+        line[line_n] = 0
+    }
+    when line_n > 0 {
+        when line[line_n - 1] == 38 {
+            shell_bg = 1
+            line_n = line_n - 1
+            line[line_n] = 0
+        }
+    }
+    bar = line_n
+    gt = line_n
+    lt = line_n
+    i = 0
+    loop {
+        when i >= line_n { break }
+        when line[i] == 124 { bar = i }
+        when line[i] == 62 { gt = i }
+        when line[i] == 60 { lt = i }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= line_n { break }
+        saved[i] = line[i]
+        i = i + 1
+    }
+    saved[line_n] = 0
+    saved_n = line_n
+    when bar < line_n {
+        when platform.probe() == 3 {
+            when syscall.hw(32, pipefd, 0) != 0 {
+                out "pipe failed\n"
+                -> 0
+            }
+        }
+        rfd = peek64(pipefd)
+        wfd = peek64(pipefd + 8)
+        left = bar
+        loop {
+            when left <= 0 { break }
+            when saved[left - 1] != 32 { break }
+            left = left - 1
+        }
+        i = 0
+        loop {
+            when i >= left { break }
+            line[i] = saved[i]
+            i = i + 1
+        }
+        line[left] = 0
+        line_n = left
+        when platform.probe() == 3 {
+            syscall.hw(33, wfd, 1)
+            syscall.close(wfd)
+        }
+        dispatch()
+        when platform.probe() == 3 { syscall.hw(36, 0, 0) }
+        right = bar + 1
+        loop {
+            when right >= saved_n { break }
+            when saved[right] != 32 { break }
+            right = right + 1
+        }
+        i = 0
+        loop {
+            when right + i >= saved_n { break }
+            line[i] = saved[right + i]
+            i = i + 1
+        }
+        line[i] = 0
+        line_n = i
+        when platform.probe() == 3 {
+            syscall.hw(33, rfd, 0)
+            syscall.close(rfd)
+        }
+        dispatch()
+        when platform.probe() == 3 { syscall.hw(36, 0, 0) }
+        i = 0
+        loop {
+            when i >= saved_n { break }
+            line[i] = saved[i]
+            i = i + 1
+        }
+        line[saved_n] = 0
+        line_n = saved_n
+        shell_bg = 0
         -> 0
     }
-    out "unknown command\n"
+    when lt < line_n {
+        p = skip_space(lt + 1)
+        n = 0
+        i = p
+        loop {
+            when i >= line_n { break }
+            when line[i] == 32 { break }
+            when line[i] == 62 { break }
+            arg[n] = line[i]
+            n = n + 1
+            i = i + 1
+        }
+        arg[n] = 0
+        fd = syscall.open(arg, 0, 0)
+        when fd < 0 {
+            out "redirect failed\n"
+            -> 0
+        }
+        when platform.probe() == 3 { syscall.hw(33, fd, 0) }
+        syscall.close(fd)
+        when gt >= line_n {
+            line_n = lt
+            loop {
+                when line_n <= 0 { break }
+                when line[line_n - 1] != 32 { break }
+                line_n = line_n - 1
+            }
+            line[line_n] = 0
+        }
+    }
+    when gt < line_n {
+        p = skip_space(gt + 1)
+        n = 0
+        i = p
+        loop {
+            when i >= line_n { break }
+            when line[i] == 32 { break }
+            when line[i] == 60 { break }
+            arg[n] = line[i]
+            n = n + 1
+            i = i + 1
+        }
+        arg[n] = 0
+        fd = syscall.open(arg, 577, 420)
+        when fd < 0 {
+            out "redirect failed\n"
+            -> 0
+        }
+        when platform.probe() == 3 { syscall.hw(33, fd, 1) }
+        syscall.close(fd)
+        cut = gt
+        when lt < cut { cut = lt }
+        line_n = cut
+        loop {
+            when line_n <= 0 { break }
+            when line[line_n - 1] != 32 { break }
+            line_n = line_n - 1
+        }
+        line[line_n] = 0
+    }
+    dispatch()
+    when platform.probe() == 3 { syscall.hw(36, 0, 0) }
+    i = 0
+    loop {
+        when i >= saved_n { break }
+        line[i] = saved[i]
+        i = i + 1
+    }
+    line[saved_n] = 0
+    line_n = saved_n
+    shell_bg = 0
+    -> 0
 }
 
 fn val_shell_args {
     load_argv_line()
-    dispatch()
+    shell_exec()
     val_adapt()
 }
 
 fn val_shell {
+    stopped = 0
+    shell_bg = 0
     out "Welcome to Val-OS Fate Shell\n"
     loop {
         emit "val-os# "
         alive = read_line()
-        dispatch()
+        shell_exec()
         val_adapt()
         when stopped { break }
         when alive == 0 { break }

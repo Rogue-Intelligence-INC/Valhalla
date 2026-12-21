@@ -31,6 +31,11 @@
 #define GPU_SLOT_CAPS     0xC8
 #define GPU_SLOT_GLREADY  0xD0
 #define GPU_SLOT_FWUSED   0xD8
+#define GPU_SLOT_TIME_US  0xE0
+#define GPU_SLOT_BRIDGE_US 0xE8
+
+#define GPU_DISPATCH_SYSCALL 2
+#define GPU_SYSCALL_NR 0x1000
 
 #define GPU_OP_RULE 1
 #define GPU_OP_ADD  2
@@ -42,7 +47,7 @@
 #define GPU_OP_PROBE 8
 #define GPU_OP_PIXFILL 9
 
-#define GPU_LOOP_MIN 64
+#define GPU_JOB_MAX_N 65536u
 
 #define GPU_BACKEND_NONE    0
 #define GPU_BACKEND_CPU     1
@@ -90,5 +95,14 @@ typedef struct {
     int64_t c1;
     int64_t clast;
 } GpuRspHdr;
+
+static inline int gpu_job_needs_b(uint32_t op) {
+    return op == GPU_OP_ADD || op == GPU_OP_MUL || op == GPU_OP_SUB || op == GPU_OP_DOT;
+}
+
+static inline int gpu_job_has_vector(uint32_t op) {
+    return op == GPU_OP_FILL || op == GPU_OP_ADD || op == GPU_OP_MUL ||
+           op == GPU_OP_SUB || op == GPU_OP_PIXFILL;
+}
 
 #endif

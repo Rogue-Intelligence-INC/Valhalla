@@ -1,0 +1,44 @@
+buf path 192
+buf io 512
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+when argc() < 2 {
+    out "head needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "head failed\n"
+    syscall.exit(1)
+}
+lines = 0
+loop {
+    n = syscall.read(fd, io, 512)
+    when n <= 0 { break }
+    i = 0
+    loop {
+        when i >= n { break }
+        putchar(peek(io + i))
+        when peek(io + i) == 10 {
+            lines = lines + 1
+            when lines >= 10 { break }
+        }
+        i = i + 1
+    }
+    when lines >= 10 { break }
+}
+syscall.close(fd)
+syscall.exit(0)

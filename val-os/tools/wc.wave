@@ -1,0 +1,43 @@
+buf path 192
+buf io 512
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+when argc() < 2 {
+    out "wc needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "wc failed\n"
+    syscall.exit(1)
+}
+bytes = 0
+lines = 0
+loop {
+    n = syscall.read(fd, io, 512)
+    when n <= 0 { break }
+    bytes = bytes + n
+    i = 0
+    loop {
+        when i >= n { break }
+        when peek(io + i) == 10 { lines = lines + 1 }
+        i = i + 1
+    }
+}
+syscall.close(fd)
+out lines
+out bytes
+syscall.exit(0)

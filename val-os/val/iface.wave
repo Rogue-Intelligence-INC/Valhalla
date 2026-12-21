@@ -1,0 +1,187 @@
+# Generic device interface. Every inventoried device is opened through one probe.
+# Class drivers bind the controller. Specialized Wave drivers take over packet and sector paths.
+
+use val/hw
+use val/dev
+
+fn if_probe i {
+    rec = dev_rec(i)
+    loc = peek32(rec)
+    driver = peek32(rec + 16)
+    ids = peek32(rec + 4)
+    vendor = ids - (ids / 65536) * 65536
+    cls = peek32(rec + 8)
+    prog = (cls / 256) - (cls / 65536) * 256
+    bus = loc / 65536
+    slot = (loc - bus * 65536) / 256
+    func = loc - bus * 65536 - slot * 256
+    bind = 1
+    when loc < 16711680 { hw_pci_enable(bus, slot, func) }
+    when driver == 5 {
+        bar = hw_bar(bus, slot, func, 16)
+        when bar != 0 {
+            poke32(rec + 12, bar)
+            when vendor == 32902 {
+                when hw_r32(bar + 21504) != 0 { bind = 2 }
+            } otherwise {
+                when hw_r32(bar) != 4294967295 { bind = 2 }
+            }
+        }
+        when bind < 2 {
+            io = hw_iobar(bus, slot, func, 16)
+            when io != 0 {
+                poke32(rec + 12, io)
+                bind = 2
+            }
+        }
+    }
+    when driver == 4 {
+        when prog == 48 {
+            bar = hw_bar(bus, slot, func, 16)
+            when bar != 0 {
+                poke32(rec + 12, bar)
+                when hw_r8(bar) != 0 { bind = 2 }
+            }
+        }
+        when prog == 32 {
+            bar = hw_bar(bus, slot, func, 16)
+            when bar != 0 {
+                poke32(rec + 12, bar)
+                when hw_r8(bar) != 0 { bind = 2 }
+            }
+        }
+        when prog == 16 {
+            bar = hw_bar(bus, slot, func, 16)
+            when bar != 0 {
+                poke32(rec + 12, bar)
+                when hw_r32(bar) != 0 { bind = 2 }
+            }
+        }
+        when prog < 16 {
+            port = hw_iobar(bus, slot, func, 32)
+            when port == 0 { port = hw_iobar(bus, slot, func, 16) }
+            when port != 0 {
+                poke32(rec + 12, port)
+                bind = 2
+            }
+        }
+    }
+    when driver == 2 {
+        bar = hw_bar(bus, slot, func, 36)
+        when bar != 0 {
+            poke32(rec + 12, bar)
+            hw_w32(bar + 4, hw_or(hw_r32(bar + 4), 2147483648))
+            when hw_r32(bar + 12) != 0 { bind = 2 }
+        }
+    }
+    when driver == 3 {
+        bar = hw_bar(bus, slot, func, 16)
+        when bar != 0 {
+            poke32(rec + 12, bar)
+            when hw_r64(bar) != 0 { bind = 2 }
+        }
+    }
+    when driver == 1 { bind = 2 }
+    when driver == 12 {
+        bar0 = hw_pci_read(bus, slot, func, 16)
+        bar1 = hw_pci_read(bus, slot, func, 20)
+        when hw_bit(bar0, 0) == 1 {
+            when hw_bit(bar1, 0) == 1 {
+                poke32(rec + 12, bar0 - hw_and(bar0, 3))
+                bind = 2
+            }
+        }
+        when bind < 2 {
+            bar = hw_bar(bus, slot, func, 16)
+            when bar != 0 {
+                poke32(rec + 12, bar)
+                bind = 2
+            }
+        }
+    }
+    when driver == 6 {
+        when peek32(4116) != 0 { bind = 2 }
+        when bind < 2 {
+            bar = hw_bar(bus, slot, func, 16)
+            when bar != 0 {
+                poke32(rec + 12, bar)
+                bind = 2
+            }
+        }
+    }
+    when driver == 10 {
+        bar = hw_bar(bus, slot, func, 16)
+        when bar != 0 {
+            poke32(rec + 12, bar)
+            bind = 2
+        }
+    }
+    when driver == 7 { bind = 2 }
+    when driver == 8 { bind = 2 }
+    when driver == 9 {
+        bar = hw_bar(bus, slot, func, 16)
+        when bar != 0 {
+            poke32(rec + 12, bar)
+            bind = 2
+        }
+    }
+    when driver == 11 { bind = 2 }
+    when driver == 13 { bind = 2 }
+    when driver == 16 {
+        bar = hw_bar(bus, slot, func, 16)
+        when bar != 0 {
+            poke32(rec + 12, bar)
+            when hw_r32(bar) != 4294967295 { bind = 2 }
+        }
+        when bind < 2 {
+            io = hw_iobar(bus, slot, func, 16)
+            when io != 0 {
+                poke32(rec + 12, io)
+                bind = 2
+            }
+        }
+    }
+    when driver == 14 {
+        bind = 1
+    }
+    when peek32(dev_route(i)) == 2 {
+        when bind < 2 {
+            bar = hw_bar(bus, slot, func, 16)
+            when bar != 0 {
+                poke32(rec + 12, bar)
+                bind = 2
+            }
+        }
+    }
+    poke32(rec + 20, bind)
+    -> bind
+}
+
+fn if_mark driver bind {
+    i = 0
+    n = dev_count()
+    loop {
+        ? i >= n -> 0
+        rec = dev_rec(i)
+        when peek32(rec + 16) == driver {
+            ids = peek32(rec + 4)
+            vendor = ids - (ids / 65536) * 65536
+            cls = peek32(rec + 8)
+            prog = (cls / 256) - (cls / 65536) * 256
+            live = 1
+            when driver == 5 {
+                live = 0
+                when vendor == 32902 { live = 1 }
+                when vendor == 4332 { live = 1 }
+            }
+            when driver == 4 {
+                when prog != 48 { live = 0 }
+            }
+            when live {
+                when peek32(rec + 20) < bind { poke32(rec + 20, bind) }
+            }
+        }
+        i = i + 1
+    }
+    -> 0
+}

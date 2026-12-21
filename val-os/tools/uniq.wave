@@ -1,0 +1,87 @@
+buf path 192
+buf io 512
+buf line 256
+buf prev 256
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+fn same n {
+    i = 0
+    loop {
+        ? i >= n -> peek(prev + i) == 0
+        ? peek(line + i) != peek(prev + i) -> 0
+        i = i + 1
+    }
+    -> 1
+}
+
+fn uniq_keep n {
+    i = 0
+    loop {
+        when i >= n { break }
+        putchar(peek(line + i))
+        poke(prev + i, peek(line + i))
+        i = i + 1
+    }
+    poke(prev + n, 0)
+    putchar(10)
+}
+
+when argc() < 2 {
+    out "uniq needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "uniq failed\n"
+    syscall.exit(1)
+}
+poke(prev, 0)
+ln = 0
+seen = 0
+loop {
+    n = syscall.read(fd, io, 512)
+    when n <= 0 { break }
+    i = 0
+    loop {
+        when i >= n { break }
+        c = peek(io + i)
+        when c == 10 {
+            when seen == 0 {
+                uniq_keep(ln)
+                seen = 1
+            }
+            otherwise {
+                when same(ln) == 0 { uniq_keep(ln) }
+            }
+            ln = 0
+        }
+        otherwise {
+            when ln < 255 {
+                poke(line + ln, c)
+                ln = ln + 1
+            }
+        }
+        i = i + 1
+    }
+}
+when ln > 0 {
+    when seen == 0 { uniq_keep(ln) }
+    otherwise {
+        when same(ln) == 0 { uniq_keep(ln) }
+    }
+}
+syscall.close(fd)
+syscall.exit(0)

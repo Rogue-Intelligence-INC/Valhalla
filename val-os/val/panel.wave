@@ -1,0 +1,251 @@
+# Val panel. One menu, one search bar, task icons, and the app launcher.
+
+use val/gpu
+use val/user
+
+fn val_round x y w h color alpha {
+    r = 8
+    when w < 24 { r = 4 }
+    when h < 24 { r = 4 }
+    val_layer(3, x + r, y, w - r * 2, h, color, alpha)
+    val_layer(3, x, y + r, w, h - r * 2, color, alpha)
+    val_layer(3, x + 2, y + 2, r - 2, r - 2, color, alpha)
+    val_layer(3, x + w - r, y + 2, r - 2, r - 2, color, alpha)
+    val_layer(3, x + 2, y + h - r, r - 2, r - 2, color, alpha)
+    val_layer(3, x + w - r, y + h - r, r - 2, r - 2, color, alpha)
+    -> 0
+}
+
+fn val_panel {
+    sw = peek32(desk_win + 68)
+    sh = peek32(desk_win + 72)
+    when sw < 1 { sw = 1024 }
+    when sh < 1 { sh = 768 }
+    glass = 150
+    when peek32(desk_win + 124) == 0 { glass = 0 }
+    val_layer(3, 0, 0, sw, 48, 1058848, glass)
+    val_round(16, 10, 78, 28, 4210816, 220)
+    poke(desk_win + 600, 77)
+    poke(desk_win + 601, 69)
+    poke(desk_win + 602, 78)
+    poke(desk_win + 603, 85)
+    poke(desk_win + 604, 0)
+    val_layer(6, 28, 16, desk_win + 600, 16777215, 4, 0)
+    val_round(120, 10, sw - 250, 28, 2438686, 190)
+    when peek(desk_win + 200) {
+        val_layer(6, 136, 16, desk_win + 200, 16777215, 28, 0)
+    } otherwise {
+        poke(desk_win + 600, 83)
+        poke(desk_win + 601, 69)
+        poke(desk_win + 602, 65)
+        poke(desk_win + 603, 82)
+        poke(desk_win + 604, 67)
+        poke(desk_win + 605, 72)
+        poke(desk_win + 606, 0)
+        val_layer(6, 136, 16, desk_win + 600, 12632256, 6, 0)
+    }
+    val_round(sw - 108, 10, 88, 28, 8421504, 210)
+    poke(desk_win + 600, 65)
+    poke(desk_win + 601, 80)
+    poke(desk_win + 602, 80)
+    poke(desk_win + 603, 83)
+    poke(desk_win + 604, 0)
+    val_layer(6, sw - 92, 16, desk_win + 600, 16777215, 4, 0)
+    when peek(vuser_name) {
+        val_layer(6, sw - 200, 16, vuser_name, 14737632, 6, 0)
+    }
+    k = 0
+    bit = 1
+    loop {
+        when bit > 32 { break }
+        mask = peek32(desk_win + 332)
+        cur = mask
+        when bit == 2 { cur = cur / 2 }
+        when bit == 4 { cur = cur / 4 }
+        when bit == 8 { cur = cur / 8 }
+        when bit == 16 { cur = cur / 16 }
+        when bit == 32 { cur = cur / 32 }
+        cur = cur - cur / 2 * 2
+        when cur {
+            ix = 24 + k * 64
+            iy = sh - 72
+            color = 2438686
+            when bit == 1 {
+                when peek32(desk_win + 76) == 3 { color = 4210816 }
+            }
+            when bit == 2 {
+                when peek32(desk_win + 76) == 2 { color = 4210816 }
+            }
+            when bit == 4 {
+                when peek32(desk_win + 76) == 4 { color = 4210816 }
+            }
+            val_round(ix, iy, 48, 48, color, 210)
+            when bit == 1 {
+                poke(desk_win + 600, 70)
+                poke(desk_win + 601, 0)
+            }
+            when bit == 2 {
+                poke(desk_win + 600, 78)
+                poke(desk_win + 601, 0)
+            }
+            when bit == 4 {
+                poke(desk_win + 600, 83)
+                poke(desk_win + 601, 0)
+            }
+            when bit == 8 {
+                poke(desk_win + 600, 68)
+                poke(desk_win + 601, 0)
+            }
+            when bit == 16 {
+                poke(desk_win + 600, 82)
+                poke(desk_win + 601, 0)
+            }
+            when bit == 32 {
+                poke(desk_win + 600, 87)
+                poke(desk_win + 601, 0)
+            }
+            val_layer(6, ix + 18, iy + 16, desk_win + 600, 16777215, 1, 0)
+            k = k + 1
+        }
+        bit = bit * 2
+    }
+    when peek32(desk_win + 324) {
+        val_round(16, 48, 148, 176, 1714750, 200)
+        poke(desk_win + 600, 83)
+        poke(desk_win + 601, 69)
+        poke(desk_win + 602, 65)
+        poke(desk_win + 603, 82)
+        poke(desk_win + 604, 67)
+        poke(desk_win + 605, 72)
+        poke(desk_win + 606, 0)
+        val_layer(6, 28, 58, desk_win + 600, 16777215, 6, 0)
+        poke(desk_win + 600, 78)
+        poke(desk_win + 601, 79)
+        poke(desk_win + 602, 84)
+        poke(desk_win + 603, 69)
+        poke(desk_win + 604, 0)
+        val_layer(6, 28, 86, desk_win + 600, 16777215, 4, 0)
+        poke(desk_win + 600, 83)
+        poke(desk_win + 601, 69)
+        poke(desk_win + 602, 84)
+        poke(desk_win + 603, 0)
+        val_layer(6, 28, 114, desk_win + 600, 16777215, 3, 0)
+        poke(desk_win + 600, 87)
+        poke(desk_win + 601, 73)
+        poke(desk_win + 602, 70)
+        poke(desk_win + 603, 73)
+        poke(desk_win + 604, 0)
+        val_layer(6, 28, 142, desk_win + 600, 16777215, 4, 0)
+        poke(desk_win + 600, 66)
+        poke(desk_win + 601, 84)
+        poke(desk_win + 602, 0)
+        val_layer(6, 28, 170, desk_win + 600, 16777215, 2, 0)
+        poke(desk_win + 600, 65)
+        poke(desk_win + 601, 80)
+        poke(desk_win + 602, 80)
+        poke(desk_win + 603, 83)
+        poke(desk_win + 604, 0)
+        val_layer(6, 28, 198, desk_win + 600, 16777215, 4, 0)
+    }
+    when peek32(desk_win + 328) {
+        lx = 150
+        ly = 110
+        lw = sw - 300
+        lh = 470
+        when lw < 420 { lw = 420 }
+        i = 0
+        loop {
+            when i >= 12 { break }
+            col = 1184274 + i * 986895
+            val_layer(3, lx + 8, ly + 8 + i * (lh - 16) / 12, lw - 16, (lh - 16) / 12 + 1, col, 188)
+            i = i + 1
+        }
+        val_round(lx, ly, lw, lh, 1058848, 120)
+        poke(desk_win + 600, 65)
+        poke(desk_win + 601, 80)
+        poke(desk_win + 602, 80)
+        poke(desk_win + 603, 83)
+        poke(desk_win + 604, 0)
+        val_layer(6, lx + 24, ly + 20, desk_win + 600, 16777215, 4, 0)
+        n = 0
+        loop {
+            when n >= 12 { break }
+            tx = lx + 28 + (n - n / 3 * 3) * 190
+            ty = ly + 52 + n / 3 * 100
+            val_round(tx, ty, 170, 88, 2438686, 170)
+            when n == 0 {
+                poke(desk_win + 600, 83)
+                poke(desk_win + 601, 69)
+                poke(desk_win + 602, 65)
+                poke(desk_win + 603, 82)
+                poke(desk_win + 604, 67)
+                poke(desk_win + 605, 72)
+                poke(desk_win + 606, 0)
+            }
+            when n == 1 {
+                poke(desk_win + 600, 87)
+                poke(desk_win + 601, 82)
+                poke(desk_win + 602, 73)
+                poke(desk_win + 603, 84)
+                poke(desk_win + 604, 69)
+                poke(desk_win + 605, 0)
+            }
+            when n == 2 {
+                poke(desk_win + 600, 68)
+                poke(desk_win + 601, 82)
+                poke(desk_win + 602, 65)
+                poke(desk_win + 603, 87)
+                poke(desk_win + 604, 0)
+            }
+            when n == 3 {
+                poke(desk_win + 600, 83)
+                poke(desk_win + 601, 72)
+                poke(desk_win + 602, 69)
+                poke(desk_win + 603, 69)
+                poke(desk_win + 604, 84)
+                poke(desk_win + 605, 0)
+            }
+            when n == 4 {
+                poke(desk_win + 600, 78)
+                poke(desk_win + 601, 79)
+                poke(desk_win + 602, 84)
+                poke(desk_win + 603, 69)
+                poke(desk_win + 604, 0)
+            }
+            when n == 5 {
+                poke(desk_win + 600, 83)
+                poke(desk_win + 601, 69)
+                poke(desk_win + 602, 84)
+                poke(desk_win + 603, 0)
+            }
+            when n == 6 {
+                poke(desk_win + 600, 87)
+                poke(desk_win + 601, 73)
+                poke(desk_win + 602, 70)
+                poke(desk_win + 603, 73)
+                poke(desk_win + 604, 0)
+            }
+            when n == 7 {
+                poke(desk_win + 600, 66)
+                poke(desk_win + 601, 84)
+                poke(desk_win + 602, 0)
+            }
+            when n == 8 {
+                poke(desk_win + 600, 83)
+                poke(desk_win + 601, 84)
+                poke(desk_win + 602, 65)
+                poke(desk_win + 603, 84)
+                poke(desk_win + 604, 0)
+            }
+            when n == 9 {
+                poke(desk_win + 600, 87)
+                poke(desk_win + 601, 69)
+                poke(desk_win + 602, 66)
+                poke(desk_win + 603, 0)
+            }
+            val_layer(6, tx + 36, ty + 36, desk_win + 600, 16777215, 6, 0)
+            n = n + 1
+        }
+    }
+    -> 0
+}

@@ -1,0 +1,460 @@
+# Desktop web browser. Fetches over the Wave TCP stack, strips markup,
+# and renders text lines in the right desktop window.
+# Desktop modes: window content 9 (desk_win + 340), key input 7 (desk_win + 76).
+# Keys: j/k scroll one line, space scrolls a page, r reloads, q/Esc closes.
+# Fetched lines are echoed to the serial console like desk search/note,
+# so check.ps1 can verify the fetch and the text extraction.
+
+use val/gpu
+use val/http
+
+buf web_raw 8192
+buf web_text 4096
+buf web_line 64
+buf web_rline 64
+buf web_host 64
+buf web_path 96
+buf web_state 64
+
+# web_state slots (peek32/poke32): 0 pending open, 4 port, 8 scroll top,
+# 12 line count, 16 text write pos, 20 current line len, 24 pending space.
+
+fn web_say {
+    putchar(119)
+    putchar(101)
+    putchar(98)
+    putchar(10)
+    -> 0
+}
+
+fn web_say_done {
+    putchar(119)
+    putchar(101)
+    putchar(98)
+    putchar(32)
+    putchar(100)
+    putchar(111)
+    putchar(110)
+    putchar(101)
+    putchar(10)
+    -> 0
+}
+
+fn web_say_fail {
+    putchar(119)
+    putchar(101)
+    putchar(98)
+    putchar(32)
+    putchar(102)
+    putchar(97)
+    putchar(105)
+    putchar(108)
+    putchar(10)
+    -> 0
+}
+
+fn web_say_close {
+    putchar(119)
+    putchar(101)
+    putchar(98)
+    putchar(32)
+    putchar(99)
+    putchar(108)
+    putchar(111)
+    putchar(115)
+    putchar(101)
+    putchar(10)
+    -> 0
+}
+
+fn web_flush {
+    llen = peek32(web_state + 20)
+    outp = peek32(web_state + 16)
+    i = 0
+    loop {
+        when i >= llen { break }
+        when outp >= 4094 { break }
+        poke(web_text + outp, peek(web_line + i))
+        outp = outp + 1
+        i = i + 1
+    }
+    when outp < 4095 {
+        poke(web_text + outp, 10)
+        outp = outp + 1
+    }
+    poke(web_text + outp, 0)
+    poke32(web_state + 16, outp)
+    poke32(web_state + 20, 0)
+    poke32(web_state + 24, 0)
+    poke32(web_state + 12, peek32(web_state + 12) + 1)
+    -> 0
+}
+
+fn web_emit c {
+    llen = peek32(web_state + 20)
+    when c == 10 {
+        web_flush()
+        -> 0
+    }
+    when c == 32 {
+        when llen > 0 { poke32(web_state + 24, 1) }
+        -> 0
+    }
+    when c == 9 {
+        when llen > 0 { poke32(web_state + 24, 1) }
+        -> 0
+    }
+    when c == 13 {
+        -> 0
+    }
+    when peek32(web_state + 24) {
+        poke32(web_state + 24, 0)
+        when llen >= 36 {
+            web_flush()
+            llen = 0
+        }
+        poke(web_line + llen, 32)
+        poke(web_line + llen + 1, 0)
+        llen = llen + 1
+    }
+    when llen >= 36 {
+        web_flush()
+        llen = 0
+    }
+    poke(web_line + llen, c)
+    poke(web_line + llen + 1, 0)
+    poke32(web_state + 20, llen + 1)
+    -> 0
+}
+
+fn web_defaults {
+    when peek(web_host) == 0 {
+        poke(web_host + 0, 49)
+        poke(web_host + 1, 48)
+        poke(web_host + 2, 46)
+        poke(web_host + 3, 48)
+        poke(web_host + 4, 46)
+        poke(web_host + 5, 50)
+        poke(web_host + 6, 46)
+        poke(web_host + 7, 50)
+        poke(web_host + 8, 0)
+    }
+    when peek(web_path) == 0 {
+        poke(web_path + 0, 47)
+        poke(web_path + 1, 0)
+    }
+    when peek32(web_state + 4) <= 0 { poke32(web_state + 4, 80) }
+    -> 0
+}
+
+fn web_fetch {
+    port = peek32(web_state + 4)
+    when port <= 0 { port = 80 }
+    poke32(web_state + 4, port)
+    ? syscall.hw(50, 0, 0) < 0 -> 0
+    ip = http_ip(web_host)
+    ? ip == 0 -> 0
+    slot = syscall.hw(56, ip, port)
+    ? slot < 0 -> 0
+    n = http_build(web_host, web_path)
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(262144 + i, peek(http_req + i))
+        i = i + 1
+    }
+    when syscall.hw(57, slot, n) < 0 {
+        syscall.hw(59, slot, 0)
+        -> 0
+    }
+    total = 0
+    loop {
+        got = syscall.hw(58, slot, 2000)
+        when got <= 0 { break }
+        syscall.hw(63, slot, 0)
+        i = 0
+        loop {
+            when i >= got { break }
+            when total >= 8191 { break }
+            poke(web_raw + total, peek(262144 + i))
+            total = total + 1
+            i = i + 1
+        }
+        when total >= 8191 { break }
+    }
+    syscall.hw(59, slot, 0)
+    -> total
+}
+
+fn web_parse total {
+    start = 0
+    i = 0
+    loop {
+        when i + 2 >= total { break }
+        when peek(web_raw + i) == 10 {
+            when peek(web_raw + i + 1) == 10 {
+                start = i + 2
+                i = total
+            }
+            when peek(web_raw + i + 1) == 13 {
+                when peek(web_raw + i + 2) == 10 {
+                    start = i + 3
+                    i = total
+                }
+            }
+        }
+        when start != 0 { break }
+        i = i + 1
+    }
+    poke32(web_state + 16, 0)
+    poke32(web_state + 20, 0)
+    poke32(web_state + 24, 0)
+    poke32(web_state + 12, 0)
+    poke32(web_state + 8, 0)
+    poke(web_text, 0)
+    in_tag = 0
+    t0 = 0
+    t1 = 0
+    t2 = 0
+    i = start
+    loop {
+        when i >= total { break }
+        c = peek(web_raw + i)
+        when in_tag {
+            when c == 62 {
+                nl = 0
+                when t0 == 47 { nl = 1 }
+                when t0 == 98 {
+                    when t1 == 114 { nl = 1 }
+                }
+                when t0 == 112 {
+                    when t1 == 0 { nl = 1 }
+                }
+                when t0 == 100 {
+                    when t1 == 105 {
+                        when t2 == 118 { nl = 1 }
+                    }
+                }
+                when t0 == 108 {
+                    when t1 == 105 { nl = 1 }
+                }
+                when t0 == 104 {
+                    when t1 >= 49 {
+                        when t1 <= 54 { nl = 1 }
+                    }
+                }
+                when nl { web_flush() }
+                in_tag = 0
+                t0 = 0
+                t1 = 0
+                t2 = 0
+            }
+            otherwise {
+                lc = c
+                when lc >= 65 {
+                    when lc <= 90 { lc = lc + 32 }
+                }
+                when t0 == 0 {
+                    t0 = lc
+                } otherwise {
+                    when t1 == 0 {
+                        t1 = lc
+                    } otherwise {
+                        when t2 == 0 { t2 = lc }
+                    }
+                }
+            }
+        }
+        otherwise {
+            when c == 60 {
+                in_tag = 1
+                t0 = 0
+                t1 = 0
+                t2 = 0
+            }
+            otherwise {
+                when c == 38 {
+                    ent = 32
+                    j = i + 1
+                    found = 0
+                    loop {
+                        when j > i + 10 { break }
+                        when j >= total { break }
+                        when peek(web_raw + j) == 59 {
+                            found = 1
+                            break
+                        }
+                        j = j + 1
+                    }
+                    when found {
+                        n1 = peek(web_raw + i + 1)
+                        n2 = peek(web_raw + i + 2)
+                        n3 = peek(web_raw + i + 3)
+                        when n1 == 97 {
+                            when n2 == 109 {
+                                when n3 == 112 { ent = 38 }
+                            }
+                        }
+                        when n1 == 108 {
+                            when n2 == 116 { ent = 60 }
+                        }
+                        when n1 == 103 { ent = 62 }
+                        when n1 == 113 { ent = 34 }
+                        when n1 == 35 {
+                            v = 0
+                            k = i + 2
+                            loop {
+                                when k >= j { break }
+                                d = peek(web_raw + k)
+                                when d < 48 { k = j }
+                                otherwise {
+                                    when d > 57 { k = j }
+                                    otherwise { v = v * 10 + d - 48 }
+                                }
+                                k = k + 1
+                            }
+                            when v >= 32 {
+                                when v <= 126 { ent = v }
+                            }
+                        }
+                        i = j
+                        web_emit(ent)
+                    }
+                    otherwise { web_emit(38) }
+                }
+                otherwise { web_emit(c) }
+            }
+        }
+        i = i + 1
+    }
+    web_flush()
+    -> 0
+}
+
+fn val_web cmd a b {
+    when cmd == 1 {
+        web_defaults()
+        when platform.probe() != 3 {
+            out "web needs bare Val\n"
+            -> 0
+        }
+        total = web_fetch()
+        when total <= 0 {
+            poke(web_text + 0, 78)
+            poke(web_text + 1, 79)
+            poke(web_text + 2, 32)
+            poke(web_text + 3, 80)
+            poke(web_text + 4, 65)
+            poke(web_text + 5, 71)
+            poke(web_text + 6, 69)
+            poke(web_text + 7, 0)
+            poke32(web_state + 12, 1)
+            poke32(web_state + 8, 0)
+            web_say_fail()
+            -> 0
+        }
+        web_parse(total)
+        web_say()
+        endp = peek32(web_state + 16)
+        i = 0
+        loop {
+            when i >= endp { break }
+            putchar(peek(web_text + i))
+            i = i + 1
+        }
+        web_say_done()
+        -> 0
+    }
+    when cmd == 2 {
+        sw = peek32(desk_win + 68)
+        sh = peek32(desk_win + 72)
+        when sw < 1 { sw = 1024 }
+        when sh < 1 { sh = 768 }
+        wx = peek32(desk_win + 32)
+        wy = peek32(desk_win + 36)
+        wh = peek32(desk_win + 44)
+        poke(desk_win + 600, 87)
+        poke(desk_win + 601, 69)
+        poke(desk_win + 602, 66)
+        poke(desk_win + 603, 0)
+        val_layer(6, wx + 16, wy + 16, desk_win + 600, 16777215, 3, 0)
+        i = 0
+        loop {
+            when i >= 14 { break }
+            c = peek(web_host + i)
+            when c == 0 { break }
+            poke(desk_win + 600 + i, c)
+            i = i + 1
+        }
+        poke(desk_win + 600 + i, 32)
+        i = i + 1
+        j = 0
+        loop {
+            when j >= 14 { break }
+            c = peek(web_path + j)
+            when c == 0 { break }
+            poke(desk_win + 600 + i, c)
+            i = i + 1
+            j = j + 1
+        }
+        poke(desk_win + 600 + i, 0)
+        val_layer(6, wx + 64, wy + 16, desk_win + 600, 16777215, 30, 0)
+        vis = (wh - 84) / 16
+        when vis < 4 { vis = 4 }
+        when vis > 18 { vis = 18 }
+        top = peek32(web_state + 8)
+        row = 0
+        idx = 0
+        pos = 0
+        loop {
+            when row >= vis { break }
+            when peek(web_text + pos) == 0 { break }
+            j = 0
+            loop {
+                c = peek(web_text + pos + j)
+                when c == 0 { break }
+                when c == 10 { break }
+                when j >= 38 { break }
+                poke(web_rline + j, c)
+                j = j + 1
+            }
+            poke(web_rline + j, 0)
+            when idx >= top {
+                val_layer(11, (wx + 16) * 1000 / sw, (wy + 52 + row * 16) * 1000 / sh, web_rline, 16777215, 38, 0)
+                row = row + 1
+            }
+            idx = idx + 1
+            pos = pos + j
+            when peek(web_text + pos) == 10 { pos = pos + 1 }
+        }
+        -> 0
+    }
+    when cmd == 3 {
+        wh = peek32(desk_win + 44)
+        vis = (wh - 84) / 16
+        when vis < 4 { vis = 4 }
+        when vis > 18 { vis = 18 }
+        top = peek32(web_state + 8)
+        nl = peek32(web_state + 12)
+        when a == 113 {
+            poke32(desk_win + 340, 0)
+            poke32(desk_win + 76, 0)
+            web_say_close()
+            -> 0
+        }
+        when a == 114 {
+            val_web(1, 0, 0)
+            -> 0
+        }
+        when a == 106 { top = top + 1 }
+        when a == 107 { top = top - 1 }
+        when a == 32 { top = top + vis }
+        when top < 0 { top = 0 }
+        maxtop = nl - vis
+        when maxtop < 0 { maxtop = 0 }
+        when top > maxtop { top = maxtop }
+        poke32(web_state + 8, top)
+        -> 0
+    }
+    -> 0
+}

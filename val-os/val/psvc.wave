@@ -1,0 +1,64 @@
+# Wave process service. Fate adapts the time slice and signal delivery.
+# The machine wrapper still switches pages and saved registers.
+
+use val/place
+
+fn ps_slice {
+    slice = 40
+    mode = peek32(0x1213020)
+    when mode == 1 { slice = 64 }
+    when mode == 3 { slice = 20 }
+    i = peek64(253960)
+    when i > 700 { slice = slice - 8 }
+    when i < 300 { slice = slice + 8 }
+    e = peek64(253968)
+    when e > 700 { slice = slice + 4 }
+    when slice < 8 { slice = 8 }
+    when slice > 200 { slice = 200 }
+    -> slice
+}
+
+fn ps_core {
+    -> place_core(peek64(253960))
+}
+
+fn ps_pool {
+    -> place_pool(64, 0)
+}
+
+fn ps_signal state sig {
+    ? sig == 9 -> 3
+    ? sig == 15 -> 3
+    when sig == 2 {
+        ? state == 1 -> 3
+        -> state
+    }
+    ? sig == 19 -> 4
+    ? sig == 18 -> 1
+    -> state
+}
+
+fn ps_gpu_plan {
+    # Publish the existing Fate workgroup law over its normalized field domain.
+    field = 0
+    loop {
+        when field > 1000 { break }
+        chunk = 256
+        when field > 700 { chunk = 512 }
+        when field < 300 { chunk = 64 }
+        poke32(254016 + field * 4, chunk)
+        field = field + 1
+    }
+    -> 64
+}
+
+nr = peek64(253952)
+a = peek64(253960)
+b = peek64(253968)
+when nr == 1 { syscall.hw(49, ps_slice(), 0) }
+when nr == 2 { syscall.hw(49, ps_signal(a, b), 0) }
+when nr == 3 { syscall.hw(49, peek32(12504), 0) }
+when nr == 4 { syscall.hw(49, ps_core(), 0) }
+when nr == 5 { syscall.hw(49, ps_pool(), 0) }
+when nr == 6 { syscall.hw(49, ps_gpu_plan(), 0) }
+syscall.hw(49, 0 - 1, 0)

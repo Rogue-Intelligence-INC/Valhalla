@@ -1,0 +1,210 @@
+# Runtime x86-64 page tables. Stage2 supplies the initial identity map.
+# State holds the page-pool index, BSP stack page table and eight CPU-ready flags.
+unified {
+    i: 0.8
+}
+
+fn vm_read addr -> peek64(addr - 0x600000)
+fn vm_write addr value {
+    poke64(addr - 0x600000, value)
+}
+fn vm_page value -> value / 4096 * 4096
+fn vm_large value -> value / 0x200000 * 0x200000
+fn vm_root(cpu) ? cpu == 0 -> 0x90000
+fn vm_root(cpu) -> 0x1600000 + cpu * 0x8000
+fn vm_pd(cpu) ? cpu == 0 -> 0x92000
+fn vm_pd(cpu) -> vm_root(cpu) + 8192
+fn vm_stack_phys(cpu) ? cpu == 0 -> 0x8d0000
+fn vm_stack_phys(cpu) -> 0x1700000 + cpu * 0x20000
+
+fn vm_ready state cpu {
+    ? cpu < 0 || cpu >= 8 -> 0
+    -> vm_read(state + 16 + cpu * 8)
+}
+
+fn vm_current state {
+    root = vm_page(bare.cr3())
+    ? root == 0x90000 -> 0
+    cpu = 1
+    loop {
+        ? cpu == 8 -> 0
+        ? vm_ready(state, cpu) && vm_root(cpu) == root -> cpu
+        cpu = cpu + 1
+    }
+}
+
+fn vm_zero addr bytes {
+    ptr = addr - 0x600000
+    end = ptr + bytes
+    loop {
+        ? ptr >= end -> 0
+        poke64(ptr, 0)
+        ptr = ptr + 8
+    }
+}
+
+fn vm_copy_page dest src {
+    outp = dest - 0x600000
+    inp = src - 0x600000
+    end = inp + 4096
+    loop {
+        ? inp == end -> 0
+        poke64(outp, peek64(inp))
+        outp = outp + 8
+        inp = inp + 8
+    }
+}
+
+fn vm_alloc state {
+    next = vm_read(state)
+    ? next >= 256 -> 0
+    page = 0x1c00000 + next * 4096
+    vm_write(state, next + 1)
+    vm_zero(page, 4096)
+    -> page
+}
+
+fn vm_stack_table pt stack {
+    i = 0
+    loop {
+        ? i == 512 -> 0
+        value = 0x800000 + i * 4096 + 3
+        when i >= 208 && i < 240 { value = stack + (i - 208) * 4096 + 7 }
+        vm_write(pt + i * 8, value)
+        i = i + 1
+    }
+}
+
+fn vm_split_stack state cpu {
+    when cpu == 0 {
+        ? vm_read(state + 8) != 0 -> 0
+        pt = vm_alloc(state)
+        ? pt == 0 -> 0
+        vm_write(state + 8, pt)
+        vm_stack_table(pt, vm_stack_phys(0))
+        vm_write(vm_pd(0) + 32, pt + 7)
+    }
+    -> 0
+}
+
+fn vm_view state code data user {
+    cpu = vm_current(state)
+    pd = vm_pd(cpu)
+    flags = 0x83
+    when user {
+        vm_split_stack(state, cpu)
+        flags = 0x87
+    }
+    vm_write(pd + 16, vm_large(code) + flags)
+    vm_write(pd + 24, vm_large(data) + flags)
+    bare.load_cr3(bare.cr3())
+}
+
+fn vm_prepare state cpu {
+    ? cpu < 1 || cpu >= 8 -> 0
+    ? vm_ready(state, cpu) -> 1
+    root = vm_root(cpu)
+    pdpt = root + 4096
+    src = vm_page(vm_read(0x90000))
+    when src == 0 { src = 0x91000 }
+    vm_copy_page(root, 0x90000)
+    vm_copy_page(pdpt, src)
+    i = 0
+    loop {
+        when i == 4 { break }
+        entry = vm_read(src + i * 8)
+        old = vm_page(entry)
+        when old == 0 { old = 0x92000 + i * 4096 }
+        new = vm_pd(cpu) + i * 4096
+        vm_copy_page(new, old)
+        vm_write(pdpt + i * 8, new + entry % 4096)
+        i = i + 1
+    }
+    flags = vm_read(0x90000) % 4096
+    when flags / 4 % 2 == 0 { flags = flags + 4 }
+    vm_write(root, pdpt + flags)
+    stack = vm_stack_phys(cpu)
+    pt = root + 0x6000
+    vm_zero(stack, 0x20000)
+    vm_stack_table(pt, stack)
+    pd = vm_pd(cpu)
+    vm_write(pd + 16, 0x400083)
+    vm_write(pd + 24, 0x600083)
+    vm_write(pd + 32, pt + 7)
+    vm_write(state + 16 + cpu * 8, 1)
+    -> 1
+}
+
+fn vm_map_one state root addr {
+    pml = root + (addr / 0x8000000000 % 512) * 8
+    entry = vm_read(pml)
+    pdpt = vm_page(entry)
+    when entry % 2 == 0 {
+        pdpt = vm_alloc(state)
+        ? pdpt == 0 -> 0
+        vm_write(pml, pdpt + 3)
+    }
+    pde = pdpt + (addr / 0x40000000 % 512) * 8
+    entry = vm_read(pde)
+    pd = vm_page(entry)
+    when entry % 2 == 0 {
+        pd = vm_alloc(state)
+        ? pd == 0 -> 0
+        vm_write(pde, pd + 3)
+    } otherwise {
+        ? entry / 128 % 2 != 0 -> 0
+    }
+    vm_write(pd + (addr / 0x200000 % 512) * 8, addr + 0x83)
+    -> 1
+}
+
+fn vm_map state phys bytes {
+    ? phys < 0 || bytes <= 0 || phys > 0x7fffffffffff || bytes - 1 > 0x7fffffffffff - phys -> 0
+    addr = vm_large(phys)
+    end = vm_large(phys + bytes - 1)
+    when addr < 0x100000000 { addr = 0x100000000 }
+    loop {
+        ? addr > end -> 0
+        vm_map_one(state, vm_root(0), addr)
+        cpu = 1
+        loop {
+            when cpu == 8 { break }
+            when vm_ready(state, cpu) { vm_map_one(state, vm_root(cpu), addr) }
+            cpu = cpu + 1
+        }
+        bare.invlpg(addr)
+        addr = addr + 0x200000
+    }
+}
+
+fn mmu_core op state a b unused_c unused_d unused_e {
+    when op == 0 {
+        vm_write(state, 0)
+        vm_write(state + 8, 0)
+        vm_write(state + 16, 1)
+        root = vm_read(0x90000)
+        pdpt = vm_read(0x91000)
+        when root / 4 % 2 == 0 { vm_write(0x90000, root + 4) }
+        when pdpt / 4 % 2 == 0 { vm_write(0x91000, pdpt + 4) }
+        -> 0
+    }
+    when op == 1 { vm_view(state, 0x400000, 0x600000, 0) }
+    when op == 2 { vm_view(state, a, b, 1) }
+    ? op == 3 -> vm_read(state)
+    when op == 4 {
+        ? vm_ready(state, a) -> vm_stack_phys(a) + 0x10000
+        -> 0x8e0000
+    }
+    when op == 5 {
+        ? vm_ready(state, a) -> vm_root(a)
+        -> vm_root(0)
+    }
+    ? op == 6 -> vm_prepare(state, a)
+    when op == 7 {
+        root = vm_root(0)
+        when vm_ready(state, a) { root = vm_root(a) }
+        bare.load_cr3(root)
+    }
+    when op == 8 { vm_map(state, a, b) }
+    -> 0
+}

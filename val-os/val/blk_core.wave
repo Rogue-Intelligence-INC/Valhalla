@@ -1,0 +1,261 @@
+# Native AHCI/NVMe transport for the boot-volume sector interface.
+unified {
+    i: 0.8
+}
+
+fn blk_get addr -> peek64(addr - 0x600000)
+fn blk_read addr -> peek32(addr - 0x600000)
+fn blk_put addr value { poke64(addr - 0x600000, value) }
+fn blk_write addr value { poke32(addr - 0x600000, value) }
+fn blk_zero addr size {
+    pos = addr - 0x600000
+    end = pos + size
+    loop {
+        ? pos == end -> 0
+        poke64(pos, 0)
+        pos = pos + 8
+    }
+}
+
+fn blk_copy dst src {
+    pos = dst - 0x600000
+    input = src - 0x600000
+    end = pos + 512
+    loop {
+        ? pos == end -> 0
+        poke64(pos, peek64(input))
+        pos = pos + 8
+        input = input + 8
+    }
+}
+
+fn blk_pci_read loc off {
+    bare.out32(0xcf8, loc + off)
+    -> bare.in32(0xcfc)
+}
+
+fn blk_pci_enable loc {
+    cmd = blk_pci_read(loc, 4) % 65536
+    when cmd / 2 % 2 == 0 { cmd = cmd + 2 }
+    when cmd / 4 % 2 == 0 { cmd = cmd + 4 }
+    bare.out32(0xcf8, loc + 4)
+    bare.out32(0xcfc, cmd)
+}
+
+fn blk_bar loc off {
+    value = blk_pci_read(loc, off)
+    ? value % 2 -> 0
+    base = value / 16 * 16
+    when value / 2 % 4 == 2 { base = base + blk_pci_read(loc, off + 4) * 0x100000000 }
+    -> base
+}
+
+fn blk_poll addr bit want {
+    spins = 0
+    loop {
+        ? blk_read(addr) / bit % 2 == want -> 1
+        ? spins == 1000000 -> 0
+        spins = spins + 1
+    }
+}
+
+fn blk_ahci_config state bar {
+    control = blk_read(bar + 4)
+    when control < 0x80000000 { blk_write(bar + 4, control + 0x80000000) }
+    ports = blk_read(bar + 12)
+    idx = 0
+    loop {
+        ? idx == 32 -> 0
+        port = bar + 256 + idx * 128
+        when ports % 2 && blk_read(port + 40) % 16 == 3 {
+            cmd = blk_read(port + 24)
+            blk_write(port + 24, cmd - cmd % 2)
+            ? blk_poll(port + 24, 0x8000, 0) == 0 -> 0
+            cmd = blk_read(port + 24)
+            blk_write(port + 24, cmd - cmd / 16 % 2 * 16)
+            ? blk_poll(port + 24, 0x4000, 0) == 0 -> 0
+            blk_put(port, 0x1300000)
+            blk_put(port + 8, 0x1301000)
+            cmd = blk_read(port + 24)
+            blk_write(port + 24, cmd + 16 - cmd / 16 % 2 * 16)
+            cmd = blk_read(port + 24)
+            blk_write(port + 24, cmd + 1 - cmd % 2)
+            blk_put(state + 8, port)
+            -> 1
+        }
+        ports = ports / 2
+        idx = idx + 1
+    }
+}
+
+fn blk_ahci_sector state lba write buf {
+    port = blk_get(state + 8)
+    when write { blk_copy(0x1303000, buf) }
+    blk_zero(0x1300000, 1024)
+    blk_zero(0x1302000, 256)
+    blk_write(0x1300000, 0x10005 + write * 64)
+    blk_put(0x1300008, 0x1302000)
+    command = 0x25
+    when write { command = 0x35 }
+    blk_write(0x1302000, 0x8027 + command * 65536)
+    blk_write(0x1302004, lba % 0x1000000 + 0x40000000)
+    blk_write(0x1302008, lba / 0x1000000)
+    blk_write(0x130200c, 1)
+    blk_put(0x1302080, 0x1303000)
+    blk_write(0x130208c, 511)
+    blk_write(port + 16, 0xffffffff)
+    blk_write(port + 56, 1)
+    spins = 0
+    loop {
+        ? blk_read(port + 16) / 0x40000000 % 2 -> 0 - 1
+        when blk_read(port + 56) % 2 == 0 {
+            when write == 0 { blk_copy(buf, 0x1303000) }
+            -> 0
+        }
+        ? spins == 1000000 -> 0 - 1
+        spins = spins + 1
+    }
+}
+
+fn blk_nvme_submit state queue op nsid prp cdw10 cdw11 {
+    sq = 0x1310000 + queue * 8192
+    cq = sq + 4096
+    ring = state + 40 + queue * 24
+    tail = blk_get(ring)
+    head = blk_get(ring + 8)
+    phase = blk_get(ring + 16)
+    cmd = sq + tail * 64
+    doorbell = blk_get(state + 16) + 4096 + 2 * queue * blk_get(state + 24)
+    cid = blk_get(state + 32)
+    blk_zero(cmd, 64)
+    blk_write(cmd, op + cid * 65536)
+    blk_write(cmd + 4, nsid)
+    blk_put(cmd + 24, prp)
+    blk_write(cmd + 40, cdw10)
+    blk_write(cmd + 44, cdw11)
+    blk_put(state + 32, (cid + 1) % 65536)
+    tail = (tail + 1) % 16
+    blk_put(ring, tail)
+    blk_write(doorbell, tail)
+    spins = 0
+    loop {
+        status = blk_read(cq + head * 16 + 12) / 65536
+        when status % 2 == phase {
+            head = (head + 1) % 16
+            blk_put(ring + 8, head)
+            when head == 0 { blk_put(ring + 16, 1 - phase) }
+            blk_write(doorbell + blk_get(state + 24), head)
+            ? status / 2 % 2048 != 0 -> 0 - 1
+            -> 0
+        }
+        ? spins == 1000000 -> 0 - 1
+        spins = spins + 1
+    }
+}
+
+fn blk_nvme_config state bar {
+    stride = 4
+    bits = blk_read(bar + 4) % 16
+    loop {
+        when bits == 0 { break }
+        stride = stride * 2
+        bits = bits - 1
+    }
+    blk_put(state + 16, bar)
+    blk_put(state + 24, stride)
+    cc = blk_read(bar + 20)
+    blk_write(bar + 20, cc - cc % 2)
+    ? blk_poll(bar + 28, 1, 0) == 0 -> 0
+    blk_zero(0x1310000, 1024)
+    blk_zero(0x1311000, 256)
+    blk_zero(0x1312000, 1024)
+    blk_zero(0x1313000, 256)
+    blk_zero(state + 40, 48)
+    blk_put(state + 32, 1)
+    blk_put(state + 56, 1)
+    blk_put(state + 80, 1)
+    blk_write(bar + 36, 0x000f000f)
+    blk_put(bar + 40, 0x1310000)
+    blk_put(bar + 48, 0x1311000)
+    blk_write(bar + 20, 0x00460001)
+    ? blk_poll(bar + 28, 1, 1) == 0 -> 0
+    ? blk_nvme_submit(state, 0, 6, 0, 0x1314000, 1, 0) != 0 -> 0
+    ? blk_nvme_submit(state, 0, 6, 1, 0x1314000, 0, 0) != 0 -> 0
+    ? blk_nvme_submit(state, 0, 5, 0, 0x1313000, 0x000f0001, 1) != 0 -> 0
+    ? blk_nvme_submit(state, 0, 1, 0, 0x1312000, 0x000f0001, 0x00010001) != 0 -> 0
+    -> 1
+}
+
+fn blk_nvme_sector state lba write buf {
+    op = 2
+    when write {
+        blk_copy(0x1314000, buf)
+        op = 1
+    }
+    ? blk_nvme_submit(state, 1, op, 1, 0x1314000, lba, 0) != 0 -> 0 - 1
+    when write == 0 { blk_copy(buf, 0x1314000) }
+    -> 0
+}
+
+fn blk_find state kind mapper {
+    want = 0x106
+    off = 36
+    when kind == 2 {
+        want = 0x108
+        off = 16
+    }
+    slot = 0
+    loop {
+        ? slot == 256 -> 0
+        loc = 0x80000000 + slot * 2048
+        functions = 1
+        when blk_pci_read(loc, 0) != 0xffffffff {
+            when blk_pci_read(loc, 12) / 0x800000 % 2 { functions = 8 }
+            f = 0
+            loop {
+                when f == functions { break }
+                fnloc = loc + f * 256
+                when blk_pci_read(fnloc, 8) / 65536 == want {
+                    bar = blk_bar(fnloc, off)
+                    when bar != 0 {
+                        blk_pci_enable(fnloc)
+                        bare.call(mapper, bar, 0x80000)
+                        ? kind == 1 && blk_ahci_config(state, bar) -> 1
+                        ? kind == 2 && blk_nvme_config(state, bar) -> 1
+                    }
+                }
+                f = f + 1
+            }
+        }
+        slot = slot + 1
+    }
+}
+
+fn blk_select state kind lba write buffer mapper {
+    when kind == 1 {
+        ? blk_get(state + 8) == 0 && blk_find(state, kind, mapper) == 0 -> 0 - 1
+        -> blk_ahci_sector(state, lba, write, buffer)
+    }
+    when kind == 2 {
+        ? blk_get(state + 88) == 0 && blk_find(state, kind, mapper) == 0 -> 0 - 1
+        blk_put(state + 88, 1)
+        -> blk_nvme_sector(state, lba, write, buffer)
+    }
+    -> 0 - 1
+}
+
+fn blk_core mode state lba write buffer mapper unused {
+    ? mode == 1 -> blk_select(state, blk_get(state), lba, write, buffer, mapper)
+    ? mode == 3 -> blk_select(state, 1, lba, write, buffer, mapper)
+    ? mode == 4 -> blk_select(state, 2, lba, write, buffer, mapper)
+    found = 0
+    # Probe into a reserved sector to keep the boot-volume buffer intact.
+    when blk_select(state, 1, 0, 0, 0x1304000, mapper) == 0 { found = 1 }
+    when mode == 0 && found == 1 {
+        blk_put(state, 1)
+        -> 1
+    }
+    when blk_select(state, 2, 0, 0, 0x1315000, mapper) == 0 { found = found + 2 }
+    when mode == 0 { blk_put(state, found) }
+    -> found
+}

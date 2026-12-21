@@ -1,16 +1,20 @@
 # Val kernel. Fate decides mode, memory, and adaptation.
+# Small loop: every command observes, proposes storage placement, and releases only through the gate.
+# Large loop: driver rematch and generated drivers pass the same gate, otherwise the previous bind stays.
+# Gate flags sit at 0x1213000. The device snapshot sits at 0x1212000.
 
 use val/store
+use val/place
+use val/why
+use val/sess
+use val/driver
+use val/adapt
+use val/svc
+use val/dev
+use val/fs
 
 val_mode = 2
 val_batch = 1
-
-fn fate_decide_pool size {
-    when fate.i() > 800 { -> 0 }
-    when fate.r() > 800 { -> 1 }
-    when fate.e() > 500 { -> 3 }
-    -> 2
-}
 
 fn val_adapt {
     fate on
@@ -20,28 +24,216 @@ fn val_adapt {
     when val_gpu_ok {
         when fate.i() < 700 { fate.field(700, fate.e(), fate.r()) }
     }
+    poke32(0x121300c, fate.i())
+    poke32(0x1213010, fate.e())
+    poke32(0x1213014, fate.r())
+    before = 0
+    i = 0
+    loop {
+        when i >= store_cap { break }
+        slot = store_slot_addr(i)
+        when peek64(slot) == 1 { before = before + peek64(slot + 56) }
+        i = i + 1
+    }
     val_store_optimize()
-    val_mem_save()
+    fate.field(peek32(0x121300c), peek32(0x1213010), peek32(0x1213014))
+    after = 0
+    i = 0
+    loop {
+        when i >= store_cap { break }
+        slot = store_slot_addr(i)
+        when peek64(slot) == 1 { after = after + peek64(slot + 56) }
+        i = i + 1
+    }
+    ok = 1
+    when after + 20 < before { ok = 0 }
+    when fate.i() < 0 { ok = 0 }
+    when fate.i() > 1000 { ok = 0 }
+    when fate.e() < 0 { ok = 0 }
+    when fate.e() > 1000 { ok = 0 }
+    when fate.r() < 0 { ok = 0 }
+    when fate.r() > 1000 { ok = 0 }
+    when platform.probe() == 3 {
+        poke(store_bytes, 47)
+        poke(store_bytes + 1, 119)
+        poke(store_bytes + 2, 119)
+        poke(store_bytes + 3, 119)
+        poke(store_bytes + 4, 46)
+        poke(store_bytes + 5, 116)
+        poke(store_bytes + 6, 120)
+        poke(store_bytes + 7, 116)
+        poke(store_bytes + 8, 0)
+        n = vfs_get(store_bytes, store_bytes + 16, 16)
+        when n < 11 { ok = 0 }
+        when peek(store_bytes + 16) != 86 { ok = 0 }
+        when peek(store_bytes + 17) != 97 { ok = 0 }
+        when peek(store_bytes + 18) != 108 { ok = 0 }
+        when peek(store_bytes + 19) != 45 { ok = 0 }
+        when peek(store_bytes + 20) != 79 { ok = 0 }
+        when peek(store_bytes + 21) != 83 { ok = 0 }
+    }
+    when ok {
+        poke32(0x1213000, 1)
+        budget = 2
+        when val_mode == 1 { budget = 8 }
+        when val_mode == 3 { budget = 4 }
+        i = 0
+        done = 0
+        loop {
+            when i >= store_cap { break }
+            when done >= budget { break }
+            slot = store_slot_addr(i)
+            when peek64(slot) == 1 {
+                when peek64(slot + 72) != 0 {
+                    when peek64(slot + 40) == 0 {
+                        store_keep_cache(slot)
+                        done = done + 1
+                    }
+                }
+                when peek64(slot + 72) == 0 {
+                    when peek64(slot + 40) != 0 {
+                        store_drop_cache(slot)
+                        done = done + 1
+                    }
+                }
+            }
+            i = i + 1
+        }
+        store_save()
+        val_mem_save()
+        val_sess_save()
+    } otherwise {
+        store_load()
+        fate.field(peek32(0x121300c), peek32(0x1213010), peek32(0x1213014))
+        poke32(0x1213000, 0)
+        poke32(0x1213008, peek32(0x1213008) + 1)
+        out "gate hold\n"
+    }
+}
+
+fn val_large {
+    when platform.probe() == 3 {
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            rec = dev_rec(i)
+            k = 0
+            loop {
+                when k >= 32 { break }
+                poke(0x1212000 + i * 32 + k, peek(rec + k))
+                k = k + 1
+            }
+            i = i + 1
+        }
+    }
+    val_driver_adapt()
+    val_adapt_build()
+    val_driver_live()
+    ok = 1
+    when fate.i() < 0 { ok = 0 }
+    when fate.i() > 1000 { ok = 0 }
+    when fate.e() < 0 { ok = 0 }
+    when fate.e() > 1000 { ok = 0 }
+    when fate.r() < 0 { ok = 0 }
+    when fate.r() > 1000 { ok = 0 }
+    when platform.probe() == 3 {
+        poke(store_bytes, 47)
+        poke(store_bytes + 1, 119)
+        poke(store_bytes + 2, 119)
+        poke(store_bytes + 3, 119)
+        poke(store_bytes + 4, 46)
+        poke(store_bytes + 5, 116)
+        poke(store_bytes + 6, 120)
+        poke(store_bytes + 7, 116)
+        poke(store_bytes + 8, 0)
+        n = vfs_get(store_bytes, store_bytes + 16, 16)
+        when n < 11 { ok = 0 }
+        when peek(store_bytes + 16) != 86 { ok = 0 }
+        when peek(store_bytes + 17) != 97 { ok = 0 }
+        when peek(store_bytes + 18) != 108 { ok = 0 }
+        when peek(store_bytes + 19) != 45 { ok = 0 }
+        when peek(store_bytes + 20) != 79 { ok = 0 }
+        when peek(store_bytes + 21) != 83 { ok = 0 }
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            old = peek32(0x1212000 + i * 32 + 20)
+            when old >= 3 {
+                when peek32(dev_rec(i) + 20) < 3 { ok = 0 }
+            }
+            when peek32(dev_rec(i) + 16) == 14 { ok = 0 }
+            i = i + 1
+        }
+        when syscall.hw(62, 0, 0) != 1 {
+            when dev_count() > 0 { ok = 0 }
+        }
+    }
+    when ok {
+        poke32(0x1213004, 1)
+        val_driver_save()
+        val_mem_save()
+        out "gate pass\n"
+    } otherwise {
+        when platform.probe() == 3 {
+            i = 0
+            loop {
+                when i >= dev_count() { break }
+                rec = dev_rec(i)
+                k = 0
+                loop {
+                    when k >= 32 { break }
+                    poke(rec + k, peek(0x1212000 + i * 32 + k))
+                    k = k + 1
+                }
+                i = i + 1
+            }
+            dev_publish()
+        }
+        drv_bound = 0
+        drv_unknown = 0
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            when peek32(dev_rec(i) + 20) >= 2 { drv_bound = drv_bound + 1 }
+            when peek32(dev_rec(i) + 16) == 14 { drv_unknown = drv_unknown + 1 }
+            i = i + 1
+        }
+        poke32(12808, drv_bound)
+        val_driver_save()
+        val_driver_live()
+        poke32(0x1213004, 0)
+        poke32(0x1213008, peek32(0x1213008) + 1)
+        out "gate hold\n"
+    }
+    -> peek32(0x1213004)
 }
 
 fn val_set_mode n {
+    when n < 1 { n = 2 }
+    when n > 3 { n = 2 }
     val_mode = n
+    poke32(0x1213020, n)
     fate on
-    when n == 1 { fate.limit(65) }
+    when n == 1 { fate.limit(55) }
     when n == 2 { fate.limit(70) }
-    when n == 3 { fate.limit(80) }
+    when n == 3 { fate.limit(90) }
+    place_apply()
     val_adapt()
 }
 
 fn val_boot {
     out "Val-OS\n"
     out "Fate Engine initializing...\n"
+    poke32(0x1213020, val_mode)
+    place_apply()
     val_fate_boot(1)
+    why_boot()
     val_set_mode(val_mode)
     out "System ready\n"
 }
 
 fn val_boot_quiet {
     val_fate_boot(0)
+    why_boot()
     val_set_mode(val_mode)
 }

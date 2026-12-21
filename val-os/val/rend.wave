@@ -1,0 +1,355 @@
+# Val renderer. Wave projects the mesh, fills triangle spans, and applies effects.
+
+use val/gpu
+use val/hw
+
+fn val_rend cmd a b {
+    when cmd == 1 {
+        poke32(desk_win + 1700, 0)
+        poke32(desk_win + 1704, 100)
+        poke32(desk_win + 1708, 181)
+        poke32(desk_win + 1712, 236)
+        poke32(desk_win + 1716, 256)
+        poke32(desk_win + 1720, 236)
+        poke32(desk_win + 1724, 181)
+        poke32(desk_win + 1728, 100)
+        poke32(desk_win + 1732, 0)
+        poke32(desk_win + 1736, 0 - 100)
+        poke32(desk_win + 1740, 0 - 181)
+        poke32(desk_win + 1744, 0 - 236)
+        poke32(desk_win + 1748, 0 - 256)
+        poke32(desk_win + 1752, 0 - 236)
+        poke32(desk_win + 1756, 0 - 181)
+        poke32(desk_win + 1760, 0 - 100)
+        poke(desk_win + 1944, 0)
+        poke(desk_win + 1945, 1)
+        poke(desk_win + 1946, 2)
+        poke(desk_win + 1947, 3)
+        poke(desk_win + 1948, 4)
+        poke(desk_win + 1949, 5)
+        poke(desk_win + 1950, 6)
+        poke(desk_win + 1951, 7)
+        poke(desk_win + 1952, 0)
+        poke(desk_win + 1953, 4)
+        poke(desk_win + 1954, 7)
+        poke(desk_win + 1955, 3)
+        poke(desk_win + 1956, 1)
+        poke(desk_win + 1957, 5)
+        poke(desk_win + 1958, 6)
+        poke(desk_win + 1959, 2)
+        poke(desk_win + 1960, 3)
+        poke(desk_win + 1961, 2)
+        poke(desk_win + 1962, 6)
+        poke(desk_win + 1963, 7)
+        poke(desk_win + 1964, 0)
+        poke(desk_win + 1965, 1)
+        poke(desk_win + 1966, 5)
+        poke(desk_win + 1967, 4)
+        when peek32(desk_win + 156) == 0 { poke32(desk_win + 156, 2) }
+        when peek32(desk_win + 176) == 0 { poke32(desk_win + 176, 2) }
+        -> 0
+    }
+    when cmd == 2 {
+        ? peek32(desk_win + 156) == 0 -> 0
+        sw = peek32(desk_win + 68)
+        sh = peek32(desk_win + 72)
+        when sw < 1 { sw = 1024 }
+        when sh < 1 { sh = 768 }
+        ang = peek32(12288) / 32
+        ang = ang - ang / 360 * 360
+        ai = ang * 16 / 360
+        aj = ai + 4
+        when aj >= 16 { aj = aj - 16 }
+        cs = peek32(desk_win + 1700 + aj * 4)
+        sn = peek32(desk_win + 1700 + ai * 4)
+        i = 0
+        loop {
+            when i >= 8 { break }
+            x = 0 - 36
+            y = 0 - 36
+            z = 0 - 36
+            when i == 1 { x = 36 }
+            when i == 2 {
+                x = 36
+                y = 36
+            }
+            when i == 3 { y = 36 }
+            when i == 4 { z = 36 }
+            when i == 5 {
+                x = 36
+                z = 36
+            }
+            when i == 6 {
+                x = 36
+                y = 36
+                z = 36
+            }
+            when i == 7 {
+                y = 36
+                z = 36
+            }
+            xr = (x * cs - z * sn) / 256
+            zr = (x * sn + z * cs) / 256
+            poke32(desk_win + 1800 + i * 12, sw / 2 + xr * 150 / (zr + 170))
+            poke32(desk_win + 1804 + i * 12, sh / 2 - y * 150 / (zr + 170) + 8)
+            poke32(desk_win + 1808 + i * 12, zr)
+            i = i + 1
+        }
+        i = 0
+        loop {
+            when i >= 6 { break }
+            poke32(desk_win + 1920 + i * 4, i)
+            i = i + 1
+        }
+        i = 0
+        loop {
+            when i >= 5 { break }
+            j = 0
+            loop {
+                when j >= 5 - i { break }
+                fa = peek32(desk_win + 1920 + j * 4)
+                fb = peek32(desk_win + 1924 + j * 4)
+                za = 0
+                zb = 0
+                k = 0
+                loop {
+                    when k >= 4 { break }
+                    za = za + peek32(desk_win + 1808 + peek(desk_win + 1944 + fa * 4 + k) * 12)
+                    zb = zb + peek32(desk_win + 1808 + peek(desk_win + 1944 + fb * 4 + k) * 12)
+                    k = k + 1
+                }
+                when za < zb {
+                    poke32(desk_win + 1920 + j * 4, fb)
+                    poke32(desk_win + 1924 + j * 4, fa)
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        i = 0
+        loop {
+            when i >= 6 { break }
+            face = peek32(desk_win + 1920 + i * 4)
+            zavg = 0
+            k = 0
+            loop {
+                when k >= 4 { break }
+                zavg = zavg + peek32(desk_win + 1808 + peek(desk_win + 1944 + face * 4 + k) * 12)
+                k = k + 1
+            }
+            zavg = zavg / 4
+            color = 2263842
+            when face == 1 { color = 2719929 }
+            when face == 2 { color = 3847322 }
+            when face == 3 { color = 14787632 }
+            when face == 4 { color = 2278750 }
+            when face == 5 { color = 15258760 }
+            shade = 150 + zavg
+            when shade < 80 { shade = 80 }
+            when shade > 255 { shade = 255 }
+            when peek32(desk_win + 176) == 2 {
+                shade = shade + peek32(desk_win + 1604) / 24
+                when shade > 255 { shade = 255 }
+            }
+            cr = color / 65536
+            cg = color / 256 - cr * 256
+            cb = color - color / 256 * 256
+            cr = cr * shade / 255
+            cg = cg * shade / 255
+            cb = cb * shade / 255
+            when peek32(desk_win + 176) == 1 {
+                fog = 90 + zavg
+                when fog < 50 { fog = 50 }
+                when fog > 220 { fog = 220 }
+                cr = (cr * fog + 16 * (255 - fog)) / 255
+                cg = (cg * fog + 24 * (255 - fog)) / 255
+                cb = (cb * fog + 40 * (255 - fog)) / 255
+            }
+            color = cr * 65536 + cg * 256 + cb
+            poke32(desk_win + 1980, peek(desk_win + 1944 + face * 4))
+            poke32(desk_win + 1984, peek(desk_win + 1944 + face * 4 + 1))
+            poke32(desk_win + 1988, peek(desk_win + 1944 + face * 4 + 2))
+            val_rend(5, 0, color)
+            poke32(desk_win + 1980, peek(desk_win + 1944 + face * 4))
+            poke32(desk_win + 1984, peek(desk_win + 1944 + face * 4 + 2))
+            poke32(desk_win + 1988, peek(desk_win + 1944 + face * 4 + 3))
+            val_rend(5, 0, color)
+            i = i + 1
+        }
+        -> 0
+    }
+    when cmd == 3 {
+        ? peek32(desk_win + 156) < 2 -> 0
+        sw = peek32(desk_win + 68)
+        sh = peek32(desk_win + 72)
+        when sw < 1 { sw = 1024 }
+        when sh < 1 { sh = 768 }
+        fx = peek32(desk_win + 176)
+        when fx == 3 {
+            i = 0
+            loop {
+                when i >= 8 { break }
+                ai = peek32(12288) / 48 + i * 2
+                ai = ai - ai / 16 * 16
+                aj = ai + 4
+                when aj >= 16 { aj = aj - 16 }
+                px = sw / 2 + peek32(desk_win + 1700 + ai * 4) / 3
+                py = sh / 2 + peek32(desk_win + 1700 + aj * 4) / 4
+                val_layer(3, px, py, 4, 4, 16764006, 0)
+                i = i + 1
+            }
+        }
+        when fx == 4 {
+            y = 40
+            loop {
+                when y >= sh - 36 { break }
+                val_layer(3, 0, y, sw, 1, 1056808, 80)
+                y = y + 6
+            }
+        }
+        when fx == 6 {
+            val_layer(3, 0, 36, sw, 16, 1056808, 70)
+            val_layer(3, 0, sh - 52, sw, 16, 1056808, 70)
+        }
+        -> 0
+    }
+    when cmd == 4 {
+        poke32(desk_win + 196, 0)
+        val_layer(1, 0, 0, 0, 0, 0, 0)
+        poke32(desk_win + 1628, 0)
+        val_layer(2, 1056808, 0, 0, 0, 0, 0)
+        sw = peek32(desk_win + 1024)
+        sh = peek32(desk_win + 1028)
+        poke32(desk_win + 1800, sw / 2 - 40)
+        poke32(desk_win + 1804, sh / 2 - 30)
+        poke32(desk_win + 1812, sw / 2 + 40)
+        poke32(desk_win + 1816, sh / 2 - 30)
+        poke32(desk_win + 1824, sw / 2)
+        poke32(desk_win + 1828, sh / 2 + 36)
+        poke32(desk_win + 1992, peek32(desk_win + 1800))
+        poke32(desk_win + 1996, peek32(desk_win + 1804))
+        poke32(desk_win + 2000, peek32(desk_win + 1812))
+        poke32(desk_win + 2004, peek32(desk_win + 1816))
+        poke32(desk_win + 2008, peek32(desk_win + 1824))
+        poke32(desk_win + 2012, peek32(desk_win + 1828))
+        val_rend(8, 0, 65280)
+        fb = peek32(desk_win + 1036)
+        pitch = peek32(desk_win + 1032)
+        px = sw / 2
+        py = sh / 2
+        when fb != 0 {
+            when pitch != 0 {
+                when peek32(desk_win + 1072) == 4 {
+                    got = hw_r32(fb + py * pitch + px * 4)
+                } otherwise {
+                    got = hw_r8(fb + py * pitch + px * 3)
+                    got = got + hw_r8(fb + py * pitch + px * 3 + 1) * 256
+                    got = got + hw_r8(fb + py * pitch + px * 3 + 2) * 65536
+                }
+                got = got - got / 16777216 * 16777216
+                when got == 65280 { poke32(desk_win + 196, 1) }
+            }
+        }
+        -> peek32(desk_win + 196)
+    }
+    when cmd == 5 {
+        v0 = peek32(desk_win + 1980)
+        v1 = peek32(desk_win + 1984)
+        v2 = peek32(desk_win + 1988)
+        poke32(desk_win + 1992, peek32(desk_win + 1800 + v0 * 12))
+        poke32(desk_win + 1996, peek32(desk_win + 1804 + v0 * 12))
+        poke32(desk_win + 2000, peek32(desk_win + 1800 + v1 * 12))
+        poke32(desk_win + 2004, peek32(desk_win + 1804 + v1 * 12))
+        poke32(desk_win + 2008, peek32(desk_win + 1800 + v2 * 12))
+        poke32(desk_win + 2012, peek32(desk_win + 1804 + v2 * 12))
+        val_rend(8, 0, b)
+        -> 0
+    }
+    when cmd == 8 {
+        x0 = peek32(desk_win + 1992)
+        y0 = peek32(desk_win + 1996)
+        x1 = peek32(desk_win + 2000)
+        y1 = peek32(desk_win + 2004)
+        x2 = peek32(desk_win + 2008)
+        y2 = peek32(desk_win + 2012)
+        ymin = y0
+        ymax = y0
+        when y1 < ymin { ymin = y1 }
+        when y2 < ymin { ymin = y2 }
+        when y1 > ymax { ymax = y1 }
+        when y2 > ymax { ymax = y2 }
+        y = ymin
+        loop {
+            when y > ymax { break }
+            hitn = 0
+            xa = 0
+            xb = 0
+            when y0 != y1 {
+                hit = 0
+                when y >= y0 {
+                    when y <= y1 { hit = 1 }
+                }
+                when y >= y1 {
+                    when y <= y0 { hit = 1 }
+                }
+                when hit {
+                    xa = x0 + (x1 - x0) * (y - y0) / (y1 - y0)
+                    hitn = hitn + 1
+                }
+            }
+            when y1 != y2 {
+                hit = 0
+                when y >= y1 {
+                    when y <= y2 { hit = 1 }
+                }
+                when y >= y2 {
+                    when y <= y1 { hit = 1 }
+                }
+                when hit {
+                    when hitn == 0 { xa = x1 + (x2 - x1) * (y - y1) / (y2 - y1) }
+                    otherwise { xb = x1 + (x2 - x1) * (y - y1) / (y2 - y1) }
+                    hitn = hitn + 1
+                }
+            }
+            when y2 != y0 {
+                hit = 0
+                when y >= y2 {
+                    when y <= y0 { hit = 1 }
+                }
+                when y >= y0 {
+                    when y <= y2 { hit = 1 }
+                }
+                when hit {
+                    when hitn == 0 { xa = x2 + (x0 - x2) * (y - y2) / (y0 - y2) }
+                    otherwise { xb = x2 + (x0 - x2) * (y - y2) / (y0 - y2) }
+                    hitn = hitn + 1
+                }
+            }
+            when hitn >= 2 {
+                when xb < xa {
+                    t = xa
+                    xa = xb
+                    xb = t
+                }
+                when xb >= xa { val_layer(3, xa, y, xb - xa + 1, 1, b, 0) }
+            }
+            y = y + 1
+        }
+        -> 0
+    }
+    when cmd == 9 {
+        ? peek32(desk_win + 156) < 2 -> 0
+        ? peek32(desk_win + 176) != 5 -> 0
+        i = peek32(desk_win + 64)
+        bit = peek32(desk_win + 184)
+        when i == 1 { bit = bit / 2 }
+        when i == 2 { bit = bit / 4 }
+        when i == 3 { bit = bit / 8 }
+        bit = bit - bit / 2 * 2
+        ? bit -> 0
+        val_layer(3, peek32(desk_win + i * 16) - 3, peek32(desk_win + i * 16 + 4) - 3, peek32(desk_win + i * 16 + 8) + 6, 3, 16764006, 150)
+        val_layer(3, peek32(desk_win + i * 16) - 3, peek32(desk_win + i * 16 + 4) + peek32(desk_win + i * 16 + 12), peek32(desk_win + i * 16 + 8) + 6, 3, 16764006, 150)
+        -> 0
+    }
+    -> 0
+}

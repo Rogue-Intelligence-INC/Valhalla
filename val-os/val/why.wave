@@ -1,0 +1,90 @@
+# Fate decision log. Each placement, boot, and adapt keeps the live i/e/r.
+
+use val/fs
+
+buf why_log 1024
+buf why_path 16
+why_n = 0
+why_ready = 0
+
+fn why_digit n {
+    v = n
+    when v >= 1000 {
+        poke(why_log + why_n, 48 + v / 1000)
+        why_n = why_n + 1
+        v = v - (v / 1000) * 1000
+    }
+    when n >= 100 {
+        poke(why_log + why_n, 48 + v / 100)
+        why_n = why_n + 1
+    }
+    when n >= 10 {
+        poke(why_log + why_n, 48 + (v / 10) - (v / 100) * 10)
+        why_n = why_n + 1
+    }
+    poke(why_log + why_n, 48 + v - (v / 10) * 10)
+    why_n = why_n + 1
+    -> 0
+}
+
+fn why_note kind {
+    when why_ready == 0 {
+        when platform.probe() == 3 {
+            syscall.mkdir("/var", 493)
+            syscall.hw(28, "/var", 511)
+        } otherwise { vfs_mkdir("/var") }
+        poke(why_path, 47)
+        poke(why_path + 1, 118)
+        poke(why_path + 2, 97)
+        poke(why_path + 3, 114)
+        poke(why_path + 4, 47)
+        poke(why_path + 5, 119)
+        poke(why_path + 6, 104)
+        poke(why_path + 7, 121)
+        poke(why_path + 8, 0)
+        why_n = vfs_get(why_path, why_log, 1023)
+        when why_n < 0 { why_n = 0 }
+        why_ready = 1
+    }
+    when why_n < 980 {
+        poke(why_log + why_n, 48 + kind)
+        why_n = why_n + 1
+        poke(why_log + why_n, 32)
+        why_n = why_n + 1
+        why_digit(fate.i())
+        poke(why_log + why_n, 32)
+        why_n = why_n + 1
+        why_digit(fate.e())
+        poke(why_log + why_n, 32)
+        why_n = why_n + 1
+        why_digit(fate.r())
+        poke(why_log + why_n, 10)
+        why_n = why_n + 1
+        poke(why_log + why_n, 0)
+        vfs_put(why_path, why_log, why_n)
+        when platform.probe() == 3 { syscall.hw(28, why_path, 438) }
+    }
+    -> 0
+}
+
+fn why_show {
+    why_note(6)
+    out "why i e r\n"
+    i = 0
+    loop {
+        when i >= why_n { break }
+        putchar(peek(why_log + i))
+        i = i + 1
+    }
+    out fate.i()
+    out fate.e()
+    out fate.r()
+    out store_last_pool
+    out store_last_medium
+    -> 0
+}
+
+fn why_boot {
+    why_note(1)
+    -> 0
+}

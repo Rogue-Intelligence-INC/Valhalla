@@ -1,10 +1,20 @@
-# Val login. Interactive sessions sign in before the shell.
+# Val login. Accounts live in /etc/passwd as name:uid:salt:sha256.
 
 use val/vol
+use val/fs
+use val/sha256
+use val/hw
 
 buf vuser_line 64
 buf vuser_pass 64
+buf vuser_db 1024
+buf vuser_out 512
+buf vuser_salt 16
+buf vuser_mix 96
+buf vuser_hex 65
+buf vuser_name 32
 val_uid = 1
+val_gid = 1
 
 fn vuser_read dst {
     i = 0
@@ -24,73 +34,746 @@ fn vuser_read dst {
             poke(dst + n, 0)
             -> n
         }
-        when c != 13 {
-            when n < 60 {
-                poke(dst + n, c)
-                n = n + 1
+        when c == 8 {
+            when n > 0 {
+                n = n - 1
+                poke(dst + n, 0)
+            }
+        } otherwise {
+            when c == 127 {
+                when n > 0 {
+                    n = n - 1
+                    poke(dst + n, 0)
+                }
+            } otherwise {
+                when c != 13 {
+                    when n < 60 {
+                        poke(dst + n, c)
+                        n = n + 1
+                    }
+                }
             }
         }
     }
     -> n
 }
 
-fn vuser_eq a b0 b1 b2 b3 {
-    when peek(a) != b0 { -> 0 }
-    when peek(a + 1) != b1 { -> 0 }
-    when peek(a + 2) != b2 { -> 0 }
-    when peek(a + 3) != b3 { -> 0 }
-    -> 1
+fn vuser_len a {
+    i = 0
+    loop {
+        ? peek(a + i) == 0 -> i
+        i = i + 1
+        ? i > 90 -> i
+    }
+    -> i
 }
 
-fn vuser_eq4 a b0 b1 b2 b3 {
-    when vuser_eq(a, b0, b1, b2, b3) {
-        when peek(a + 4) == 0 { -> 1 }
+fn vuser_eq a b {
+    i = 0
+    loop {
+        ca = peek(a + i)
+        cb = peek(b + i)
+        ? ca != cb -> 0
+        ? ca == 0 -> 1
+        i = i + 1
+        ? i > 90 -> 0
     }
     -> 0
 }
 
-fn vuser_match {
-    when vuser_eq4(vuser_line, 118, 97, 108, 0) {
-        when vuser_eq4(vuser_pass, 118, 97, 108, 0) { -> 1 }
+fn vuser_copy a dst {
+    i = 0
+    loop {
+        c = peek(a + i)
+        poke(dst + i, c)
+        ? c == 0 -> i
+        i = i + 1
+        when i > 90 {
+            poke(dst + 90, 0)
+            -> 90
+        }
     }
-    when vuser_eq4(vuser_line, 114, 111, 111, 116) {
-        when vuser_eq4(vuser_pass, 114, 111, 111, 116) { -> 0 }
+    -> i
+}
+
+fn vuser_hash salt pass dst {
+    n = 0
+    i = 0
+    loop {
+        c = peek(salt + i)
+        when c == 0 { break }
+        poke(vuser_mix + n, c)
+        n = n + 1
+        i = i + 1
+        when n > 80 { break }
     }
-    when vuser_eq(vuser_line, 103, 117, 101, 115) {
-        when peek(vuser_line + 4) == 116 {
-            when peek(vuser_line + 5) == 0 {
-                when vuser_eq(vuser_pass, 103, 117, 101, 115) {
-                    when peek(vuser_pass + 4) == 116 {
-                        when peek(vuser_pass + 5) == 0 { -> 2 }
-                    }
+    poke(vuser_mix + n, 58)
+    n = n + 1
+    i = 0
+    loop {
+        c = peek(pass + i)
+        when c == 0 { break }
+        poke(vuser_mix + n, c)
+        n = n + 1
+        i = i + 1
+        when n > 94 { break }
+    }
+    -> val_sha256(vuser_mix, n, dst)
+}
+
+fn vuser_field line idx dst {
+    i = 0
+    f = 0
+    n = 0
+    loop {
+        c = peek(line + i)
+        when c == 0 { break }
+        when c == 10 { break }
+        when c == 58 {
+            when f == idx {
+                poke(dst + n, 0)
+                -> n
+            }
+            f = f + 1
+            n = 0
+        } otherwise {
+            when f == idx {
+                poke(dst + n, c)
+                n = n + 1
+            }
+        }
+        i = i + 1
+        when i > 120 { break }
+    }
+    when f == idx {
+        poke(dst + n, 0)
+        -> n
+    }
+    poke(dst, 0)
+    -> 0 - 1
+}
+
+fn vuser_num a {
+    n = 0
+    i = 0
+    loop {
+        c = peek(a + i)
+        ? c == 0 -> n
+        ? c < 48 -> n
+        ? c > 57 -> n
+        n = n * 10 + c - 48
+        i = i + 1
+    }
+    -> n
+}
+
+fn vuser_seed_line dst name uid salt pass {
+    t = bridge.ticks() + uid * 17 + peek(name)
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = t - (t / 16) * 16
+        when d < 10 { poke(salt + i, 48 + d) }
+        otherwise { poke(salt + i, 87 + d) }
+        t = t / 16
+        i = i + 1
+    }
+    poke(salt + 8, 0)
+    vuser_hash(salt, pass, vuser_hex)
+    i = 0
+    loop {
+        c = peek(name + i)
+        when c == 0 { break }
+        poke(dst + i, c)
+        i = i + 1
+    }
+    poke(dst + i, 58)
+    i = i + 1
+    when uid >= 10 {
+        poke(dst + i, 48 + uid / 10)
+        i = i + 1
+    }
+    poke(dst + i, 48 + uid - (uid / 10) * 10)
+    i = i + 1
+    poke(dst + i, 58)
+    i = i + 1
+    j = 0
+    loop {
+        c = peek(salt + j)
+        when c == 0 { break }
+        poke(dst + i, c)
+        i = i + 1
+        j = j + 1
+    }
+    poke(dst + i, 58)
+    i = i + 1
+    j = 0
+    loop {
+        when j >= 64 { break }
+        poke(dst + i, peek(vuser_hex + j))
+        i = i + 1
+        j = j + 1
+    }
+    poke(dst + i, 10)
+    -> i + 1
+}
+
+fn vuser_boot {
+    n = vfs_get("/etc/passwd", vuser_db, 1023)
+    ? n > 8 -> 0
+    when platform.probe() == 3 { syscall.mkdir("/etc", 493) }
+    otherwise { vfs_mkdir("/etc") }
+    poke(vuser_name, 118)
+    poke(vuser_name + 1, 97)
+    poke(vuser_name + 2, 108)
+    poke(vuser_name + 3, 0)
+    poke(vuser_pass, 118)
+    poke(vuser_pass + 1, 97)
+    poke(vuser_pass + 2, 108)
+    poke(vuser_pass + 3, 0)
+    off = vuser_seed_line(vuser_db, vuser_name, 1, vuser_salt, vuser_pass)
+    poke(vuser_name, 114)
+    poke(vuser_name + 1, 111)
+    poke(vuser_name + 2, 111)
+    poke(vuser_name + 3, 116)
+    poke(vuser_name + 4, 0)
+    poke(vuser_pass, 114)
+    poke(vuser_pass + 1, 111)
+    poke(vuser_pass + 2, 111)
+    poke(vuser_pass + 3, 116)
+    poke(vuser_pass + 4, 0)
+    off = off + vuser_seed_line(vuser_db + off, vuser_name, 0, vuser_salt, vuser_pass)
+    poke(vuser_name, 103)
+    poke(vuser_name + 1, 117)
+    poke(vuser_name + 2, 101)
+    poke(vuser_name + 3, 115)
+    poke(vuser_name + 4, 116)
+    poke(vuser_name + 5, 0)
+    poke(vuser_pass, 103)
+    poke(vuser_pass + 1, 117)
+    poke(vuser_pass + 2, 101)
+    poke(vuser_pass + 3, 115)
+    poke(vuser_pass + 4, 116)
+    poke(vuser_pass + 5, 0)
+    off = off + vuser_seed_line(vuser_db + off, vuser_name, 2, vuser_salt, vuser_pass)
+    vfs_put("/etc/passwd", vuser_db, off)
+    when platform.probe() == 3 {
+        syscall.hw(28, "/etc/passwd", 420)
+    }
+    vuser_homes()
+    -> 0
+}
+
+fn vuser_home uid name {
+    poke(vuser_out, 47)
+    poke(vuser_out + 1, 104)
+    poke(vuser_out + 2, 111)
+    poke(vuser_out + 3, 109)
+    poke(vuser_out + 4, 101)
+    poke(vuser_out + 5, 47)
+    i = 0
+    loop {
+        c = peek(name + i)
+        when c == 0 { break }
+        poke(vuser_out + 6 + i, c)
+        i = i + 1
+        when i > 40 { break }
+    }
+    poke(vuser_out + 6 + i, 0)
+    when platform.probe() == 3 { syscall.mkdir(vuser_out, 493) }
+    otherwise { vfs_mkdir(vuser_out) }
+    when platform.probe() == 3 {
+        syscall.hw(28, vuser_out, 493)
+        syscall.hw(99, vuser_out, uid)
+    }
+    -> 0
+}
+
+fn vuser_homes {
+    when platform.probe() == 3 { syscall.mkdir("/home", 493) }
+    otherwise { vfs_mkdir("/home") }
+    n = vfs_get("/etc/group", vuser_db, 8)
+    when n < 4 {
+        poke(vuser_db, 114)
+        poke(vuser_db + 1, 111)
+        poke(vuser_db + 2, 111)
+        poke(vuser_db + 3, 116)
+        poke(vuser_db + 4, 58)
+        poke(vuser_db + 5, 48)
+        poke(vuser_db + 6, 58)
+        poke(vuser_db + 7, 114)
+        poke(vuser_db + 8, 111)
+        poke(vuser_db + 9, 111)
+        poke(vuser_db + 10, 116)
+        poke(vuser_db + 11, 10)
+        poke(vuser_db + 12, 118)
+        poke(vuser_db + 13, 97)
+        poke(vuser_db + 14, 108)
+        poke(vuser_db + 15, 58)
+        poke(vuser_db + 16, 49)
+        poke(vuser_db + 17, 58)
+        poke(vuser_db + 18, 118)
+        poke(vuser_db + 19, 97)
+        poke(vuser_db + 20, 108)
+        poke(vuser_db + 21, 10)
+        poke(vuser_db + 22, 103)
+        poke(vuser_db + 23, 117)
+        poke(vuser_db + 24, 101)
+        poke(vuser_db + 25, 115)
+        poke(vuser_db + 26, 116)
+        poke(vuser_db + 27, 58)
+        poke(vuser_db + 28, 50)
+        poke(vuser_db + 29, 58)
+        poke(vuser_db + 30, 103)
+        poke(vuser_db + 31, 117)
+        poke(vuser_db + 32, 101)
+        poke(vuser_db + 33, 115)
+        poke(vuser_db + 34, 116)
+        poke(vuser_db + 35, 10)
+        vfs_put("/etc/group", vuser_db, 36)
+    }
+    poke(vuser_name, 114)
+    poke(vuser_name + 1, 111)
+    poke(vuser_name + 2, 111)
+    poke(vuser_name + 3, 116)
+    poke(vuser_name + 4, 0)
+    vuser_home(0, vuser_name)
+    poke(vuser_name, 118)
+    poke(vuser_name + 1, 97)
+    poke(vuser_name + 2, 108)
+    poke(vuser_name + 3, 0)
+    vuser_home(1, vuser_name)
+    poke(vuser_name, 103)
+    poke(vuser_name + 1, 117)
+    poke(vuser_name + 2, 101)
+    poke(vuser_name + 3, 115)
+    poke(vuser_name + 4, 116)
+    poke(vuser_name + 5, 0)
+    vuser_home(2, vuser_name)
+    -> 0
+}
+
+fn vuser_gid uid {
+    n = vfs_get("/etc/group", vuser_db, 1023)
+    ? n <= 0 -> uid
+    i = 0
+    loop {
+        ? i >= n -> uid
+        when vuser_field(vuser_db + i, 1, vuser_salt) >= 0 {
+            ? vuser_num(vuser_salt) == uid -> uid
+        }
+        loop {
+            ? i >= n -> uid
+            when peek(vuser_db + i) == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
+        }
+    }
+    -> uid
+}
+
+fn val_groups {
+    n = vfs_get("/etc/group", vuser_db, 1023)
+    when n <= 0 {
+        out "no groups\n"
+        -> 0
+    }
+    i = 0
+    loop {
+        ? i >= n -> 0
+        putchar(peek(vuser_db + i))
+        i = i + 1
+    }
+    -> 0
+}
+
+fn val_id {
+    when platform.probe() == 3 {
+        out "uid "
+        out syscall.hw(27, 0, 0)
+        out "gid "
+        out syscall.hw(46, 0, 0)
+    } otherwise {
+        out val_uid
+    }
+    -> 0
+}
+
+fn vuser_next_uid {
+    n = vfs_get("/etc/passwd", vuser_db, 1023)
+    best = 3
+    i = 0
+    loop {
+        ? i >= n -> best
+        when vuser_field(vuser_db + i, 1, vuser_salt) >= 0 {
+            uid = vuser_num(vuser_salt)
+            when uid >= best { best = uid + 1 }
+        }
+        loop {
+            ? i >= n -> best
+            when peek(vuser_db + i) == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
+        }
+    }
+    -> best
+}
+
+fn vuser_named name {
+    i = 0
+    loop {
+        c = peek(name + i)
+        poke(vuser_name + i, c)
+        ? c == 0 -> i
+        i = i + 1
+        when i > 30 {
+            poke(vuser_name + 30, 0)
+            -> 30
+        }
+    }
+    -> i
+}
+
+fn val_useradd name {
+    when platform.probe() == 3 { val_uid = syscall.hw(27, 0, 0) }
+    when val_uid != 0 {
+        out "useradd needs root\n"
+        -> 1
+    }
+    when peek(name) == 0 {
+        out "useradd needs a name\n"
+        -> 1
+    }
+    vuser_named(name)
+    uid = vuser_next_uid()
+    n = vfs_get("/etc/passwd", vuser_db, 900)
+    when n < 0 { n = 0 }
+    add = vuser_seed_line(vuser_db + n, vuser_name, uid, vuser_salt, vuser_name)
+    when vfs_put("/etc/passwd", vuser_db, n + add) != 0 {
+        out "useradd failed\n"
+        -> 1
+    }
+    vuser_home(uid, vuser_name)
+    vuser_group_add(vuser_name, uid)
+    out "account added\n"
+    -> 0
+}
+
+fn vuser_group_add name uid {
+    n = vfs_get("/etc/group", vuser_db, 900)
+    when n < 0 { n = 0 }
+    i = 0
+    loop {
+        c = peek(name + i)
+        poke(vuser_db + n, c)
+        when c == 0 { break }
+        n = n + 1
+        i = i + 1
+        when i > 30 { break }
+    }
+    poke(vuser_db + n, 58)
+    n = n + 1
+    when uid >= 10 {
+        poke(vuser_db + n, 48 + uid / 10)
+        n = n + 1
+    }
+    poke(vuser_db + n, 48 + uid - (uid / 10) * 10)
+    n = n + 1
+    poke(vuser_db + n, 58)
+    n = n + 1
+    i = 0
+    loop {
+        c = peek(name + i)
+        poke(vuser_db + n, c)
+        when c == 0 { break }
+        n = n + 1
+        i = i + 1
+        when i > 30 { break }
+    }
+    poke(vuser_db + n, 10)
+    vfs_put("/etc/group", vuser_db, n + 1)
+    -> 0
+}
+
+fn val_userdel name {
+    when platform.probe() == 3 { val_uid = syscall.hw(27, 0, 0) }
+    when val_uid != 0 {
+        out "userdel needs root\n"
+        -> 1
+    }
+    vuser_named(name)
+    n = vfs_get("/etc/passwd", vuser_db, 1023)
+    when n <= 0 {
+        out "unknown account\n"
+        -> 1
+    }
+    outb = 0
+    found = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        end = i
+        loop {
+            when end >= n { break }
+            when peek(vuser_db + end) == 10 { break }
+            end = end + 1
+        }
+        drop = 0
+        when vuser_field(vuser_db + i, 0, vuser_salt) >= 0 {
+            when vuser_eq(vuser_salt, vuser_name) {
+                vuser_field(vuser_db + i, 1, vuser_hex)
+                when vuser_num(vuser_hex) == 0 {
+                    out "userdel keeps root\n"
+                    -> 1
+                }
+                drop = 1
+                found = 1
+            }
+        }
+        when drop == 0 {
+            j = i
+            loop {
+                when j > end { break }
+                poke(vuser_out + outb, peek(vuser_db + j))
+                outb = outb + 1
+                j = j + 1
+            }
+            when end < n {
+                when peek(vuser_db + end) == 10 {
+                    poke(vuser_out + outb, 10)
+                    outb = outb + 1
                 }
             }
+        }
+        i = end + 1
+    }
+    when found == 0 {
+        out "unknown account\n"
+        -> 1
+    }
+    vfs_put("/etc/passwd", vuser_out, outb)
+    vuser_group_del(vuser_name)
+    out "account removed\n"
+    -> 0
+}
+
+fn vuser_group_del name {
+    n = vfs_get("/etc/group", vuser_db, 1023)
+    ? n <= 0 -> 0
+    outb = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        end = i
+        loop {
+            when end >= n { break }
+            when peek(vuser_db + end) == 10 { break }
+            end = end + 1
+        }
+        drop = 0
+        when vuser_field(vuser_db + i, 0, vuser_salt) >= 0 {
+            when vuser_eq(vuser_salt, name) { drop = 1 }
+        }
+        when drop == 0 {
+            j = i
+            loop {
+                when j > end { break }
+                poke(vuser_out + outb, peek(vuser_db + j))
+                outb = outb + 1
+                j = j + 1
+            }
+            when end < n {
+                when peek(vuser_db + end) == 10 {
+                    poke(vuser_out + outb, 10)
+                    outb = outb + 1
+                }
+            }
+        }
+        i = end + 1
+    }
+    vfs_put("/etc/group", vuser_out, outb)
+    -> 0
+}
+
+fn vuser_home_of uid dst {
+    n = vfs_get("/etc/passwd", vuser_db, 1023)
+    poke(dst, 47)
+    i = 0
+    loop {
+        when i >= n { break }
+        when vuser_field(vuser_db + i, 1, vuser_salt) >= 0 {
+            when vuser_num(vuser_salt) == uid {
+                vuser_field(vuser_db + i, 0, vuser_name)
+                poke(dst + 1, 104)
+                poke(dst + 2, 111)
+                poke(dst + 3, 109)
+                poke(dst + 4, 101)
+                poke(dst + 5, 47)
+                j = 0
+                loop {
+                    c = peek(vuser_name + j)
+                    poke(dst + 6 + j, c)
+                    ? c == 0 -> 0
+                    j = j + 1
+                }
+                -> 0
+            }
+        }
+        loop {
+            when i >= n { break }
+            when peek(vuser_db + i) == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
+        }
+    }
+    poke(dst, 47)
+    poke(dst + 1, 0)
+    -> 0
+}
+
+fn vuser_match {
+    n = vfs_get("/etc/passwd", vuser_db, 1023)
+    ? n <= 0 -> 0 - 1
+    poke(vuser_db + n, 0)
+    i = 0
+    loop {
+        ? i >= n -> 0 - 1
+        line = vuser_db + i
+        when vuser_field(line, 0, vuser_name) >= 0 {
+            when vuser_eq(vuser_name, vuser_line) {
+                vuser_field(line, 2, vuser_salt)
+                vuser_field(line, 3, vuser_hex)
+                vuser_hash(vuser_salt, vuser_pass, sha_hex)
+                when vuser_eq(sha_hex, vuser_hex) {
+                    vuser_field(line, 1, vuser_salt)
+                    -> vuser_num(vuser_salt)
+                }
+                -> 0 - 1
+            }
+        }
+        loop {
+            ? i >= n -> 0 - 1
+            when peek(vuser_db + i) == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
         }
     }
     -> 0 - 1
 }
 
-fn val_login {
-    loop {
-        out "Val-OS Login\n"
-        emit "Username: "
-        when vuser_read(vuser_line) < 0 { -> 1 }
-        emit "Password: "
-        when platform.probe() == 3 { poke32(12480, 0) }
-        when vuser_read(vuser_pass) < 0 {
-            when platform.probe() == 3 { poke32(12480, 1) }
-            -> 1
-        }
-        when platform.probe() == 3 { poke32(12480, 1) }
-        uid = vuser_match()
-        when uid >= 0 {
-            val_uid = uid
-            when platform.probe() == 3 { syscall.setuser(uid) }
-            otherwise { vol_set_user(uid) }
-            out "Welcome\n"
-            -> 0
-        }
-        out "Invalid credentials\n"
+fn val_whoami {
+    when platform.probe() == 3 { val_uid = syscall.hw(27, 0, 0) }
+    n = vfs_get("/etc/passwd", vuser_db, 1023)
+    when n <= 0 {
+        out val_uid
+        -> 0
     }
+    i = 0
+    loop {
+        when i >= n { break }
+        when vuser_field(vuser_db + i, 1, vuser_salt) >= 0 {
+            when vuser_num(vuser_salt) == val_uid {
+                vuser_field(vuser_db + i, 0, vuser_name)
+                j = 0
+                loop {
+                    c = peek(vuser_name + j)
+                    when c == 0 { break }
+                    putchar(c)
+                    j = j + 1
+                }
+                putchar(10)
+                -> 0
+            }
+        }
+        loop {
+            when i >= n { break }
+            when peek(vuser_db + i) == 10 {
+                i = i + 1
+                break
+            }
+            i = i + 1
+        }
+    }
+    out val_uid
+    -> 0
+}
+
+fn val_passwd {
+    when platform.probe() == 3 { val_uid = syscall.hw(27, 0, 0) }
+    when val_uid != 0 {
+        out "passwd needs root\n"
+        -> 1
+    }
+    emit "Account: "
+    ? vuser_read(vuser_line) < 0 -> 1
+    emit "New password: "
+    when platform.probe() == 3 { poke32(12480, 0) }
+    when vuser_read(vuser_pass) < 0 {
+        when platform.probe() == 3 { poke32(12480, 1) }
+        -> 1
+    }
+    when platform.probe() == 3 { poke32(12480, 1) }
+    n = vfs_get("/etc/passwd", vuser_db, 1023)
+    ? n <= 0 -> 1
+    poke(vuser_db + n, 0)
+    outb = 0
+    found = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        line = vuser_db + i
+        end = i
+        loop {
+            when end >= n { break }
+            when peek(vuser_db + end) == 10 { break }
+            end = end + 1
+        }
+        when vuser_field(line, 0, vuser_name) >= 0 {
+            when vuser_eq(vuser_name, vuser_line) {
+                vuser_field(line, 1, vuser_salt)
+                uid = vuser_num(vuser_salt)
+                outb = outb + vuser_seed_line(vuser_out + outb, vuser_name, uid, vuser_salt, vuser_pass)
+                found = 1
+            } otherwise {
+                j = i
+                loop {
+                    when j > end { break }
+                    poke(vuser_out + outb, peek(vuser_db + j))
+                    outb = outb + 1
+                    j = j + 1
+                }
+                when end >= n {
+                    poke(vuser_out + outb, 10)
+                    outb = outb + 1
+                } otherwise {
+                    when peek(vuser_db + end) != 10 {
+                        poke(vuser_out + outb, 10)
+                        outb = outb + 1
+                    }
+                }
+            }
+        }
+        i = end + 1
+    }
+    when found == 0 {
+        out "unknown account\n"
+        -> 1
+    }
+    i = 0
+    loop {
+        when i >= outb { break }
+        poke(vuser_db + i, peek(vuser_out + i))
+        i = i + 1
+    }
+    ? vfs_put("/etc/passwd", vuser_db, outb) != 0 -> 1
+    out "password updated\n"
     -> 0
 }

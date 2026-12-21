@@ -1,0 +1,220 @@
+# Val window manager. Z-order, focus, drag, resize, minimize, and desktop icons.
+
+fn val_wm cmd a b {
+    when cmd == 1 {
+        sw = peek32(desk_win + 68)
+        sh = peek32(desk_win + 72)
+        poke32(desk_win, 28)
+        poke32(desk_win + 4, 60)
+        poke32(desk_win + 8, sw / 2 - 40)
+        poke32(desk_win + 12, sh - 168)
+        when peek32(desk_win + 8) < 280 { poke32(desk_win + 8, 280) }
+        when peek32(desk_win + 12) < 280 { poke32(desk_win + 12, 280) }
+        poke32(desk_win + 16, 28)
+        poke32(desk_win + 20, 60)
+        poke32(desk_win + 24, peek32(desk_win + 8))
+        poke32(desk_win + 28, peek32(desk_win + 12))
+        poke32(desk_win + 32, sw / 2 + 12)
+        poke32(desk_win + 36, 60)
+        poke32(desk_win + 40, sw / 2 - 44)
+        poke32(desk_win + 44, sh - 168)
+        when peek32(desk_win + 40) < 280 { poke32(desk_win + 40, 280) }
+        when peek32(desk_win + 44) < 280 { poke32(desk_win + 44, 280) }
+        poke32(desk_win + 48, peek32(desk_win + 32))
+        poke32(desk_win + 52, peek32(desk_win + 36))
+        poke32(desk_win + 56, peek32(desk_win + 40))
+        poke32(desk_win + 60, peek32(desk_win + 44))
+        poke32(desk_win + 64, 0)
+        poke32(desk_win + 140, 4)
+        poke32(desk_win + 160, 0)
+        poke32(desk_win + 164, 1)
+        poke32(desk_win + 168, 2)
+        poke32(desk_win + 172, 3)
+        poke32(desk_win + 184, 0)
+        poke32(desk_win + 188, 0)
+        when peek32(desk_win + 180) == 0 { poke32(desk_win + 180, 1) }
+        -> 0
+    }
+    when cmd == 2 {
+        n = peek32(desk_win + 140) - 1
+        loop {
+            ? n < 0 -> 0 - 1
+            i = peek32(desk_win + 160 + n * 4)
+            bit = peek32(desk_win + 184)
+            when i == 1 { bit = bit / 2 }
+            when i == 2 { bit = bit / 4 }
+            when i == 3 { bit = bit / 8 }
+            bit = bit - bit / 2 * 2
+            when bit == 0 {
+                when a >= peek32(desk_win + i * 16) {
+                    when a < peek32(desk_win + i * 16) + peek32(desk_win + i * 16 + 8) {
+                        when b >= peek32(desk_win + i * 16 + 4) {
+                            ? b < peek32(desk_win + i * 16 + 4) + 24 -> i
+                        }
+                    }
+                }
+            }
+            n = n - 1
+        }
+        -> 0 - 1
+    }
+    when cmd == 3 {
+        poke32(desk_win + 64, a)
+        val_wm(7, a, 0)
+        -> 0
+    }
+    when cmd == 4 {
+        i = peek32(desk_win + 64)
+        nx = a - peek32(desk_win + 144)
+        ny = b - peek32(desk_win + 148)
+        when peek32(desk_win + 180) {
+            sx = peek32(desk_win + 1656)
+            sy = peek32(desk_win + 1660)
+            when sx > 1 { nx = nx / sx * sx }
+            when sy > 1 { ny = ny / sy * sy }
+        }
+        when nx < 0 { nx = 0 }
+        when ny < 36 { ny = 36 }
+        when nx + peek32(desk_win + i * 16 + 8) > peek32(desk_win + 68) {
+            nx = peek32(desk_win + 68) - peek32(desk_win + i * 16 + 8)
+        }
+        when ny + peek32(desk_win + i * 16 + 12) > peek32(desk_win + 72) - 88 {
+            ny = peek32(desk_win + 72) - 88 - peek32(desk_win + i * 16 + 12)
+        }
+        poke32(desk_win + i * 16, nx)
+        poke32(desk_win + i * 16 + 4, ny)
+        -> 0
+    }
+    when cmd == 5 {
+        sh = peek32(desk_win + 72)
+        when b >= sh - 168 {
+            when b < sh - 120 {
+                when a >= 28 {
+                    ? a < 108 -> 0
+                }
+                when a >= 120 {
+                    ? a < 200 -> 1
+                }
+                when a >= 212 {
+                    ? a < 292 -> 2
+                }
+                when a >= 304 {
+                    ? a < 384 -> 3
+                }
+            }
+        }
+        -> 0 - 1
+    }
+    when cmd == 6 {
+        n = peek32(desk_win + 140) - 1
+        loop {
+            ? n < 0 -> 0 - 1
+            i = peek32(desk_win + 160 + n * 4)
+            bit = peek32(desk_win + 184)
+            when i == 1 { bit = bit / 2 }
+            when i == 2 { bit = bit / 4 }
+            when i == 3 { bit = bit / 8 }
+            bit = bit - bit / 2 * 2
+            when bit == 0 {
+                when a >= peek32(desk_win + i * 16) {
+                    when a < peek32(desk_win + i * 16) + peek32(desk_win + i * 16 + 8) {
+                        when b >= peek32(desk_win + i * 16 + 4) {
+                            ? b < peek32(desk_win + i * 16 + 4) + peek32(desk_win + i * 16 + 12) -> i
+                        }
+                    }
+                }
+            }
+            n = n - 1
+        }
+        -> 0 - 1
+    }
+    when cmd == 7 {
+        n = 0
+        loop {
+            when n >= 4 { break }
+            when peek32(desk_win + 160 + n * 4) == a {
+                j = n
+                loop {
+                    when j >= 3 { break }
+                    poke32(desk_win + 160 + j * 4, peek32(desk_win + 164 + j * 4))
+                    j = j + 1
+                }
+                poke32(desk_win + 172, a)
+                -> 0
+            }
+            n = n + 1
+        }
+        -> 0
+    }
+    when cmd == 8 {
+        i = peek32(desk_win + 64)
+        nw = a - peek32(desk_win + i * 16)
+        nh = b - peek32(desk_win + i * 16 + 4)
+        when nw < 140 { nw = 140 }
+        when nh < 90 { nh = 90 }
+        when peek32(desk_win + i * 16) + nw > peek32(desk_win + 68) {
+            nw = peek32(desk_win + 68) - peek32(desk_win + i * 16)
+        }
+        when peek32(desk_win + i * 16 + 4) + nh > peek32(desk_win + 72) - 88 {
+            nh = peek32(desk_win + 72) - 88 - peek32(desk_win + i * 16 + 4)
+        }
+        poke32(desk_win + i * 16 + 8, nw)
+        poke32(desk_win + i * 16 + 12, nh)
+        -> 0
+    }
+    when cmd == 9 {
+        n = peek32(desk_win + 140) - 1
+        loop {
+            ? n < 0 -> 0 - 1
+            i = peek32(desk_win + 160 + n * 4)
+            bit = peek32(desk_win + 184)
+            when i == 1 { bit = bit / 2 }
+            when i == 2 { bit = bit / 4 }
+            when i == 3 { bit = bit / 8 }
+            bit = bit - bit / 2 * 2
+            when bit == 0 {
+                when a >= peek32(desk_win + i * 16) + peek32(desk_win + i * 16 + 8) - 16 {
+                    when a < peek32(desk_win + i * 16) + peek32(desk_win + i * 16 + 8) {
+                        when b >= peek32(desk_win + i * 16 + 4) + peek32(desk_win + i * 16 + 12) - 16 {
+                            ? b < peek32(desk_win + i * 16 + 4) + peek32(desk_win + i * 16 + 12) -> i
+                        }
+                    }
+                }
+            }
+            n = n - 1
+        }
+        -> 0 - 1
+    }
+    when cmd == 10 {
+        i = peek32(desk_win + 64)
+        bit = 1
+        when i == 1 { bit = 2 }
+        when i == 2 { bit = 4 }
+        when i == 3 { bit = 8 }
+        mask = peek32(desk_win + 184)
+        cur = mask
+        when i == 1 { cur = cur / 2 }
+        when i == 2 { cur = cur / 4 }
+        when i == 3 { cur = cur / 8 }
+        cur = cur - cur / 2 * 2
+        when cur == 0 { poke32(desk_win + 184, mask + bit) }
+        -> 0
+    }
+    when cmd == 11 {
+        bit = 1
+        when a == 1 { bit = 2 }
+        when a == 2 { bit = 4 }
+        when a == 3 { bit = 8 }
+        mask = peek32(desk_win + 184)
+        cur = mask
+        when a == 1 { cur = cur / 2 }
+        when a == 2 { cur = cur / 4 }
+        when a == 3 { cur = cur / 8 }
+        cur = cur - cur / 2 * 2
+        when cur { poke32(desk_win + 184, mask - bit) }
+        val_wm(7, a, 0)
+        poke32(desk_win + 64, a)
+        -> 0
+    }
+    -> 0
+}

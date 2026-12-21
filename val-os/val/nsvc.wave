@@ -1,0 +1,88 @@
+# Wave network service. The existing protocol stack runs here.
+# Callers pass a request mailbox. This service owns the NIC session.
+
+use val/net
+use val/hw
+
+buf ns_io 512
+
+fn ns_copy src dst n {
+    i = 0
+    loop {
+        ? i >= n -> n
+        poke(dst + i, peek(src + i))
+        i = i + 1
+    }
+    -> n
+}
+
+nr = peek64(253952)
+when nr == 50 {
+    when val_net_init() != 0 { syscall.hw(48, 0 - 1, 0) }
+    syscall.hw(48, val_net_ip(), 0)
+}
+a = peek64(253960)
+b = peek64(253968)
+c = peek64(253976)
+
+when nr == 50 { syscall.hw(48, val_net_ip(), 0) }
+when nr == 51 { syscall.hw(48, val_net_ip(), 0) }
+when nr == 52 { syscall.hw(48, val_net_gw(), 0) }
+when nr == 53 { syscall.hw(48, val_net_ping(a), 0) }
+when nr == 54 {
+    ns_copy(254016, ns_io, 96)
+    syscall.hw(48, val_net_dns(ns_io), 0)
+}
+when nr == 55 {
+    n = c
+    when n > 512 { n = 512 }
+    ns_copy(262144, net_pay, n)
+    syscall.hw(48, val_net_udp(a, b, peek64(253984), n), 0)
+}
+when nr == 56 {
+    rc = val_net_tcp_connect(a, b)
+    when rc != 0 { syscall.hw(48, 0 - 1, 0) }
+    syscall.hw(48, net_tcp_cur, 0)
+}
+when nr == 57 {
+    net_tcp_select(a)
+    n = c
+    when n > 512 { n = 512 }
+    ns_copy(262144, net_pay, n)
+    syscall.hw(48, val_net_tcp_send(n), 0)
+}
+when nr == 58 {
+    net_tcp_select(a)
+    cap = c
+    when cap > 512 { cap = 512 }
+    when cap <= 0 { cap = 512 }
+    got = val_net_tcp_recv(262144, cap, b)
+    syscall.hw(48, got, 0)
+}
+when nr == 59 {
+    net_tcp_select(a)
+    syscall.hw(48, val_net_tcp_close(), 0)
+}
+when nr == 60 {
+    net_tcp_select(0)
+    syscall.hw(48, val_net_tcp_listen(a), 0)
+}
+when nr == 61 {
+    net_tcp_select(0)
+    syscall.hw(48, val_net_tcp_accept(a), 0)
+}
+when nr == 62 { syscall.hw(48, net_ok(), 0) }
+when nr == 64 {
+    net_use(a)
+    syscall.hw(48, val_net_ip(), 0)
+}
+when nr == 63 {
+    net_tcp_select(a)
+    ns_copy(262144, net_pay, 512)
+    syscall.hw(48, 512, 0)
+}
+when nr == 65 {
+    ns_copy(254016, ns_io, 32)
+    syscall.hw(48, val_wifi_connect(ns_io), 0)
+}
+syscall.hw(48, 0 - 1, 0)

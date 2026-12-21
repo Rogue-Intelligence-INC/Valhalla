@@ -1,0 +1,54 @@
+buf path 192
+buf io 512
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+fn hexb v {
+    hi = v / 16
+    lo = v - hi * 16
+    when hi < 10 { putchar(48 + hi) }
+    otherwise { putchar(87 + hi) }
+    when lo < 10 { putchar(48 + lo) }
+    otherwise { putchar(87 + lo) }
+}
+
+when argc() < 2 {
+    out "hexdump needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "hexdump failed\n"
+    syscall.exit(1)
+}
+off = 0
+loop {
+    n = syscall.read(fd, io, 16)
+    when n <= 0 { break }
+    hexb(off / 256)
+    hexb(off - (off / 256) * 256)
+    putchar(32)
+    i = 0
+    loop {
+        when i >= n { break }
+        hexb(peek(io + i))
+        putchar(32)
+        i = i + 1
+    }
+    putchar(10)
+    off = off + n
+}
+syscall.close(fd)
+syscall.exit(0)

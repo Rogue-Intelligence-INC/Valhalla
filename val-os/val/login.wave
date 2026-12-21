@@ -1,0 +1,278 @@
+# Val login manager. Separate from the account store.
+# Flow follows Linux login: banner, hidden password, constant failure,
+# fail delay, secret wipe, session uid/gid, motd.
+
+use val/user
+use val/fs
+use val/sess
+use val/why
+
+buf login_issue 160
+buf login_motd 160
+buf login_log 480
+login_fails = 0
+
+fn login_pause ms {
+    start = bridge.ticks()
+    loop {
+        ? bridge.ticks() >= start + ms -> 0
+    }
+    -> 0
+}
+
+fn login_zero dst n {
+    i = 0
+    loop {
+        ? i >= n -> 0
+        poke(dst + i, 0)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn login_seed path text n {
+    got = vfs_get(path, login_issue, 8)
+    ? got > 0 -> 0
+    -> vfs_put(path, text, n)
+}
+
+fn login_print path fallback {
+    n = vfs_get(path, login_issue, 159)
+    when n > 0 {
+        i = 0
+        loop {
+            when i >= n { break }
+            putchar(peek(login_issue + i))
+            i = i + 1
+        }
+        when peek(login_issue + n - 1) != 10 { putchar(10) }
+        -> 0
+    }
+    out fallback
+    -> 0
+}
+
+fn login_seed_text {
+    when platform.probe() == 3 {
+        syscall.mkdir("/var", 493)
+    } otherwise {
+        vfs_mkdir("/var")
+    }
+    n = vfs_get("/var/crash", login_log, 8)
+    when n <= 0 {
+        poke(login_log, 110)
+        poke(login_log + 1, 111)
+        poke(login_log + 2, 32)
+        poke(login_log + 3, 99)
+        poke(login_log + 4, 114)
+        poke(login_log + 5, 97)
+        poke(login_log + 6, 115)
+        poke(login_log + 7, 104)
+        poke(login_log + 8, 10)
+        vfs_put("/var/crash", login_log, 9)
+    }
+    poke(login_issue, 86)
+    poke(login_issue + 1, 97)
+    poke(login_issue + 2, 108)
+    poke(login_issue + 3, 45)
+    poke(login_issue + 4, 79)
+    poke(login_issue + 5, 83)
+    poke(login_issue + 6, 32)
+    poke(login_issue + 7, 76)
+    poke(login_issue + 8, 111)
+    poke(login_issue + 9, 103)
+    poke(login_issue + 10, 105)
+    poke(login_issue + 11, 110)
+    poke(login_issue + 12, 10)
+    login_seed("/etc/issue", login_issue, 13)
+    poke(login_motd, 65)
+    poke(login_motd + 1, 117)
+    poke(login_motd + 2, 116)
+    poke(login_motd + 3, 104)
+    poke(login_motd + 4, 111)
+    poke(login_motd + 5, 114)
+    poke(login_motd + 6, 105)
+    poke(login_motd + 7, 122)
+    poke(login_motd + 8, 101)
+    poke(login_motd + 9, 100)
+    poke(login_motd + 10, 32)
+    poke(login_motd + 11, 117)
+    poke(login_motd + 12, 115)
+    poke(login_motd + 13, 101)
+    poke(login_motd + 14, 114)
+    poke(login_motd + 15, 115)
+    poke(login_motd + 16, 32)
+    poke(login_motd + 17, 111)
+    poke(login_motd + 18, 110)
+    poke(login_motd + 19, 108)
+    poke(login_motd + 20, 121)
+    poke(login_motd + 21, 46)
+    poke(login_motd + 22, 10)
+    login_seed("/etc/motd", login_motd, 23)
+    -> 0
+}
+
+fn login_auth kind {
+    n = vfs_get("/var/auth", login_log, 400)
+    when n < 0 { n = 0 }
+    when kind == 1 {
+        text = "login ok\n"
+        add = 9
+    } otherwise {
+        when kind == 2 {
+            text = "login fail\n"
+            add = 11
+        } otherwise {
+            text = "login timeout\n"
+            add = 14
+        }
+    }
+    when n + add > 470 {
+        drop = n + add - 470
+        loop {
+            when drop >= n { break }
+            when peek(login_log + drop) == 10 {
+                drop = drop + 1
+                break
+            }
+            drop = drop + 1
+        }
+        when drop > n { drop = n }
+        i = 0
+        loop {
+            when i + drop >= n { break }
+            poke(login_log + i, peek(login_log + i + drop))
+            i = i + 1
+        }
+        n = n - drop
+    }
+    i = 0
+    loop {
+        when i >= add { break }
+        poke(login_log + n + i, text[i])
+        i = i + 1
+    }
+    -> vfs_put("/var/auth", login_log, n + add)
+}
+
+fn login_nologin uid {
+    ? uid == 0 -> 0
+    n = vfs_get("/etc/nologin", login_motd, 8)
+    ? n > 0 -> 1
+    -> 0
+}
+
+fn login_session uid {
+    val_uid = uid
+    val_gid = vuser_gid(uid)
+    when platform.probe() == 3 {
+        syscall.setuser(uid)
+        syscall.hw(64, val_gid, 0)
+        syscall.hw(31, 0, 0)
+    } otherwise {
+        vol_set_user(uid)
+    }
+    login_zero(vuser_pass, 64)
+    login_zero(vuser_line, 64)
+    out "Welcome\n"
+    n = vfs_get("/etc/motd", login_motd, 159)
+    when n > 0 {
+        i = 0
+        loop {
+            when i >= n { break }
+            putchar(peek(login_motd + i))
+            i = i + 1
+        }
+        when peek(login_motd + n - 1) != 10 { putchar(10) }
+    }
+    val_sess_load(uid)
+    vuser_home_of(uid, login_motd)
+    vfs_cd(login_motd)
+    -> 0
+}
+
+fn val_login {
+    vuser_boot()
+    login_seed_text()
+    login_fails = 0
+    loop {
+        login_print("/etc/issue", "Val-OS Login\n")
+        emit "Username: "
+        login_zero(vuser_line, 64)
+        login_zero(vuser_pass, 64)
+        when platform.probe() == 3 {
+            n = 0
+            timed = 0
+            loop {
+                got = syscall.hw(38, login_motd, 120000)
+                when got == 0 - 2 {
+                    out "login timeout\n"
+                    timed = 1
+                    break
+                }
+                ? got < 0 -> 1
+                c = peek(login_motd)
+                when c == 10 {
+                    poke(vuser_line + n, 0)
+                    break
+                }
+                when c != 13 {
+                    when n < 60 {
+                        poke(vuser_line + n, c)
+                        n = n + 1
+                    }
+                }
+            }
+            when timed { login_auth(3) }
+        } otherwise {
+            ? vuser_read(vuser_line) < 0 -> 1
+        }
+        when peek(vuser_line) != 0 {
+            emit "Password: "
+            when platform.probe() == 3 { poke32(12480, 0) }
+            when platform.probe() == 3 {
+                n = 0
+                loop {
+                    got = syscall.hw(38, login_motd, 120000)
+                    when got < 0 {
+                        poke32(12480, 1)
+                        when got == 0 - 2 { out "login timeout\n" }
+                        -> 1
+                    }
+                    c = peek(login_motd)
+                    when c == 10 {
+                        poke(vuser_pass + n, 0)
+                        break
+                    }
+                    when c != 13 {
+                        when n < 60 {
+                            poke(vuser_pass + n, c)
+                            n = n + 1
+                        }
+                    }
+                }
+            } otherwise {
+                ? vuser_read(vuser_pass) < 0 -> 1
+            }
+            when platform.probe() == 3 { poke32(12480, 1) }
+            uid = vuser_match()
+            when uid >= 0 {
+                when login_nologin(uid) == 0 {
+                    login_auth(1)
+                    -> login_session(uid)
+                }
+            }
+            login_fails = login_fails + 1
+            login_zero(vuser_pass, 64)
+            why_note(2)
+            login_auth(2)
+            out "Invalid credentials\n"
+            login_pause(800)
+            when login_fails >= 5 {
+                login_pause(2400)
+                login_fails = 0
+            }
+        }
+    }
+    -> 0
+}

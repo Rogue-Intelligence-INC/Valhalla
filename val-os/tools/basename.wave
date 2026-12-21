@@ -1,0 +1,41 @@
+buf path 192
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+when argc() < 2 {
+    out "basename needs a path\n"
+    syscall.exit(1)
+}
+n = copy_arg(1, path)
+loop {
+    when n <= 1 { break }
+    when peek(path + n - 1) != 47 { break }
+    n = n - 1
+    poke(path + n, 0)
+}
+start = 0
+i = 0
+loop {
+    when i >= n { break }
+    when peek(path + i) == 47 { start = i + 1 }
+    i = i + 1
+}
+i = start
+loop {
+    when peek(path + i) == 0 { break }
+    putchar(peek(path + i))
+    i = i + 1
+}
+putchar(10)
+syscall.exit(0)

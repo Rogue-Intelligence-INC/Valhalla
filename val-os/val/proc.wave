@@ -1,4 +1,5 @@
-# Val processes. Hosted Val uses Linux fork/exec. Bare Val runs Wave files in the kernel.
+# Val processes. Fate places each process in a tile pool.
+# Hosted Val uses Linux fork/exec. Bare Val isolates Wave files.
 
 fn vps_pid {
     -> syscall.getpid()
@@ -12,12 +13,34 @@ fn vps_host_wave0 {
     -> "../../wave-stage0/wave0"
 }
 
+fn vps_pool ? platform.probe() == 3 -> syscall.hw(24, 0, 0)
+fn vps_pool -> 2
+
+fn vps_caps ? platform.probe() == 3 -> syscall.hw(29, 0, 0)
+fn vps_caps -> 3
+
+fn vps_alive ? platform.probe() == 3 -> syscall.hw(30, 0, 0)
+fn vps_alive -> 1
+
+fn vps_observe {
+    fate.observe()
+    ? fate.i() > 700 -> 1
+    ? fate.e() > 700 -> 2
+    ? fate.r() > 700 -> 3
+    -> 0
+}
+
+vps_last = 0
+
 fn vps_run path {
+    vps_observe()
     when platform.probe() == 3 {
-        -> syscall.exec2("wave", path)
+        rc = syscall.exec2("wave", path)
+        syscall.wait(rc)
+        -> rc
     }
     pid = syscall.fork()
-    when pid < 0 { -> 1 }
+    ? pid < 0 -> 1
     when pid == 0 {
         syscall.exec2(vps_host_wave(), path)
         syscall.exec2("./wave", path)
@@ -28,15 +51,58 @@ fn vps_run path {
 
 fn vps_compile src dst {
     when platform.probe() == 3 {
-        -> syscall.exec4("wave0", src, "-o", dst)
+        rc = syscall.exec4("wave0", src, "-o", dst)
+        syscall.wait(rc)
+        -> rc
     }
     pid = syscall.fork()
-    when pid < 0 { -> 1 }
+    ? pid < 0 -> 1
     when pid == 0 {
         syscall.exec4(vps_host_wave0(), src, "-o", dst)
         syscall.exec4("../../wave-stage0/wave0.exe", src, "-o", dst)
         syscall.exec4("./wave0", src, "-o", dst)
         syscall.exit(127)
     }
+    -> syscall.wait(pid)
+}
+
+fn vps_kill(pid) ? platform.probe() == 3 -> syscall.hw(23, pid, 0)
+fn vps_kill(pid) -> -1
+
+fn vps_send pid buf {
+    ? platform.probe() == 3 -> syscall.hw(20, pid, buf)
+    -> 0 - 1
+}
+
+fn vps_recv buf {
+    ? platform.probe() == 3 -> syscall.hw(21, buf, 0)
+    -> 0 - 1
+}
+
+fn vps_reboot {
+    ? platform.probe() == 3 -> syscall.hw(25, 0, 0)
+    -> 0
+}
+
+fn vps_halt {
+    ? platform.probe() == 3 -> syscall.hw(26, 0, 0)
+    syscall.exit(0)
+    -> 0
+}
+
+fn vps_spawn path {
+    vps_observe()
+    when platform.probe() == 3 {
+        rc = syscall.hw(34, path, 0)
+        when rc > 0 { vps_last = rc }
+        -> rc
+    }
+    -> vps_run(path)
+}
+
+fn vps_waitjob pid {
+    when pid <= 0 { pid = vps_last }
+    ? pid <= 0 -> 0 - 1
+    ? platform.probe() == 3 -> syscall.hw(35, pid, 0)
     -> syscall.wait(pid)
 }

@@ -1,0 +1,89 @@
+buf needle 64
+buf path 192
+buf io 512
+buf line 256
+
+fn copy_arg i dst cap {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j + 1 >= cap { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+fn has_at src n {
+    i = 0
+    loop {
+        ? peek(needle + i) == 0 -> 1
+        ? i >= n -> 0
+        ? peek(src + i) != peek(needle + i) -> 0
+        i = i + 1
+    }
+    -> 0
+}
+
+fn line_has n {
+    i = 0
+    loop {
+        ? i >= n -> 0
+        ? has_at(line + i, n - i) -> 1
+        i = i + 1
+    }
+    -> 0
+}
+
+when argc() < 3 {
+    out "grep needs a word and a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, needle, 64)
+copy_arg(2, path, 192)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "grep failed\n"
+    syscall.exit(1)
+}
+ln = 0
+loop {
+    n = syscall.read(fd, io, 512)
+    when n <= 0 { break }
+    i = 0
+    loop {
+        when i >= n { break }
+        c = peek(io + i)
+        when ln < 255 {
+            poke(line + ln, c)
+            ln = ln + 1
+        }
+        when c == 10 {
+            when line_has(ln) {
+                j = 0
+                loop {
+                    when j >= ln { break }
+                    putchar(peek(line + j))
+                    j = j + 1
+                }
+            }
+            ln = 0
+        }
+        i = i + 1
+    }
+}
+when ln > 0 {
+    when line_has(ln) {
+        j = 0
+        loop {
+            when j >= ln { break }
+            putchar(peek(line + j))
+            j = j + 1
+        }
+        putchar(10)
+    }
+}
+syscall.close(fd)
+syscall.exit(0)

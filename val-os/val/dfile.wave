@@ -1,0 +1,88 @@
+# Val files. Name search on the desktop, results open into the document window.
+
+use val/fs
+use val/gpu
+
+fn val_dfile cmd a b {
+    when cmd == 1 {
+        vfs_list(desk_win + 200)
+        poke32(desk_win + 100, 0)
+        poke32(desk_win + 136, 0)
+        n = vfs_dents_of(desk_win + 200, vfs_dents, 4096)
+        when n > 0 { poke32(desk_win + 100, n) }
+        -> 0
+    }
+    when cmd == 2 {
+        sw = peek32(desk_win + 68)
+        sh = peek32(desk_win + 72)
+        when sw < 1 { sw = 1024 }
+        when sh < 1 { sh = 768 }
+        val_layer(11, (peek32(desk_win) + 8) * 1000 / sw, (peek32(desk_win + 4) + 32) * 1000 / sh, desk_win + 200, 16777215, 22, 0)
+        n = peek32(desk_win + 100)
+        rows = 0
+        when n > 0 {
+            off = 0
+            loop {
+                when off >= n { break }
+                when rows >= 6 { break }
+                reclen = peek(vfs_dents + off + 16) + peek(vfs_dents + off + 17) * 256
+                when reclen <= 0 { break }
+                val_layer(11, (peek32(desk_win) + 8) * 1000 / sw, (peek32(desk_win + 4) + 52 + rows * 18) * 1000 / sh, vfs_dents + off + 19, 16777215, 22, 0)
+                off = off + reclen
+                rows = rows + 1
+            }
+        }
+        poke32(desk_win + 136, rows)
+        -> 0
+    }
+    when cmd == 3 {
+        when a >= peek32(desk_win) {
+            when a < peek32(desk_win) + peek32(desk_win + 8) {
+                when b >= peek32(desk_win + 4) + 48 {
+                    row = (b - (peek32(desk_win + 4) + 52)) / 18
+                    when row >= 0 {
+                        when row < peek32(desk_win + 136) {
+                            n = peek32(desk_win + 100)
+                            off = 0
+                            i = 0
+                            loop {
+                                when off >= n { break }
+                                when i > row { break }
+                                reclen = peek(vfs_dents + off + 16) + peek(vfs_dents + off + 17) * 256
+                                when reclen <= 0 { break }
+                                when i == row {
+                                    k = 0
+                                    loop {
+                                        poke(desk_win + 400 + k, peek(vfs_dents + off + 19 + k))
+                                        when peek(vfs_dents + off + 19 + k) == 0 { break }
+                                        k = k + 1
+                                        when k >= 120 { break }
+                                    }
+                                    poke(desk_win + 400 + k, 0)
+                                    nread = vfs_get(desk_win + 400, vfs_io, 240)
+                                    when nread < 0 { nread = 0 }
+                                    poke(vfs_io + nread, 0)
+                                    k = 0
+                                    loop {
+                                        poke(vfs_head + k, peek(vfs_io + k))
+                                        when peek(vfs_io + k) == 0 { break }
+                                        when peek(vfs_io + k) == 10 { break }
+                                        k = k + 1
+                                        when k >= 60 { break }
+                                    }
+                                    poke(vfs_head + k, 0)
+                                    poke32(desk_win + 64, 1)
+                                    -> 1
+                                }
+                                off = off + reclen
+                                i = i + 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        -> 0
+    }
+    -> 0
+}

@@ -1,15 +1,155 @@
-# Val device inventory. Bare kernel publishes every PCI and platform device.
+# Val device inventory. Wave scans PCI and platform devices through the hardware wrapper.
 # Hosted Val reports the bridge devices it can actually see.
+# The table sits in the OS reserve below 0x4000: 96 records, then routes, then port counts.
+
+use val/hw
 
 buf dev_line 96
+dev_n = 0
+dev_fpv = 5381
+
+fn dev_cap {
+    -> 96
+}
+
+fn dev_rec i {
+    -> 12832 + i * 32
+}
+
+fn dev_route i {
+    -> 15904 + i * 4
+}
+
+fn dev_ports {
+    -> peek32(16288)
+}
+
+fn dev_xports {
+    -> peek32(16292)
+}
+
+fn dev_add loc ids cls bar {
+    ? dev_n >= 96 -> 0
+    rec = dev_rec(dev_n)
+    poke32(rec, loc)
+    poke32(rec + 4, ids)
+    poke32(rec + 8, cls)
+    poke32(rec + 12, bar)
+    poke32(rec + 16, 0)
+    poke32(rec + 20, 0)
+    poke32(rec + 24, 0)
+    poke32(rec + 28, 0)
+    poke32(dev_route(dev_n), 0)
+    dev_fpv = dev_fpv * 33 + ids + cls + loc
+    dev_n = dev_n + 1
+    poke32(12804, dev_n)
+    poke32(12812, dev_fpv)
+    -> 0
+}
+
+fn dev_scan {
+    ? platform.probe() != 3 -> dev_count()
+    poke(12800, 68)
+    poke(12801, 76)
+    poke(12802, 65)
+    poke(12803, 86)
+    dev_n = 0
+    dev_fpv = 5381
+    poke32(12804, 0)
+    poke32(12808, 0)
+    poke32(12812, 5381)
+    poke32(16288, 0)
+    poke32(16292, 0)
+    bus = 0
+    loop {
+        when bus >= 256 { break }
+        slot = 0
+        loop {
+            when slot >= 32 { break }
+            func = 0
+            loop {
+                when func >= 8 { break }
+                id = hw_pci_read(bus, slot, func, 0)
+                vendor = hw_and(id, 65535)
+                when vendor == 65535 {
+                    when func == 0 { break }
+                } otherwise {
+                    device = hw_shr(id, 16)
+                    cls = hw_pci_read(bus, slot, func, 8)
+                    bar = hw_bar(bus, slot, func, 16)
+                    hw_pci_enable(bus, slot, func)
+                    bi = 0
+                    loop {
+                        when bi >= 6 { break }
+                        raw = hw_pci_read(bus, slot, func, 16 + bi * 4)
+                        when raw != 0 {
+                            when hw_bit(raw, 0) == 1 {
+                                port = raw - hw_and(raw, 3)
+                                when port != 0 {
+                                    hw_inb(port)
+                                    poke32(16288, peek32(16288) + 1)
+                                }
+                            }
+                        }
+                        when hw_and(raw, 6) == 4 { bi = bi + 1 }
+                        bi = bi + 1
+                    }
+                    dev_add(bus * 65536 + slot * 256 + func, vendor + device * 65536, cls, bar)
+                    when func == 0 {
+                        hdr = hw_pci_read(bus, slot, 0, 12)
+                        when hw_and(hw_shr(hdr, 16), 128) == 0 { break }
+                    }
+                }
+                func = func + 1
+            }
+            slot = slot + 1
+        }
+        bus = bus + 1
+    }
+    dev_add(16711680, 0, 117440512, 1016)
+    dev_add(16711681, 0, 150994944, 96)
+    dev_add(16711682, 0, 151060480, 96)
+    dev_add(16711683, 0, 134217728, 64)
+    when peek32(4116) != 0 { dev_add(16711684, 0, 50331648, peek32(4096)) }
+    when hw_inb(1021) != 255 { poke32(16292, peek32(16292) + 1) }
+    when hw_inb(100) != 255 { poke32(16292, peek32(16292) + 1) }
+    when hw_inb(113) != 255 { poke32(16292, peek32(16292) + 1) }
+    poke32(12804, dev_n)
+    poke32(12812, dev_fpv)
+    -> dev_n
+}
+
+fn dev_publish {
+    ? platform.probe() != 3 -> 0
+    hw_w32(0x1210000, 1447383364)
+    hw_w32(0x1210004, peek32(12804))
+    hw_to(0x1210010, 12832, 3072)
+    hw_to(0x1210C10, 15904, 384)
+    -> peek32(12804)
+}
+
+fn dev_pull {
+    ? platform.probe() != 3 -> 0
+    ? peek32(12804) != 0 -> peek32(12804)
+    ? hw_r32(0x1210000) != 1447383364 -> 0
+    n = hw_r32(0x1210004)
+    when n > 96 { n = 96 }
+    hw_from(0x1210010, 12832, 3072)
+    hw_from(0x1210C10, 15904, 384)
+    poke32(12804, n)
+    -> n
+}
 
 fn dev_count {
-    when platform.probe() == 3 { -> peek32(12804) }
+    when platform.probe() == 3 {
+        when peek32(12804) == 0 { dev_pull() }
+        -> peek32(12804)
+    }
     -> 4
 }
 
 fn dev_bound {
-    when platform.probe() == 3 { -> peek32(12808) }
+    ? platform.probe() == 3 -> peek32(12808)
     n = 0
     when gpu.ready() { n = n + 1 }
     when gpu.gl() { n = n + 1 }
@@ -17,12 +157,8 @@ fn dev_bound {
 }
 
 fn dev_fp {
-    when platform.probe() == 3 { -> peek32(12812) }
+    ? platform.probe() == 3 -> peek32(12812)
     -> platform.probe() * 33 + gpu.vendor() + gpu.device()
-}
-
-fn dev_rec i {
-    -> 12832 + i * 32
 }
 
 fn dev_hex8 v {
@@ -76,6 +212,11 @@ fn dev_print_one i {
     dev_num(peek32(rec + 16))
     emit " bind "
     dev_num(peek32(rec + 20))
+    route = peek32(dev_route(i))
+    when route == 1 { emit " gen" }
+    when route == 2 { emit " off" }
+    when route == 3 { emit " loc" }
+    when route == 4 { emit " opt" }
     putchar(10)
 }
 

@@ -1,0 +1,55 @@
+buf from 64
+buf to 64
+buf path 192
+buf io 512
+
+fn copy_arg i dst cap {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j + 1 >= cap { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+fn mapped c {
+    i = 0
+    loop {
+        ? peek(from + i) == 0 -> c
+        when peek(from + i) == c {
+            ? peek(to + i) != 0 -> peek(to + i)
+            -> c
+        }
+        i = i + 1
+    }
+    -> c
+}
+
+when argc() < 4 {
+    out "tr needs two sets and a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, from, 64)
+copy_arg(2, to, 64)
+copy_arg(3, path, 192)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "tr failed\n"
+    syscall.exit(1)
+}
+loop {
+    n = syscall.read(fd, io, 512)
+    when n <= 0 { break }
+    i = 0
+    loop {
+        when i >= n { break }
+        putchar(mapped(peek(io + i)))
+        i = i + 1
+    }
+}
+syscall.close(fd)
+syscall.exit(0)

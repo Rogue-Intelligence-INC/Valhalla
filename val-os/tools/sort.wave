@@ -1,0 +1,116 @@
+buf path 192
+buf text 4096
+buf idx 256
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+fn line_less a b {
+    i = 0
+    loop {
+        ca = peek(text + a + i)
+        cb = peek(text + b + i)
+        when ca == 10 { ca = 0 }
+        when cb == 10 { cb = 0 }
+        ? ca < cb -> 1
+        ? ca > cb -> 0
+        ? ca == 0 -> 0
+        i = i + 1
+    }
+    -> 0
+}
+
+fn put_line at {
+    i = 0
+    loop {
+        c = peek(text + at + i)
+        when c == 0 { break }
+        putchar(c)
+        when c == 10 { break }
+        i = i + 1
+    }
+    when i == 0 { putchar(10) }
+    otherwise {
+        when peek(text + at + i - 1) != 10 { putchar(10) }
+    }
+}
+
+when argc() < 2 {
+    out "sort needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+fd = syscall.open(path, 0, 0)
+when fd < 0 {
+    out "sort failed\n"
+    syscall.exit(1)
+}
+got = 0
+loop {
+    when got >= 4095 { break }
+    n = syscall.read(fd, text + got, 512)
+    when n <= 0 { break }
+    got = got + n
+}
+syscall.close(fd)
+poke(text + got, 0)
+lines = 0
+start = 0
+i = 0
+loop {
+    when i > got { break }
+    when i == got {
+        when start < got {
+            when lines < 64 {
+                poke(idx + lines * 2, start - (start / 256) * 256)
+                poke(idx + lines * 2 + 1, start / 256)
+                lines = lines + 1
+            }
+        }
+        break
+    }
+    when peek(text + i) == 10 {
+        when lines < 64 {
+            poke(idx + lines * 2, start - (start / 256) * 256)
+            poke(idx + lines * 2 + 1, start / 256)
+            lines = lines + 1
+        }
+        start = i + 1
+    }
+    i = i + 1
+}
+i = 1
+loop {
+    when i >= lines { break }
+    j = i
+    loop {
+        when j <= 0 { break }
+        a = peek(idx + (j - 1) * 2) + peek(idx + (j - 1) * 2 + 1) * 256
+        b = peek(idx + j * 2) + peek(idx + j * 2 + 1) * 256
+        when line_less(b, a) == 0 { break }
+        poke(idx + (j - 1) * 2, b - (b / 256) * 256)
+        poke(idx + (j - 1) * 2 + 1, b / 256)
+        poke(idx + j * 2, a - (a / 256) * 256)
+        poke(idx + j * 2 + 1, a / 256)
+        j = j - 1
+    }
+    i = i + 1
+}
+i = 0
+loop {
+    when i >= lines { break }
+    at = peek(idx + i * 2) + peek(idx + i * 2 + 1) * 256
+    put_line(at)
+    i = i + 1
+}
+syscall.exit(0)

@@ -1,0 +1,27 @@
+buf path 192
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+when argc() < 2 {
+    out "touch needs a path\n"
+    syscall.exit(1)
+}
+copy_arg(1, path)
+fd = syscall.open(path, 64, 420)
+when fd < 0 {
+    out "touch failed\n"
+    syscall.exit(1)
+}
+syscall.close(fd)
+syscall.exit(0)

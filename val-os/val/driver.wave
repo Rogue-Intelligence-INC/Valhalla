@@ -1,7 +1,9 @@
-# Fate adaptive drivers. Known classes take the generic interface.
-# Unknown devices stay listed, get a class fallback, and boot continues.
+# Fate adaptive drivers. Wave matches every inventoried device to a class driver.
+# Unknown devices take the generic PCI driver and boot continues.
 
 use val/dev
+use val/iface
+use val/hw
 
 buf drv_exp 256
 buf drv_path 96
@@ -13,6 +15,7 @@ drv_adapt = 0
 
 fn drv_path_mem {
     s = "out/val_drv.mem"
+    when platform.probe() == 3 { s = "/out/val_drv.mem" }
     n = len(s)
     i = 0
     loop {
@@ -23,14 +26,39 @@ fn drv_path_mem {
     drv_path[n] = 0
 }
 
-fn drv_generic class_base driver {
-    when driver != 0 { -> driver }
-    when class_base == 1 { -> 1 }
-    when class_base == 2 { -> 5 }
-    when class_base == 3 { -> 6 }
-    when class_base == 4 { -> 12 }
-    when class_base == 12 { -> 4 }
-    -> 0
+fn drv_class rec {
+    cls = peek32(rec + 8)
+    ids = peek32(rec + 4)
+    vendor = ids - (ids / 65536) * 65536
+    base = cls / 16777216
+    sub = (cls / 65536) - base * 256
+    prog = (cls / 256) - (cls / 65536) * 256
+    ? vendor == 6900 -> 9
+    when base == 1 {
+        ? sub == 1 -> 1
+        ? sub == 6 -> 2
+        ? sub == 8 -> 3
+    }
+    when base == 12 {
+        ? sub == 3 -> 4
+        ? sub == 5 -> 7
+    }
+    when base == 2 {
+        ? sub == 128 -> 16
+        -> 5
+    }
+    when base == 13 {
+        ? sub == 17 -> 17
+        -> 16
+    }
+    ? vendor == 4318 -> 10
+    ? base == 3 -> 6
+    ? base == 4 -> 12
+    ? base == 6 -> 11
+    ? base == 7 -> 8
+    ? base == 8 -> 13
+    ? base == 9 -> 7
+    -> 14
 }
 
 fn drv_score bind driver {
@@ -41,6 +69,7 @@ fn drv_score bind driver {
 }
 
 fn val_driver_adapt {
+    when platform.probe() == 3 { dev_scan() }
     n = dev_count()
     drv_bound = 0
     drv_unknown = 0
@@ -55,28 +84,42 @@ fn val_driver_adapt {
     loop {
         when i >= n { break }
         rec = dev_rec(i)
-        cls = peek32(rec + 8)
-        base = cls / 16777216
-        driver = peek32(rec + 16)
-        bind = peek32(rec + 20)
-        fallback = drv_generic(base, driver)
-        when driver == 0 {
+        driver = drv_class(rec)
+        poke32(rec + 16, driver)
+        ids = peek32(rec + 4)
+        vendor = ids - (ids / 65536) * 65536
+        device = ids / 65536
+        route = 1
+        when driver == 14 {
+            route = 0
             drv_unknown = drv_unknown + 1
-            when fallback != 0 {
-                driver = fallback
-                poke32(rec + 16, driver)
-                drv_adapt = drv_adapt + 1
-            }
         }
+        when vendor == 32902 {
+            when device == 4110 { route = 2 }
+            when device == 9237 { route = 2 }
+        }
+        when vendor == 6966 {
+            when device == 13 { route = 2 }
+        }
+        when vendor == 4660 {
+            when device == 4369 { route = 2 }
+        }
+        when driver == 2 { route = 2 }
+        when driver == 3 { route = 2 }
+        poke32(dev_route(i), route)
+        bind = if_probe(i)
         when bind >= 2 { drv_bound = drv_bound + 1 }
         poke32(rec + 24, drv_score(bind, driver))
+        drv_adapt = drv_adapt + 1
         when driver == 6 { fate.field(1000, fate.e(), 800) }
         when driver == 3 { fate.field(fate.i(), fate.e(), 800) }
         when driver == 5 { fate.field(fate.i(), 400, fate.r()) }
         i = i + 1
     }
+    poke32(12808, drv_bound)
     drv_ready = 1
     val_driver_save()
+    dev_publish()
     -> drv_bound
 }
 
@@ -96,15 +139,17 @@ fn val_driver_save {
     poke64(drv_exp + 40, drv_adapt)
     poke64(drv_exp + 48, dev_count())
     drv_path_mem()
-    -> vfs_put(drv_path, drv_exp, 64)
+    rc = vfs_put(drv_path, drv_exp, 64)
+    when platform.probe() == 3 { syscall.hw(28, drv_path, 438) }
+    -> rc
 }
 
 fn val_driver_load {
     drv_path_mem()
     n = vfs_get(drv_path, drv_exp, 64)
-    when n < 56 { -> 0 }
-    when peek(drv_exp) != 86 { -> 0 }
-    when peek64(drv_exp + 16) != dev_fp() { -> 0 }
+    ? n < 56 -> 0
+    ? peek(drv_exp) != 86 -> 0
+    ? peek64(drv_exp + 16) != dev_fp() -> 0
     drv_fp = peek64(drv_exp + 16)
     drv_bound = peek64(drv_exp + 24)
     drv_unknown = peek64(drv_exp + 32)
@@ -114,13 +159,59 @@ fn val_driver_load {
 }
 
 fn val_driver_boot {
-    when val_driver_load() {
-        when drv_fp == dev_fp() {
-            drv_ready = 1
-            -> drv_bound
-        }
-    }
+    when platform.probe() == 3 { dev_scan() }
     -> val_driver_adapt()
+}
+
+fn val_driver_pipe {
+    known = 0
+    official = 0
+    generic = 0
+    unknown = 0
+    optimized = 0
+    local = 0
+    i = 0
+    loop {
+        when i >= dev_count() { break }
+        route = peek32(dev_route(i))
+        when route == 0 { unknown = unknown + 1 }
+        when route == 1 {
+            generic = generic + 1
+            known = known + 1
+        }
+        when route == 2 {
+            official = official + 1
+            known = known + 1
+        }
+        when route == 3 { local = local + 1 }
+        when route == 4 {
+            official = official + 1
+            known = known + 1
+            optimized = optimized + 1
+        }
+        i = i + 1
+    }
+    emit "PORT "
+    dev_num(dev_ports())
+    emit " "
+    dev_num(dev_xports())
+    putchar(10)
+    emit "ID known "
+    dev_num(known)
+    emit " official "
+    dev_num(official)
+    emit " generic "
+    dev_num(generic)
+    emit " unknown "
+    dev_num(unknown)
+    putchar(10)
+    emit "OPT "
+    dev_num(optimized)
+    putchar(10)
+    emit "LOC "
+    dev_num(local)
+    putchar(10)
+    -> known
 }
 
 fn val_driver_status {

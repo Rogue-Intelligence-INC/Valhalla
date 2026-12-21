@@ -1,6 +1,15 @@
 # Val GPU. Driver interface, compute backend, OpenGL display, Fate adapt.
+# The display layer maps Fate-unit vectors onto the current screen and fills spans.
+# Fate covers the screen from the image shape and the display size.
+
+use val/hw
+use val/dev
 
 val_gpu_ok = 0
+
+buf val_fa 2048
+buf val_fb 2048
+buf val_fc 2048
 
 fn val_gpu_adapt {
     when gpu.ready() {
@@ -29,34 +38,15 @@ fn val_gpu_adapt {
     }
 }
 
-buf val_fa 2048
-buf val_fb 2048
-buf val_fc 2048
-
 fn val_gpu_probe {
     gpu.probe()
     gpu on
     gl.init
-    i = 0
-    loop {
-        when i >= 256 { break }
-        poke64(val_fa + i * 8, i)
-        i = i + 1
-    }
-    i = 0
-    loop {
-        when i >= 256 { break }
-        poke64(val_fb + i * 8, i * 2)
-        i = i + 1
-    }
-    i = 0
-    loop {
-        when i >= 256 { break }
-        poke64(val_fc + i * 8, peek64(val_fa + i * 8) + peek64(val_fb + i * 8))
-        i = i + 1
-    }
-    gpu.rule orbital entropy op add size 64
-    val_gpu_ok = gpu.used()
+    n = 256
+    gpu.fill(val_fa, n, 0, 1)
+    gpu.fill(val_fb, n, 0, 2)
+    gpu.add(val_fa, val_fb, val_fc, n)
+    val_gpu_ok = gpu.sum(val_fc, n) == n * (n - 1) * 3 / 2
     val_gpu_adapt()
     -> val_gpu_ok
 }
@@ -72,4 +62,618 @@ fn val_gpu_status {
     out val_gpu_ok
     out gpu.used()
     out gpu.last()
+    out peek32((desk_win + 1024) + 16)
+    out peek32((desk_win + 1024) + 32)
+}
+
+fn val_layer cmd a b c d e f {
+    when cmd == 1 {
+        gpu.probe()
+        gl.init
+        w = peek32(4100)
+        h = peek32(4104)
+        when w < 640 { w = 1024 }
+        when h < 480 { h = 768 }
+        poke32((desk_win + 1024), w)
+        poke32((desk_win + 1024) + 4, h)
+        poke32((desk_win + 1024) + 8, peek32(4108))
+        poke32((desk_win + 1024) + 12, peek32(4096))
+        poke32((desk_win + 1024) + 44, peek32(4112))
+        poke32((desk_win + 1024) + 48, 4)
+        when peek32((desk_win + 1024) + 44) != 0 { poke32((desk_win + 1024) + 48, 3) }
+        when w > 0 {
+            when peek32((desk_win + 1024) + 8) / w == 3 { poke32((desk_win + 1024) + 48, 3) }
+        }
+        poke32((desk_win + 1024) + 40, 1056808)
+        poke32((desk_win + 1024) + 32, 0)
+        when peek32(4116) { poke32((desk_win + 1024) + 32, 2) }
+        cards = 0
+        bar = 0
+        vendor = 0
+        device = 0
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            rec = dev_rec(i)
+            ids = peek32(rec + 4)
+            ven = ids - (ids / 65536) * 65536
+            cls = peek32(rec + 8)
+            base = cls / 16777216
+            when ven != 0 {
+                when base == 3 {
+                    cards = cards + 1
+                    loc = peek32(rec)
+                    bus = loc / 65536
+                    slot = (loc - bus * 65536) / 256
+                    func = loc - bus * 65536 - slot * 256
+                    hw_pci_enable(bus, slot, func)
+                    got = hw_bar(bus, slot, func, 16)
+                    when got != 0 {
+                        when hw_r32(got) != 4294967295 {
+                            bar = got
+                            vendor = ven
+                            device = ids / 65536
+                            poke32(rec + 12, got)
+                            when peek32(rec + 20) < 2 { poke32(rec + 20, 2) }
+                        }
+                    }
+                }
+                when ven == 4318 {
+                    when base != 3 {
+                        cards = cards + 1
+                        loc = peek32(rec)
+                        bus = loc / 65536
+                        slot = (loc - bus * 65536) / 256
+                        func = loc - bus * 65536 - slot * 256
+                        hw_pci_enable(bus, slot, func)
+                        got = hw_bar(bus, slot, func, 16)
+                        when got != 0 {
+                            when hw_r32(got) != 4294967295 {
+                                when bar == 0 {
+                                    bar = got
+                                    vendor = ven
+                                    device = ids / 65536
+                                }
+                                poke32(rec + 12, got)
+                                when peek32(rec + 20) < 2 { poke32(rec + 20, 2) }
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        poke32((desk_win + 1024) + 16, cards)
+        poke32((desk_win + 1024) + 20, vendor)
+        poke32((desk_win + 1024) + 24, device)
+        poke32((desk_win + 1024) + 28, bar)
+        when peek32((desk_win + 1024) + 32) == 0 {
+            when bar != 0 { poke32((desk_win + 1024) + 32, 3) }
+        }
+        i = 0
+        loop {
+            when i >= 295 { break }
+            poke((desk_win + 1024) + 128 + i, 0)
+            i = i + 1
+        }
+        poke((desk_win + 1024) + 128 + 13 * 5, 8)
+        poke((desk_win + 1024) + 128 + 13 * 5 + 1, 8)
+        poke((desk_win + 1024) + 128 + 13 * 5 + 2, 8)
+        poke((desk_win + 1024) + 128 + 13 * 5 + 3, 8)
+        poke((desk_win + 1024) + 128 + 13 * 5 + 4, 8)
+        poke((desk_win + 1024) + 128 + 14 * 5 + 2, 96)
+        poke((desk_win + 1024) + 128 + 14 * 5 + 3, 96)
+        poke((desk_win + 1024) + 128 + 15 * 5, 64)
+        poke((desk_win + 1024) + 128 + 15 * 5 + 1, 32)
+        poke((desk_win + 1024) + 128 + 15 * 5 + 2, 16)
+        poke((desk_win + 1024) + 128 + 15 * 5 + 3, 8)
+        poke((desk_win + 1024) + 128 + 15 * 5 + 4, 4)
+        poke((desk_win + 1024) + 128 + 16 * 5, 62)
+        poke((desk_win + 1024) + 128 + 16 * 5 + 1, 81)
+        poke((desk_win + 1024) + 128 + 16 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 16 * 5 + 3, 69)
+        poke((desk_win + 1024) + 128 + 16 * 5 + 4, 62)
+        poke((desk_win + 1024) + 128 + 17 * 5 + 1, 66)
+        poke((desk_win + 1024) + 128 + 17 * 5 + 2, 127)
+        poke((desk_win + 1024) + 128 + 17 * 5 + 3, 64)
+        poke((desk_win + 1024) + 128 + 18 * 5, 66)
+        poke((desk_win + 1024) + 128 + 18 * 5 + 1, 97)
+        poke((desk_win + 1024) + 128 + 18 * 5 + 2, 81)
+        poke((desk_win + 1024) + 128 + 18 * 5 + 3, 73)
+        poke((desk_win + 1024) + 128 + 18 * 5 + 4, 70)
+        poke((desk_win + 1024) + 128 + 19 * 5, 33)
+        poke((desk_win + 1024) + 128 + 19 * 5 + 1, 65)
+        poke((desk_win + 1024) + 128 + 19 * 5 + 2, 69)
+        poke((desk_win + 1024) + 128 + 19 * 5 + 3, 75)
+        poke((desk_win + 1024) + 128 + 19 * 5 + 4, 49)
+        poke((desk_win + 1024) + 128 + 20 * 5, 24)
+        poke((desk_win + 1024) + 128 + 20 * 5 + 1, 20)
+        poke((desk_win + 1024) + 128 + 20 * 5 + 2, 18)
+        poke((desk_win + 1024) + 128 + 20 * 5 + 3, 127)
+        poke((desk_win + 1024) + 128 + 20 * 5 + 4, 16)
+        poke((desk_win + 1024) + 128 + 21 * 5, 39)
+        poke((desk_win + 1024) + 128 + 21 * 5 + 1, 69)
+        poke((desk_win + 1024) + 128 + 21 * 5 + 2, 69)
+        poke((desk_win + 1024) + 128 + 21 * 5 + 3, 69)
+        poke((desk_win + 1024) + 128 + 21 * 5 + 4, 57)
+        poke((desk_win + 1024) + 128 + 22 * 5, 60)
+        poke((desk_win + 1024) + 128 + 22 * 5 + 1, 74)
+        poke((desk_win + 1024) + 128 + 22 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 22 * 5 + 3, 73)
+        poke((desk_win + 1024) + 128 + 22 * 5 + 4, 48)
+        poke((desk_win + 1024) + 128 + 23 * 5, 1)
+        poke((desk_win + 1024) + 128 + 23 * 5 + 1, 113)
+        poke((desk_win + 1024) + 128 + 23 * 5 + 2, 9)
+        poke((desk_win + 1024) + 128 + 23 * 5 + 3, 5)
+        poke((desk_win + 1024) + 128 + 23 * 5 + 4, 3)
+        poke((desk_win + 1024) + 128 + 24 * 5, 54)
+        poke((desk_win + 1024) + 128 + 24 * 5 + 1, 73)
+        poke((desk_win + 1024) + 128 + 24 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 24 * 5 + 3, 73)
+        poke((desk_win + 1024) + 128 + 24 * 5 + 4, 54)
+        poke((desk_win + 1024) + 128 + 25 * 5, 6)
+        poke((desk_win + 1024) + 128 + 25 * 5 + 1, 73)
+        poke((desk_win + 1024) + 128 + 25 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 25 * 5 + 3, 41)
+        poke((desk_win + 1024) + 128 + 25 * 5 + 4, 30)
+        poke((desk_win + 1024) + 128 + 26 * 5 + 1, 54)
+        poke((desk_win + 1024) + 128 + 26 * 5 + 2, 54)
+        poke((desk_win + 1024) + 128 + 33 * 5, 126)
+        poke((desk_win + 1024) + 128 + 33 * 5 + 1, 17)
+        poke((desk_win + 1024) + 128 + 33 * 5 + 2, 17)
+        poke((desk_win + 1024) + 128 + 33 * 5 + 3, 17)
+        poke((desk_win + 1024) + 128 + 33 * 5 + 4, 126)
+        poke((desk_win + 1024) + 128 + 34 * 5, 127)
+        poke((desk_win + 1024) + 128 + 34 * 5 + 1, 73)
+        poke((desk_win + 1024) + 128 + 34 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 34 * 5 + 3, 73)
+        poke((desk_win + 1024) + 128 + 34 * 5 + 4, 54)
+        poke((desk_win + 1024) + 128 + 35 * 5, 62)
+        poke((desk_win + 1024) + 128 + 35 * 5 + 1, 65)
+        poke((desk_win + 1024) + 128 + 35 * 5 + 2, 65)
+        poke((desk_win + 1024) + 128 + 35 * 5 + 3, 65)
+        poke((desk_win + 1024) + 128 + 35 * 5 + 4, 34)
+        poke((desk_win + 1024) + 128 + 36 * 5, 127)
+        poke((desk_win + 1024) + 128 + 36 * 5 + 1, 65)
+        poke((desk_win + 1024) + 128 + 36 * 5 + 2, 65)
+        poke((desk_win + 1024) + 128 + 36 * 5 + 3, 34)
+        poke((desk_win + 1024) + 128 + 36 * 5 + 4, 28)
+        poke((desk_win + 1024) + 128 + 37 * 5, 127)
+        poke((desk_win + 1024) + 128 + 37 * 5 + 1, 73)
+        poke((desk_win + 1024) + 128 + 37 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 37 * 5 + 3, 73)
+        poke((desk_win + 1024) + 128 + 37 * 5 + 4, 65)
+        poke((desk_win + 1024) + 128 + 38 * 5, 127)
+        poke((desk_win + 1024) + 128 + 38 * 5 + 1, 9)
+        poke((desk_win + 1024) + 128 + 38 * 5 + 2, 9)
+        poke((desk_win + 1024) + 128 + 38 * 5 + 3, 9)
+        poke((desk_win + 1024) + 128 + 38 * 5 + 4, 1)
+        poke((desk_win + 1024) + 128 + 39 * 5, 62)
+        poke((desk_win + 1024) + 128 + 39 * 5 + 1, 65)
+        poke((desk_win + 1024) + 128 + 39 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 39 * 5 + 3, 73)
+        poke((desk_win + 1024) + 128 + 39 * 5 + 4, 122)
+        poke((desk_win + 1024) + 128 + 40 * 5, 127)
+        poke((desk_win + 1024) + 128 + 40 * 5 + 1, 8)
+        poke((desk_win + 1024) + 128 + 40 * 5 + 2, 8)
+        poke((desk_win + 1024) + 128 + 40 * 5 + 3, 8)
+        poke((desk_win + 1024) + 128 + 40 * 5 + 4, 127)
+        poke((desk_win + 1024) + 128 + 41 * 5 + 1, 65)
+        poke((desk_win + 1024) + 128 + 41 * 5 + 2, 127)
+        poke((desk_win + 1024) + 128 + 41 * 5 + 3, 65)
+        poke((desk_win + 1024) + 128 + 42 * 5, 32)
+        poke((desk_win + 1024) + 128 + 42 * 5 + 1, 64)
+        poke((desk_win + 1024) + 128 + 42 * 5 + 2, 65)
+        poke((desk_win + 1024) + 128 + 42 * 5 + 3, 63)
+        poke((desk_win + 1024) + 128 + 42 * 5 + 4, 1)
+        poke((desk_win + 1024) + 128 + 43 * 5, 127)
+        poke((desk_win + 1024) + 128 + 43 * 5 + 1, 8)
+        poke((desk_win + 1024) + 128 + 43 * 5 + 2, 20)
+        poke((desk_win + 1024) + 128 + 43 * 5 + 3, 34)
+        poke((desk_win + 1024) + 128 + 43 * 5 + 4, 65)
+        poke((desk_win + 1024) + 128 + 44 * 5, 127)
+        poke((desk_win + 1024) + 128 + 44 * 5 + 1, 64)
+        poke((desk_win + 1024) + 128 + 44 * 5 + 2, 64)
+        poke((desk_win + 1024) + 128 + 44 * 5 + 3, 64)
+        poke((desk_win + 1024) + 128 + 44 * 5 + 4, 64)
+        poke((desk_win + 1024) + 128 + 45 * 5, 127)
+        poke((desk_win + 1024) + 128 + 45 * 5 + 1, 2)
+        poke((desk_win + 1024) + 128 + 45 * 5 + 2, 12)
+        poke((desk_win + 1024) + 128 + 45 * 5 + 3, 2)
+        poke((desk_win + 1024) + 128 + 45 * 5 + 4, 127)
+        poke((desk_win + 1024) + 128 + 46 * 5, 127)
+        poke((desk_win + 1024) + 128 + 46 * 5 + 1, 4)
+        poke((desk_win + 1024) + 128 + 46 * 5 + 2, 8)
+        poke((desk_win + 1024) + 128 + 46 * 5 + 3, 16)
+        poke((desk_win + 1024) + 128 + 46 * 5 + 4, 127)
+        poke((desk_win + 1024) + 128 + 47 * 5, 62)
+        poke((desk_win + 1024) + 128 + 47 * 5 + 1, 65)
+        poke((desk_win + 1024) + 128 + 47 * 5 + 2, 65)
+        poke((desk_win + 1024) + 128 + 47 * 5 + 3, 65)
+        poke((desk_win + 1024) + 128 + 47 * 5 + 4, 62)
+        poke((desk_win + 1024) + 128 + 48 * 5, 127)
+        poke((desk_win + 1024) + 128 + 48 * 5 + 1, 9)
+        poke((desk_win + 1024) + 128 + 48 * 5 + 2, 9)
+        poke((desk_win + 1024) + 128 + 48 * 5 + 3, 9)
+        poke((desk_win + 1024) + 128 + 48 * 5 + 4, 6)
+        poke((desk_win + 1024) + 128 + 49 * 5, 62)
+        poke((desk_win + 1024) + 128 + 49 * 5 + 1, 65)
+        poke((desk_win + 1024) + 128 + 49 * 5 + 2, 81)
+        poke((desk_win + 1024) + 128 + 49 * 5 + 3, 33)
+        poke((desk_win + 1024) + 128 + 49 * 5 + 4, 94)
+        poke((desk_win + 1024) + 128 + 50 * 5, 127)
+        poke((desk_win + 1024) + 128 + 50 * 5 + 1, 9)
+        poke((desk_win + 1024) + 128 + 50 * 5 + 2, 25)
+        poke((desk_win + 1024) + 128 + 50 * 5 + 3, 41)
+        poke((desk_win + 1024) + 128 + 50 * 5 + 4, 70)
+        poke((desk_win + 1024) + 128 + 51 * 5, 70)
+        poke((desk_win + 1024) + 128 + 51 * 5 + 1, 73)
+        poke((desk_win + 1024) + 128 + 51 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 51 * 5 + 3, 73)
+        poke((desk_win + 1024) + 128 + 51 * 5 + 4, 49)
+        poke((desk_win + 1024) + 128 + 52 * 5, 1)
+        poke((desk_win + 1024) + 128 + 52 * 5 + 1, 1)
+        poke((desk_win + 1024) + 128 + 52 * 5 + 2, 127)
+        poke((desk_win + 1024) + 128 + 52 * 5 + 3, 1)
+        poke((desk_win + 1024) + 128 + 52 * 5 + 4, 1)
+        poke((desk_win + 1024) + 128 + 53 * 5, 63)
+        poke((desk_win + 1024) + 128 + 53 * 5 + 1, 64)
+        poke((desk_win + 1024) + 128 + 53 * 5 + 2, 64)
+        poke((desk_win + 1024) + 128 + 53 * 5 + 3, 64)
+        poke((desk_win + 1024) + 128 + 53 * 5 + 4, 63)
+        poke((desk_win + 1024) + 128 + 54 * 5, 31)
+        poke((desk_win + 1024) + 128 + 54 * 5 + 1, 32)
+        poke((desk_win + 1024) + 128 + 54 * 5 + 2, 64)
+        poke((desk_win + 1024) + 128 + 54 * 5 + 3, 32)
+        poke((desk_win + 1024) + 128 + 54 * 5 + 4, 31)
+        poke((desk_win + 1024) + 128 + 55 * 5, 63)
+        poke((desk_win + 1024) + 128 + 55 * 5 + 1, 64)
+        poke((desk_win + 1024) + 128 + 55 * 5 + 2, 56)
+        poke((desk_win + 1024) + 128 + 55 * 5 + 3, 64)
+        poke((desk_win + 1024) + 128 + 55 * 5 + 4, 63)
+        poke((desk_win + 1024) + 128 + 56 * 5, 99)
+        poke((desk_win + 1024) + 128 + 56 * 5 + 1, 20)
+        poke((desk_win + 1024) + 128 + 56 * 5 + 2, 8)
+        poke((desk_win + 1024) + 128 + 56 * 5 + 3, 20)
+        poke((desk_win + 1024) + 128 + 56 * 5 + 4, 99)
+        poke((desk_win + 1024) + 128 + 57 * 5, 7)
+        poke((desk_win + 1024) + 128 + 57 * 5 + 1, 8)
+        poke((desk_win + 1024) + 128 + 57 * 5 + 2, 112)
+        poke((desk_win + 1024) + 128 + 57 * 5 + 3, 8)
+        poke((desk_win + 1024) + 128 + 57 * 5 + 4, 7)
+        poke((desk_win + 1024) + 128 + 58 * 5, 97)
+        poke((desk_win + 1024) + 128 + 58 * 5 + 1, 81)
+        poke((desk_win + 1024) + 128 + 58 * 5 + 2, 73)
+        poke((desk_win + 1024) + 128 + 58 * 5 + 3, 69)
+        poke((desk_win + 1024) + 128 + 58 * 5 + 4, 67)
+        poke32((desk_win + 1024) + 36, 1)
+        poke32((desk_win + 1024) + 576, 1)
+        poke32((desk_win + 1024) + 624, 1)
+        poke32((desk_win + 1024) + 628, 1)
+        poke32((desk_win + 1024) + 632, w)
+        poke32((desk_win + 1024) + 636, h)
+        poke32((desk_win + 1024) + 604, 0)
+    }
+    when cmd == 2 {
+        poke32((desk_win + 1024) + 40, a)
+        when peek32((desk_win + 1024) + 32) == 2 { gl.clear a }
+        when peek32((desk_win + 1024) + 32) == 3 {
+            fb = peek32((desk_win + 1024) + 12)
+            pitch = peek32((desk_win + 1024) + 8)
+            y = 0
+            loop {
+                when y >= peek32((desk_win + 1024) + 4) { break }
+                x = 0
+                loop {
+                    when x >= peek32((desk_win + 1024)) { break }
+                    when peek32((desk_win + 1024) + 48) == 4 { hw_w32(fb + y * pitch + x * 4, a) }
+                    otherwise {
+                        hw_w8(fb + y * pitch + x * 3, a - (a / 256) * 256)
+                        hw_w8(fb + y * pitch + x * 3 + 1, (a / 256) - (a / 65536) * 256)
+                        hw_w8(fb + y * pitch + x * 3 + 2, (a / 65536) - (a / 16777216) * 256)
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+        }
+    }
+    when cmd == 3 {
+        color = e
+        when f > 0 {
+            bg = peek32((desk_win + 1024) + 40)
+            sr = color / 65536
+            sg = color / 256 - sr * 256
+            sb = color - (color / 256) * 256
+            br = bg / 65536
+            bgc = bg / 256 - br * 256
+            bb = bg - (bg / 256) * 256
+            sr = (sr * f + br * (255 - f)) / 255
+            sg = (sg * f + bgc * (255 - f)) / 255
+            sb = (sb * f + bb * (255 - f)) / 255
+            color = sr * 65536 + sg * 256 + sb
+        }
+        rx = a
+        ry = b
+        rw = c
+        rh = d
+        when peek32((desk_win + 1024) + 604) {
+            cx = peek32((desk_win + 1024) + 608)
+            cy = peek32((desk_win + 1024) + 612)
+            cw = peek32((desk_win + 1024) + 616)
+            ch = peek32((desk_win + 1024) + 620)
+            when rx < cx {
+                rw = rw - (cx - rx)
+                rx = cx
+            }
+            when ry < cy {
+                rh = rh - (cy - ry)
+                ry = cy
+            }
+            when rx + rw > cx + cw { rw = cx + cw - rx }
+            when ry + rh > cy + ch { rh = cy + ch - ry }
+        }
+        when rw > 0 {
+            when rh > 0 {
+                when peek32((desk_win + 1024) + 32) == 2 { gl.rect rx ry rw rh color }
+                when peek32((desk_win + 1024) + 32) == 3 {
+                    fb = peek32((desk_win + 1024) + 12)
+                    pitch = peek32((desk_win + 1024) + 8)
+                    y = 0
+                    loop {
+                        when y >= rh { break }
+                        py = ry + y
+                        when py >= 0 {
+                            when py < peek32((desk_win + 1024) + 4) {
+                                x = 0
+                                loop {
+                                    when x >= rw { break }
+                                    px = rx + x
+                                    when px >= 0 {
+                                        when px < peek32((desk_win + 1024)) {
+                                            when peek32((desk_win + 1024) + 48) == 4 { hw_w32(fb + py * pitch + px * 4, color) }
+                                            otherwise {
+                                                hw_w8(fb + py * pitch + px * 3, color - (color / 256) * 256)
+                                                hw_w8(fb + py * pitch + px * 3 + 1, (color / 256) - (color / 65536) * 256)
+                                                hw_w8(fb + py * pitch + px * 3 + 2, (color / 65536) - (color / 16777216) * 256)
+                                            }
+                                        }
+                                    }
+                                    x = x + 1
+                                }
+                            }
+                        }
+                        y = y + 1
+                    }
+                }
+            }
+        }
+        when f > 0 {
+            when f < 220 {
+                val_layer(3, a, b, c, 1, 14737632, 0)
+            }
+        }
+    }
+    when cmd == 5 {
+        when peek32((desk_win + 1024) + 32) == 2 { gl.present }
+    }
+    when cmd == 6 {
+        i = 0
+        loop {
+            when i >= e { break }
+            ch = peek(c + i)
+            when ch == 0 { break }
+            when ch == 10 { break }
+            when ch >= 97 {
+                when ch <= 122 { ch = ch - 32 }
+            }
+            when ch < 32 { ch = 32 }
+            when ch > 90 { ch = 32 }
+            col = 0
+            loop {
+                when col >= 5 { break }
+                bits = peek((desk_win + 1024) + 128 + (ch - 32) * 5 + col)
+                row = 0
+                run = 0
+                loop {
+                    when row >= 7 {
+                        when run > 0 { val_layer(3, a + i * 12 + col * 2, b + (row - run) * 2, 2, run * 2, d, 0) }
+                        break
+                    }
+                    lit = bits - (bits / 2) * 2
+                    when lit {
+                        run = run + 1
+                    } otherwise {
+                        when run > 0 {
+                            val_layer(3, a + i * 12 + col * 2, b + (row - run) * 2, 2, run * 2, d, 0)
+                            run = 0
+                        }
+                    }
+                    bits = bits / 2
+                    row = row + 1
+                }
+                col = col + 1
+            }
+            i = i + 1
+        }
+    }
+    when cmd == 7 {
+        n = c
+        when n < 0 { n = 0 }
+        x = a
+        when n >= 1000 {
+            poke((desk_win + 1024) + 120, 48 + n / 1000)
+            poke((desk_win + 1024) + 121, 0)
+            val_layer(6, x, b, (desk_win + 1024) + 120, d, 1, 0)
+            x = x + 12
+            n = n - (n / 1000) * 1000
+        }
+        when n >= 100 {
+            poke((desk_win + 1024) + 120, 48 + n / 100)
+            poke((desk_win + 1024) + 121, 0)
+            val_layer(6, x, b, (desk_win + 1024) + 120, d, 1, 0)
+            x = x + 12
+            n = n - (n / 100) * 100
+        }
+        when n >= 10 {
+            poke((desk_win + 1024) + 120, 48 + n / 10)
+            poke((desk_win + 1024) + 121, 0)
+            val_layer(6, x, b, (desk_win + 1024) + 120, d, 1, 0)
+            x = x + 12
+        }
+        poke((desk_win + 1024) + 120, 48 + n - (n / 10) * 10)
+        poke((desk_win + 1024) + 121, 0)
+        val_layer(6, x, b, (desk_win + 1024) + 120, d, 1, 0)
+    }
+    when cmd == 8 {
+        fate.observe()
+        sw = peek32(desk_win + 1024)
+        sh = peek32(desk_win + 1028)
+        when sw < 1 { sw = 1024 }
+        when sh < 1 { sh = 768 }
+        iw = a
+        ih = b
+        when iw < 1 { iw = sw }
+        when ih < 1 { ih = sh }
+        n = 2 + fate.i() / 100 + fate.e() / 140
+        when fate.r() < 300 { n = n + 1 }
+        when fate.r() >= 700 {
+            when n > 3 { n = n - 1 }
+        }
+        when c == 0 {
+            when n > 4 { n = n - 2 }
+        }
+        when c == 2 { n = n + fate.r() / 250 }
+        when n < 2 { n = 2 }
+        when n > 24 { n = 24 }
+        ny = n
+        nx = n * sw / sh
+        when iw * sh > ih * sw {
+            nx = nx + n * (iw * sh - ih * sw) / (ih * sw)
+        }
+        when ih * sw > iw * sh {
+            ny = ny + n * (ih * sw - iw * sh) / (iw * sh)
+        }
+        when nx < 1 { nx = 1 }
+        when ny < 1 { ny = 1 }
+        when nx > sw { nx = sw }
+        when ny > sh { ny = sh }
+        sx = sw / nx
+        sy = sh / ny
+        when sx < 1 { sx = 1 }
+        when sy < 1 { sy = 1 }
+        nx = (sw + sx - 1) / sx
+        ny = (sh + sy - 1) / sy
+        poke32((desk_win + 1024) + 576, sy)
+        poke32((desk_win + 1024) + 624, nx)
+        poke32((desk_win + 1024) + 628, ny)
+        poke32((desk_win + 1024) + 632, sx)
+        poke32((desk_win + 1024) + 636, sy)
+        poke32((desk_win + 1024) + 580, fate.i())
+        poke32((desk_win + 1024) + 584, fate.e())
+        poke32((desk_win + 1024) + 588, fate.r())
+        poke32((desk_win + 1024) + 604, 0)
+    }
+    when cmd == 9 {
+        sw = peek32((desk_win + 1024))
+        sh = peek32((desk_win + 1024) + 4)
+        px = a * sw / 1000
+        py = b * sh / 1000
+        pw = c * sw / 1000
+        ph = d * sh / 1000
+        when pw < 1 { pw = 1 }
+        when ph < 1 { ph = 1 }
+        alpha = f
+        when alpha > 0 {
+            alpha = alpha + peek32((desk_win + 1024) + 584) / 25
+            when alpha > 255 { alpha = 255 }
+        }
+        poke32((desk_win + 1024) + 592, px)
+        poke32((desk_win + 1024) + 596, py)
+        val_layer(3, px, py, pw, ph, e, alpha)
+    }
+    when cmd == 10 {
+        sw = peek32((desk_win + 1024))
+        sh = peek32((desk_win + 1024) + 4)
+        poke32((desk_win + 1024) + 592, a * sw / 1000)
+        poke32((desk_win + 1024) + 596, b * sh / 1000)
+    }
+    when cmd == 11 {
+        sw = peek32((desk_win + 1024))
+        sh = peek32((desk_win + 1024) + 4)
+        val_layer(6, a * sw / 1000, b * sh / 1000, c, d, e, 0)
+    }
+    when cmd == 12 {
+        poke32((desk_win + 1024) + 600, 0)
+        val_layer(1, 0, 0, 0, 0, 0, 0)
+        val_layer(8, 0, 0, 0, 0, 0, 0)
+        val_layer(2, 1056808, 0, 0, 0, 0, 0)
+        val_layer(9, 250, 250, 500, 500, 65280, 0)
+        val_layer(5, 0, 0, 0, 0, 0, 0)
+        val_layer(10, 500, 500, 0, 0, 0, 0)
+        fb = peek32((desk_win + 1024) + 12)
+        pitch = peek32((desk_win + 1024) + 8)
+        px = peek32((desk_win + 1024) + 592)
+        py = peek32((desk_win + 1024) + 596)
+        when fb != 0 {
+            when pitch != 0 {
+                when peek32((desk_win + 1024) + 48) == 4 {
+                    got = hw_r32(fb + py * pitch + px * 4)
+                } otherwise {
+                    got = hw_r8(fb + py * pitch + px * 3)
+                    got = got + hw_r8(fb + py * pitch + px * 3 + 1) * 256
+                    got = got + hw_r8(fb + py * pitch + px * 3 + 2) * 65536
+                }
+                got = got - (got / 16777216) * 16777216
+                when got == 65280 { poke32((desk_win + 1024) + 600, 1) }
+            }
+        }
+        when peek32((desk_win + 1024) + 624) < 1 { poke32((desk_win + 1024) + 600, 0) }
+        when peek32((desk_win + 1024) + 628) < 1 { poke32((desk_win + 1024) + 600, 0) }
+        when peek32((desk_win + 1024) + 632) < 1 { poke32((desk_win + 1024) + 600, 0) }
+        when peek32((desk_win + 1024) + 636) < 1 { poke32((desk_win + 1024) + 600, 0) }
+        when peek32((desk_win + 1024) + 624) * peek32((desk_win + 1024) + 632) < peek32(desk_win + 1024) {
+            poke32((desk_win + 1024) + 600, 0)
+        }
+        when peek32((desk_win + 1024) + 628) * peek32((desk_win + 1024) + 636) < peek32(desk_win + 1028) {
+            poke32((desk_win + 1024) + 600, 0)
+        }
+        when peek32((desk_win + 1024)) < 640 { poke32((desk_win + 1024) + 600, 0) }
+    }
+    when cmd == 13 {
+        sx = peek32((desk_win + 1024) + 632)
+        sy = peek32((desk_win + 1024) + 636)
+        when sx < 1 { sx = 1 }
+        when sy < 1 { sy = 1 }
+        x0 = a
+        y0 = b
+        x1 = c
+        y1 = d
+        when x1 < x0 {
+            x0 = c
+            x1 = a
+        }
+        when y1 < y0 {
+            y0 = d
+            y1 = b
+        }
+        x0 = x0 - sx - 16
+        y0 = y0 - sy - 16
+        x1 = x1 + sx + 16
+        y1 = y1 + sy + 16
+        when x0 < 0 { x0 = 0 }
+        when y0 < 0 { y0 = 0 }
+        x0 = x0 / sx * sx
+        y0 = y0 / sy * sy
+        x1 = (x1 + sx - 1) / sx * sx
+        y1 = (y1 + sy - 1) / sy * sy
+        when x1 > peek32(desk_win + 1024) { x1 = peek32(desk_win + 1024) }
+        when y1 > peek32(desk_win + 1028) { y1 = peek32(desk_win + 1028) }
+        poke32((desk_win + 1024) + 604, 1)
+        poke32((desk_win + 1024) + 608, x0)
+        poke32((desk_win + 1024) + 612, y0)
+        poke32((desk_win + 1024) + 616, x1 - x0)
+        poke32((desk_win + 1024) + 620, y1 - y0)
+    }
+    -> 0
 }

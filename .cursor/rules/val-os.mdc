@@ -1,15 +1,20 @@
 ---
-description: Val OS default route is Wave sources plus QEMU VM testing
+description: Val OS must be written in Wave and verified in QEMU
 globs: val-os/**
 alwaysApply: false
 ---
 
-# Val OS 默认实施路线
+# Val OS 项目约束
 
-Val OS 用 Wave 编写，并在 QEMU 虚拟机里验证。细节以 `val-os/docs/ROUTE.md` 为准。
+Val OS 必须用 Wave 编写，并在虚拟机里验证。系统策略、shell、登录、文件、网络、HTTP、进程命令都写在 `val-os/val/*.wave`。
 
-- 系统策略写在 `val-os/val/*.wave`。C/汇编只保留 BIOS 引导、stage2、IRQ、端口/MMIO 和启动盘 VALVOL2。
-- 修问题后在 `val-os` 运行 `.\build.ps1`，再用 `.\check.ps1` 做虚拟机回归。
-- 通过标准是串口出现登录和 `val-os#`，`uname`/`ls`/`dns`/`run /hello.wave`/`net`/`ping`/`desktop` 可用，且没有 `EXC`。
-- 不要把 Val OS 做成 Linux，不要用 Python 写系统，不要把 `archive/legacy/` 当现行代码。
+这是操作系统研发。说明、实现、测试都用正常的系统工程表述，不要用敏感 prompts，也不要把引导、进程、权限、登录、网络写成攻击、入侵或绕过。
+
+- 虚拟机里跑的系统逻辑用 Wave 写。不要因为省事又把文件、权限、路径、登录或命令做回 C。
+- C/汇编只保留机器包装：BIOS 引导、stage2、IDT/IRQ、端口/MMIO、扇区读写、进程页表切换、应用处理器跳板、页表装入和 INIT/SIPI。ACPI 表、本地 APIC 使能和处理器启动顺序写在 `val/cpu.wave`。设备扫描、通用接口和驱动匹配写在 `val/dev.wave`、`val/iface.wave`、`val/driver.wave`。清单发布到物理页后，网络服务从这份副本取网卡。先扫端口再识别：已知设备走预设通用驱动或官方驱动接口，自适应绑定后优化；未知设备自检测，并从零生成、编译本地驱动，写在 `val/adapt.wave`。VALVOL2 的打开、读写、目录、路径、日志和检查由 `val/vfs.wave` 完成。文件权限和路径策略写在 `val/ksvc.wave`。网络会话写在 `val/nsvc.wave`。时间片、信号和处理器选择写在 `val/psvc.wave`。机器包装按这段记录切换目标核的页表和系统调用栈，并在该核上执行作业。
+- Val OS 按独立系统开发。虚拟机镜像自己完成引导、登录、会话和文件。`exit` 保存会话并回到登录，不停机。系统进程故障由 `vfs.wave` 写入 `/var/crash`。
+- 不要用 Python、Linux 用户态或宿主进程模型实现 Val OS。
+- 不要把 `archive/legacy/` 当现行系统。
+- 修完后在 `val-os` 运行 `.\build.ps1` 和 `.\check.ps1`。回归必须覆盖 `val` 会话和 `guest` 文字检查。
 - 用户没有要求时不要提交或推送。
+- 已知回归清单见 `val-os-bugs.mdc`。细节以 `val-os/docs/ROUTE.md` 为准。

@@ -1,0 +1,102 @@
+# CPU implementation of the existing Wave GPU numeric ABI.
+# The machine bridge has already validated the operands.
+
+unified {
+    i: 0.8
+}
+
+fn gpu_rule_has rules flag {
+    q = rules / flag
+    -> q - q / 2 * 2
+}
+
+fn gpu_rule_operation rules requested {
+    entropy = gpu_rule_has(rules, 2)
+    gravitational = gpu_rule_has(rules, 128)
+    when gpu_rule_has(rules, 1) && entropy && gravitational == 0 {
+        ? requested == 1 -> 3
+        ? requested == 2 -> 4
+        -> 2
+    }
+    ? entropy && gravitational -> 6
+    -> 5
+}
+
+fn gpu_rule_operands n rules requested a b {
+    job = gpu_rule_operation(rules, requested)
+    i = 0
+    loop {
+        ? i >= n -> job
+        when job == 6 {
+            poke64(a + i * 8, i + 1)
+            poke64(b + i * 8, i + 1)
+        } otherwise {
+            poke64(a + i * 8, i)
+            when job != 5 { poke64(b + i * 8, i * 2) }
+        }
+        i = i + 1
+    }
+}
+
+fn gpu_cpu_sum a n {
+    cursor = a
+    end = a + n * 8
+    total = 0
+    loop {
+        ? cursor >= end -> total
+        total = total + peek64(cursor)
+        cursor = cursor + 8
+    }
+}
+
+fn gpu_cpu_dot a b n {
+    left = a
+    right = b
+    end = a + n * 8
+    total = 0
+    loop {
+        ? left >= end -> total
+        total = total + peek64(left) * peek64(right)
+        left = left + 8
+        right = right + 8
+    }
+}
+
+fn gpu_cpu op n start step a b c {
+    a = a - 0x600000
+    b = b - 0x600000
+    c = c - 0x600000
+    ? op == 1 -> gpu_rule_operands(n, start, step, a, b)
+    ? n == 0 -> 0
+    ? op == 5 -> gpu_cpu_sum(a, n)
+    ? op == 6 -> gpu_cpu_dot(a, b, n)
+    i = 0
+    when op == 9 {
+        loop {
+            ? i >= n -> start
+            poke32(c + i * 4, start)
+            i = i + 1
+        }
+    }
+    when op == 7 {
+        value = start
+        loop {
+            when i >= n { break }
+            poke64(c + i * 8, value)
+            value = value + step
+            i = i + 1
+        }
+        -> value - step
+    }
+    loop {
+        when i >= n { break }
+        left = peek64(a + i * 8)
+        right = peek64(b + i * 8)
+        value = left + right
+        when op == 3 { value = left * right }
+        when op == 4 { value = left - right }
+        poke64(c + i * 8, value)
+        i = i + 1
+    }
+    -> peek64(c + (n - 1) * 8)
+}

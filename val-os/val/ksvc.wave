@@ -1,0 +1,175 @@
+# Wave kernel service. File permission and path policy live here.
+# C copies the request into this memory, then runs the volume call only if this service allows it.
+
+use val/hw
+use val/ksvc_abi
+
+buf k_path 192
+buf k_path2 192
+buf k_dst 192
+buf k_stat 144
+
+fn k_copy src dst {
+    i = 0
+    loop {
+        c = peek(src + i)
+        poke(dst + i, c)
+        ? c == 0 -> i
+        i = i + 1
+        when i > 190 {
+            poke(dst + 191, 0)
+            -> 191
+        }
+    }
+    -> i
+}
+
+fn k_parent {
+    last = 0
+    i = 0
+    loop {
+        c = peek(k_path + i)
+        when c == 0 { break }
+        when c == 47 { last = i }
+        i = i + 1
+        when i > 190 { break }
+    }
+    when last == 0 {
+        poke(k_path2, 47)
+        poke(k_path2 + 1, 0)
+        -> 0
+    }
+    i = 0
+    loop {
+        when i >= last { break }
+        poke(k_path2 + i, peek(k_path + i))
+        i = i + 1
+    }
+    poke(k_path2 + last, 0)
+    -> 0
+}
+
+fn k_uid {
+    -> syscall.hw(27, 0, 0)
+}
+
+fn k_bits owner gid perm need {
+    uid = k_uid()
+    bits = need
+    ? uid == 0 -> 1
+    when owner == uid { bits = need * 64 }
+    otherwise {
+        when gid == syscall.hw(46, 0, 0) { bits = need * 8 }
+    }
+    ? hw_and(perm, bits) != 0 -> 1
+    -> 0
+}
+
+fn k_can(path, need) ? k_uid() == 0 -> 1
+fn k_can(path, need) ? syscall.stat(path, k_stat) != 0 -> 0
+fn k_can(path, need) -> k_bits(peek32(k_stat + 28), peek32(k_stat + 32), peek32(k_stat + 24), need)
+
+fn k_allow {
+    syscall.hw(37, 0, 0)
+    -> 0
+}
+
+fn k_deny {
+    syscall.hw(37, 0 - 1, 0)
+    -> 0
+}
+
+nr = peek64(253952)
+a = peek64(253960)
+b = peek64(253968)
+c = peek64(253976)
+when k_requires_auth(nr, a) == 0 { k_deny() }
+k_copy(254016, k_path)
+k_copy(254208, k_path2)
+
+when nr == 2 {
+    flags = b
+    need = 4
+    when flags == 1 { need = 2 }
+    when flags == 2 { need = 2 }
+    when flags >= 64 { need = 2 }
+    when syscall.stat(k_path, k_stat) != 0 {
+        when flags < 64 { k_deny() }
+        k_parent()
+        when k_can(k_path2, 2) == 0 { k_deny() }
+    } otherwise {
+        when k_can(k_path, need) == 0 { k_deny() }
+    }
+    k_allow()
+}
+
+when nr == 4 {
+    when k_can(k_path, 4) == 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 80 {
+    when k_can(k_path, 4) == 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 82 {
+    when k_can(k_path, 2) == 0 { k_deny() }
+    k_copy(k_path2, k_dst)
+    k_copy(k_dst, k_path)
+    k_parent()
+    when k_can(k_path2, 2) == 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 83 {
+    k_parent()
+    when k_can(k_path2, 2) == 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 84 {
+    when k_can(k_path, 2) == 0 { k_deny() }
+    when syscall.stat(k_path, k_stat) != 0 { k_deny() }
+    when hw_and(peek32(k_stat + 24), 16384) == 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 87 {
+    when k_can(k_path, 2) == 0 { k_deny() }
+    when syscall.stat(k_path, k_stat) != 0 { k_deny() }
+    when hw_and(peek32(k_stat + 24), 16384) != 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 92 {
+    uid = k_uid()
+    when uid != 0 {
+        when syscall.stat(k_path, k_stat) != 0 { k_deny() }
+        when peek32(k_stat + 28) != uid { k_deny() }
+    }
+    k_allow()
+}
+
+when nr == 217 {
+    when peek(k_path) == 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 1 {
+    when peek64(254008) == 0 { k_deny() }
+    when peek64(254000) == 1 { k_allow() }
+    when k_bits(peek64(253984), peek32(k_stat + 32), peek64(253992), 2) == 0 { k_deny() }
+    k_allow()
+}
+
+when nr == 97 {
+    uid = k_uid()
+    when uid != 0 {
+        when syscall.stat(k_path, k_stat) != 0 { k_deny() }
+        when peek32(k_stat + 28) != uid { k_deny() }
+    }
+    k_allow()
+}
+
+k_deny()

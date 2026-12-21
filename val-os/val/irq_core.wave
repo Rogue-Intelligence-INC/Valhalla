@@ -1,0 +1,125 @@
+# Interrupt tables, controller setup and vector dispatch for the native kernel.
+
+unified {
+    i: 0.8
+}
+
+fn irq_idt table vectors idtr count slots selector {
+    dst = table - 0x600000
+    src = vectors - 0x600000
+    desc = idtr - 0x600000
+    i = 0
+    loop {
+        when i == slots { break }
+        when i < count {
+            handler = peek64(src + i * 8)
+            ist = 0
+            when i == 8 { ist = 1 }
+            lo = handler % 65536 + selector * 65536 + ist * 0x100000000 + 0x8e0000000000
+            lo = lo + (handler / 65536 % 65536) * 0x1000000000000
+            poke64(dst + i * 16, lo)
+            poke64(dst + i * 16 + 8, handler / 0x100000000)
+        } otherwise {
+            poke64(dst + i * 16, 0)
+            poke64(dst + i * 16 + 8, 0)
+        }
+        i = i + 1
+    }
+    descriptor_limit = slots * 16 - 1
+    poke(desc, descriptor_limit % 256)
+    poke(desc + 1, descriptor_limit / 256)
+    poke64(desc + 2, table)
+    bare.load_idt(idtr)
+}
+
+fn irq_legacy_controller {
+    bare.out8(0x20, 0x11)
+    bare.out8(0xa0, 0x11)
+    bare.out8(0x21, 0x20)
+    bare.out8(0xa1, 0x28)
+    bare.out8(0x21, 0x04)
+    bare.out8(0xa1, 0x02)
+    bare.out8(0x21, 0x01)
+    bare.out8(0xa1, 0x01)
+    bare.out8(0x21, 0xf8)
+    bare.out8(0xa1, 0xef)
+    divider = 1193
+    bare.out8(0x43, 0x36)
+    bare.out8(0x40, divider % 256)
+    bare.out8(0x40, divider / 256)
+}
+
+fn irq_syscall entry {
+    bare.wrmsr(0xc0000081, 0x0008001800000000)
+    bare.wrmsr(0xc0000082, entry)
+    bare.wrmsr(0xc0000084, 0x200)
+    efer = bare.rdmsr(0xc0000080)
+    when efer % 2 == 0 { bare.wrmsr(0xc0000080, efer + 1) }
+}
+
+fn irq_event vec err frame counter callbacks {
+    table = callbacks - 0x600000
+    when vec < 32 {
+        bare.call(peek64(table), vec, err, frame)
+        -> 0
+    }
+    ticks = counter - 0x600000
+    when vec == 32 {
+        poke32(ticks, peek32(ticks) + 1)
+        bare.call(peek64(table + 8))
+        bare.call(peek64(table + 16))
+    }
+    when vec == 33 || vec == 44 { bare.call(peek64(table + 24)) }
+    when vec >= 40 { bare.out8(0xa0, 0x20) }
+    bare.out8(0x20, 0x20)
+    when vec == 32 {
+        bare.call(peek64(table + 32))
+        bare.call(peek64(table + 40))
+        bare.call(peek64(table + 48), frame)
+    }
+    when vec == 48 || vec == 49 {
+        when vec == 48 { bare.call(peek64(table + 56), frame) }
+        poke32(0xfee000b0 - 0x600000, 0)
+    }
+    -> 0
+}
+
+fn irq_tss base gdt index rsp ist {
+    tp = base - 0x600000
+    i = 0
+    loop {
+        when i >= 104 { break }
+        poke64(tp + i, 0)
+        i = i + 8
+    }
+    poke64(tp + 4, rsp)
+    poke64(tp + 36, ist)
+    poke32(tp + 100, 104 * 65536)
+    dp = gdt - 0x600000 + index * 8
+    lo = 103 + (base % 0x1000000) * 65536 + 0x890000000000
+    lo = lo + (base / 0x1000000 % 256) * 0x100000000000000
+    poke64(dp, lo)
+    poke64(dp + 8, base / 0x100000000)
+}
+
+fn irq_gdt base gdt rsp ist {
+    p = gdt - 0x600000
+    poke64(p, 0)
+    poke64(p + 8, 0x00cf9a000000ffff)
+    poke64(p + 16, 0x00cf92000000ffff)
+    poke64(p + 24, 0x00af9a000000ffff)
+    poke64(p + 32, 0x00af92000000ffff)
+    poke64(p + 56, 0x00affa000000ffff)
+    poke64(p + 64, 0x00aff2000000ffff)
+    irq_tss(base, gdt, 5, rsp, ist)
+}
+
+fn irq_core op a b c d e f {
+    when op == 0 { irq_idt(a, b, c, d, e, f) }
+    when op == 1 { irq_legacy_controller() }
+    when op == 2 { irq_syscall(a) }
+    ? op == 3 -> irq_event(a, b, c, d, e)
+    when op == 4 { irq_gdt(a, b, c, d) }
+    when op == 5 { irq_tss(a, b, c, d, e) }
+    -> 0
+}

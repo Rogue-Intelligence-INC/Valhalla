@@ -1,0 +1,110 @@
+buf left 192
+buf right 192
+buf a 2048
+buf b 2048
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 190 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+fn load path dst {
+    fd = syscall.open(path, 0, 0)
+    ? fd < 0 -> 0 - 1
+    got = 0
+    loop {
+        when got >= 2047 { break }
+        n = syscall.read(fd, dst + got, 512)
+        when n <= 0 { break }
+        got = got + n
+    }
+    syscall.close(fd)
+    poke(dst + got, 0)
+    -> got
+}
+
+fn line_end buf at n {
+    i = at
+    loop {
+        ? i >= n -> i
+        ? peek(buf + i) == 10 -> i
+        i = i + 1
+    }
+    -> n
+}
+
+fn put_span buf at end mark {
+    putchar(mark)
+    putchar(32)
+    i = at
+    loop {
+        when i >= end { break }
+        putchar(peek(buf + i))
+        i = i + 1
+    }
+    putchar(10)
+}
+
+when argc() < 3 {
+    out "diff needs two paths\n"
+    syscall.exit(1)
+}
+copy_arg(1, left)
+copy_arg(2, right)
+na = load(left, a)
+nb = load(right, b)
+when na < 0 {
+    out "diff failed\n"
+    syscall.exit(1)
+}
+when nb < 0 {
+    out "diff failed\n"
+    syscall.exit(1)
+}
+ia = 0
+ib = 0
+diffn = 0
+loop {
+    when ia >= na {
+        when ib >= nb { break }
+    }
+    ea = line_end(a, ia, na)
+    eb = line_end(b, ib, nb)
+    same = 1
+    when ia >= na { same = 0 }
+    when ib >= nb { same = 0 }
+    when same {
+        when ea - ia != eb - ib { same = 0 }
+    }
+    when same {
+        k = 0
+        loop {
+            when ia + k >= ea { break }
+            when peek(a + ia + k) != peek(b + ib + k) { same = 0 }
+            k = k + 1
+        }
+    }
+    when same == 0 {
+        diffn = diffn + 1
+        when ia < na { put_span(a, ia, ea, 60) }
+        when ib < nb { put_span(b, ib, eb, 62) }
+    }
+    when ia < na {
+        ia = ea
+        when ia < na { ia = ia + 1 }
+    }
+    when ib < nb {
+        ib = eb
+        when ib < nb { ib = ib + 1 }
+    }
+}
+when diffn == 0 { out "same\n" }
+syscall.exit(0)

@@ -15,8 +15,15 @@ typedef struct {
     uint32_t glready;
 } GpuDrvCaps;
 
-void gpu_compute_run(uint32_t op, uint32_t n, uint32_t local, int64_t start, int64_t step,
-                     const int64_t *a, const int64_t *b, int64_t *c, int64_t *result);
-void gpu_compute_fill32(uint32_t *dst, uint32_t n, uint32_t color, uint32_t local);
+int64_t gpu_wave_cpu(uint64_t op, uint64_t n, int64_t start, int64_t step,
+                     const void *a, const void *b, void *c);
+typedef struct {
+    int64_t ready;
+    uint64_t timeout;
+} GpuTransportState;
+
+int64_t gpu_wave_transport(uint64_t mode, GpuTransportState *state,
+                           const GpuJobHdr *job, const int64_t *a,
+                           const int64_t *b, void *c, GpuRspHdr *reply);
 
 #endif

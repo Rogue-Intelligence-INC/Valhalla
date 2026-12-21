@@ -1,0 +1,1687 @@
+# Bare VALVOL2. Wave owns containers, paths, and file bytes.
+# C only moves 512-byte sectors.
+
+use val/place
+use val/disk
+
+buf vfs_sec 512
+buf vfs_ct 256
+buf vfs_path 192
+buf vfs_name 64
+buf vfs_cwd 192
+buf vfs_tmp 192
+buf vfs_par 192
+buf vfs_io 512
+buf vfs_dents 4096
+buf vfs_abs 192
+buf vfs_old 192
+buf vfs_free 1024
+buf vfs_j 512
+buf vfs_hold 1024
+vfs_jbase = 0
+vfs_aux_on = 0
+vfs_boot_nodes = 0
+vfs_boot_base = 0
+vfs_boot_map = 0
+vfs_boot_heap = 0
+vfs_boot_next = 0
+vfs_boot_free = 0
+vfs_boot_j = 0
+
+vfs_nodes = 16
+vfs_base = 16
+vfs_map = 0
+vfs_ct_side = 0
+vfs_heap = 0
+vfs_next = 1
+vfs_user = 0
+vfs_data = 0
+vfs_result = 0
+vfs_free_n = 0
+vfs_mounted = 0
+vfs_mnt_io = 0
+vfs_aux_nodes = 0
+vfs_save_nodes = 0
+
+fn vfs_u32 off {
+    -> peek(vfs_ct + off) + peek(vfs_ct + off + 1) * 256 + peek(vfs_ct + off + 2) * 65536 + peek(vfs_ct + off + 3) * 16777216
+}
+
+fn vfs_pu32 off v {
+    poke(vfs_ct + off, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_ct + off + 1, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_ct + off + 2, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_ct + off + 3, v - (v / 256) * 256)
+}
+
+fn vfs_su32 off v {
+    poke(vfs_sec + off, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_sec + off + 1, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_sec + off + 2, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_sec + off + 3, v - (v / 256) * 256)
+}
+
+fn vfs_sget off {
+    -> peek(vfs_sec + off) + peek(vfs_sec + off + 1) * 256 + peek(vfs_sec + off + 2) * 65536 + peek(vfs_sec + off + 3) * 16777216
+}
+
+fn vfs_copy src dst n {
+    i = 0
+    loop {
+        ? i >= n -> n
+        poke(dst + i, peek(src + i))
+        i = i + 1
+    }
+    -> n
+}
+
+fn vfs_scopy src dst {
+    i = 0
+    loop {
+        c = peek(src + i)
+        poke(dst + i, c)
+        ? c == 0 -> i
+        i = i + 1
+        when i > 190 {
+            poke(dst + 191, 0)
+            -> 191
+        }
+    }
+    -> i
+}
+
+fn vfs_eq a b {
+    i = 0
+    loop {
+        ca = peek(a + i)
+        cb = peek(b + i)
+        ? ca != cb -> 0
+        ? ca == 0 -> 1
+        i = i + 1
+        ? i > 191 -> 1
+    }
+    -> 1
+}
+
+fn vfs_sec_rd lba dst {
+    when vfs_mnt_io {
+        when dsk_aux_kind() == 0 { dsk_aux_find() }
+        ? dsk_aux_rd(lba) != 0 -> 0 - 1
+        vfs_copy(dsk_sec, dst, 512)
+        -> 0
+    }
+    -> syscall.hw(39, lba, dst)
+}
+
+fn vfs_sec_wr lba src {
+    when vfs_mnt_io {
+        when dsk_aux_kind() == 0 { dsk_aux_find() }
+        vfs_copy(src, dsk_sec, 512)
+        ? dsk_aux_wr(lba) != 0 -> 0 - 1
+        -> 0
+    }
+    -> syscall.hw(40, lba, src)
+}
+
+fn vfs_vol_rd off n dst {
+    got = 0
+    loop {
+        ? got >= n -> got
+        lba = vfs_data + (off + got) / 512
+        skip = (off + got) - ((off + got) / 512) * 512
+        ? vfs_sec_rd(lba, vfs_sec) != 0 -> 0 - 1
+        i = skip
+        loop {
+            ? got >= n -> got
+            when i >= 512 { break }
+            poke(dst + got, peek(vfs_sec + i))
+            got = got + 1
+            i = i + 1
+        }
+    }
+    -> got
+}
+
+fn vfs_vol_wr off n src {
+    done = 0
+    loop {
+        ? done >= n -> done
+        abs = off + done
+        lba = vfs_data + abs / 512
+        skip = abs - (abs / 512) * 512
+        ? vfs_sec_rd(lba, vfs_sec) != 0 -> 0 - 1
+        i = skip
+        loop {
+            when done >= n { break }
+            when i >= 512 { break }
+            poke(vfs_sec + i, peek(src + done))
+            done = done + 1
+            i = i + 1
+        }
+        ? vfs_sec_wr(lba, vfs_sec) != 0 -> 0 - 1
+    }
+    -> done
+}
+
+fn vfs_disk_rd lba pos n dst {
+    got = 0
+    loop {
+        ? got >= n -> got
+        sec = lba + (pos + got) / 512
+        skip = (pos + got) - ((pos + got) / 512) * 512
+        ? vfs_sec_rd(sec, vfs_sec) != 0 -> 0 - 1
+        i = skip
+        loop {
+            ? got >= n -> got
+            when i >= 512 { break }
+            poke(dst + got, peek(vfs_sec + i))
+            got = got + 1
+            i = i + 1
+        }
+    }
+    -> got
+}
+
+fn vfs_disk_wr lba pos n src {
+    done = 0
+    loop {
+        ? done >= n -> done
+        sec = lba + (pos + done) / 512
+        skip = (pos + done) - ((pos + done) / 512) * 512
+        ? skip != 0 && vfs_sec_rd(sec, vfs_sec) != 0 -> 0 - 1
+        when skip == 0 {
+            when n - done < 512 {
+                ? vfs_sec_rd(sec, vfs_sec) != 0 -> 0 - 1
+            } otherwise {
+                z = 0
+                loop {
+                    when z >= 512 { break }
+                    poke(vfs_sec + z, 0)
+                    z = z + 1
+                }
+            }
+        }
+        i = skip
+        loop {
+            when done >= n { break }
+            when i >= 512 { break }
+            poke(vfs_sec + i, peek(src + done))
+            done = done + 1
+            i = i + 1
+        }
+        ? vfs_sec_wr(sec, vfs_sec) != 0 -> 0 - 1
+    }
+    -> done
+}
+
+fn vfs_base src dst {
+    last = 0
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c == 0 { break }
+        when c == 47 { last = i + 1 }
+        i = i + 1
+    }
+    vfs_scopy(src + last, dst)
+}
+
+fn vfs_join_raw pth dstb {
+    when peek(pth) == 47 {
+        vfs_scopy(pth, dstb)
+        -> 0
+    }
+    when peek(pth) == 0 {
+        vfs_scopy(vfs_cwd, dstb)
+        -> 0
+    }
+    when peek(pth) == 46 {
+        when peek(pth + 1) == 0 {
+            vfs_scopy(vfs_cwd, dstb)
+            -> 0
+        }
+    }
+    vfs_scopy(vfs_cwd, dstb)
+    n = 0
+    loop {
+        when peek(dstb + n) == 0 { break }
+        n = n + 1
+    }
+    when n > 0 {
+        when peek(dstb + n - 1) != 47 {
+            poke(dstb + n, 47)
+            n = n + 1
+        }
+    }
+    i = 0
+    loop {
+        c = peek(pth + i)
+        poke(dstb + n, c)
+        ? c == 0 -> 0
+        n = n + 1
+        i = i + 1
+        when n > 190 {
+            poke(dstb + 191, 0)
+            -> 0
+        }
+    }
+    -> 0
+}
+
+fn vfs_pop dstb {
+    n = 0
+    loop {
+        when peek(dstb + n) == 0 { break }
+        n = n + 1
+    }
+    when n <= 1 {
+        poke(dstb, 47)
+        poke(dstb + 1, 0)
+        -> 0
+    }
+    n = n - 1
+    loop {
+        when n <= 0 { break }
+        when peek(dstb + n) == 47 { break }
+        n = n - 1
+    }
+    when n == 0 {
+        poke(dstb, 47)
+        poke(dstb + 1, 0)
+        -> 0
+    }
+    poke(dstb + n, 0)
+    -> 0
+}
+
+fn vfs_push dstb src {
+    n = 0
+    loop {
+        when peek(dstb + n) == 0 { break }
+        n = n + 1
+    }
+    when n > 1 {
+        poke(dstb + n, 47)
+        n = n + 1
+    }
+    when n == 1 {
+        when peek(dstb) == 47 { n = 1 }
+    }
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c == 0 { break }
+        when n > 190 { break }
+        poke(dstb + n, c)
+        n = n + 1
+        i = i + 1
+    }
+    poke(dstb + n, 0)
+    -> 0
+}
+
+fn vfs_aux_enter {
+    ? vfs_aux_on -> 0
+    vfs_boot_nodes = vfs_nodes
+    vfs_boot_base = vfs_base
+    vfs_boot_map = vfs_map
+    vfs_boot_heap = vfs_heap
+    vfs_boot_next = vfs_next
+    vfs_boot_free = vfs_free_n
+    vfs_boot_j = vfs_jbase
+    vfs_copy(vfs_free, vfs_hold, 1024)
+    vfs_mnt_io = 1
+    ? vfs_sec_rd(vfs_data, vfs_sec) != 0 -> 0 - 1
+    vfs_nodes = vfs_sget(12)
+    vfs_heap = vfs_sget(20)
+    vfs_next = vfs_sget(24)
+    vfs_free_n = vfs_sget(28)
+    vfs_base = vfs_sget(416)
+    vfs_map = vfs_sget(420)
+    poke32(vfs_free + 1008, vfs_sget(424))
+    when vfs_free_n > 112 { vfs_free_n = 0 }
+    when vfs_free_n > 48 {
+        when peek32(vfs_free + 1008) == 0 { vfs_free_n = 48 }
+    }
+    i = 0
+    loop {
+        when i >= vfs_free_n { break }
+        when i < 48 { vfs_free_put(i, vfs_sget(32 + i * 8), vfs_sget(36 + i * 8)) }
+        otherwise {
+            when vfs_sec_rd(peek32(vfs_free + 1008), vfs_io) != 0 { vfs_free_n = i }
+            otherwise { vfs_free_put(i, vfs_io32((i - 48) * 8), vfs_io32((i - 48) * 8 + 4)) }
+        }
+        i = i + 1
+    }
+    when vfs_base == 0 { vfs_base = vfs_nodes }
+    vfs_jbase = vfs_data + syscall.hw(47, 0, 0) - 8
+    vfs_aux_nodes = vfs_nodes
+    vfs_aux_on = 1
+    -> 0
+}
+
+fn vfs_aux_leave {
+    ? vfs_aux_on == 0 -> 0
+    vfs_nodes = vfs_boot_nodes
+    vfs_base = vfs_boot_base
+    vfs_map = vfs_boot_map
+    vfs_heap = vfs_boot_heap
+    vfs_next = vfs_boot_next
+    vfs_free_n = vfs_boot_free
+    vfs_jbase = vfs_boot_j
+    vfs_copy(vfs_hold, vfs_free, 1024)
+    vfs_aux_on = 0
+    vfs_mnt_io = 0
+    -> 0
+}
+
+fn vfs_route path dstb {
+    vfs_norm(path, dstb)
+    when vfs_aux_on == 0 { vfs_mnt_io = 0 }
+    ? vfs_mounted == 0 -> 0
+    ? peek(dstb) != 47 -> 0
+    ? peek(dstb + 1) != 97 -> 0
+    ? peek(dstb + 2) != 117 -> 0
+    ? peek(dstb + 3) != 120 -> 0
+    when peek(dstb + 4) == 0 {
+        poke(dstb, 47)
+        poke(dstb + 1, 0)
+        vfs_save_nodes = vfs_boot_nodes
+        when vfs_aux_on == 0 { vfs_save_nodes = vfs_nodes }
+        vfs_aux_enter()
+        -> 0
+    }
+    ? peek(dstb + 4) != 47 -> 0
+    i = 0
+    loop {
+        c = peek(dstb + 4 + i)
+        poke(dstb + i, c)
+        when c == 0 { break }
+        i = i + 1
+    }
+    vfs_save_nodes = vfs_boot_nodes
+    when vfs_aux_on == 0 { vfs_save_nodes = vfs_nodes }
+    vfs_aux_enter()
+    -> 0
+}
+
+fn vfs_mount {
+    ? vfs_mounted -> 1
+    when dsk_aux_kind() == 0 { dsk_aux_find() }
+    ? dsk_aux_kind() == 0 -> 0 - 1
+    ? dsk_aux_rd(vfs_data) != 0 -> 0 - 1
+    ? peek(dsk_sec) != 86 -> 0 - 1
+    ? peek(dsk_sec + 1) != 65 -> 0 - 1
+    vfs_aux_nodes = dsk_u32(dsk_sec, 12)
+    ? vfs_aux_nodes < 2 -> 0 - 1
+    vfs_mounted = 1
+    -> vfs_aux_nodes
+}
+
+fn vfs_norm pth dstb {
+    vfs_join_raw(pth, vfs_abs)
+    poke(dstb, 47)
+    poke(dstb + 1, 0)
+    i = 0
+    loop {
+        ? peek(vfs_abs + i) == 0 -> 0
+        when peek(vfs_abs + i) == 47 {
+            i = i + 1
+        } otherwise {
+            n = 0
+            loop {
+                c = peek(vfs_abs + i)
+                when c == 0 { break }
+                when c == 47 { break }
+                when n < 63 {
+                    poke(vfs_name + n, c)
+                    n = n + 1
+                }
+                i = i + 1
+            }
+            poke(vfs_name + n, 0)
+            when n == 1 {
+                when peek(vfs_name) == 46 { n = 0 }
+            }
+            when n == 2 {
+                when peek(vfs_name) == 46 {
+                    when peek(vfs_name + 1) == 46 {
+                        vfs_pop(dstb)
+                        n = 0
+                    }
+                }
+            }
+            when n > 0 { vfs_push(dstb, vfs_name) }
+        }
+    }
+    -> 0
+}
+
+fn vfs_free_get i {
+    -> peek(vfs_free + i * 8) + peek(vfs_free + i * 8 + 1) * 256 + peek(vfs_free + i * 8 + 2) * 65536 + peek(vfs_free + i * 8 + 3) * 16777216
+}
+
+fn vfs_free_secs i {
+    off = i * 8 + 4
+    -> peek(vfs_free + off) + peek(vfs_free + off + 1) * 256 + peek(vfs_free + off + 2) * 65536 + peek(vfs_free + off + 3) * 16777216
+}
+
+fn vfs_free_put i lba secs {
+    off = i * 8
+    v = lba
+    poke(vfs_free + off, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_free + off + 1, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_free + off + 2, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_free + off + 3, v - (v / 256) * 256)
+    v = secs
+    poke(vfs_free + off + 4, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_free + off + 5, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_free + off + 6, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_free + off + 7, v - (v / 256) * 256)
+    -> 0
+}
+
+fn vfs_free_drop i {
+    j = i
+    loop {
+        when j + 1 >= vfs_free_n { break }
+        vfs_free_put(j, vfs_free_get(j + 1), vfs_free_secs(j + 1))
+        j = j + 1
+    }
+    vfs_free_n = vfs_free_n - 1
+    -> 0
+}
+
+fn vfs_free_merge {
+    again = 1
+    loop {
+        ? again == 0 -> 0
+        again = 0
+        i = 0
+        loop {
+            when i >= vfs_free_n { break }
+            j = i + 1
+            loop {
+                when j >= vfs_free_n { break }
+                a = vfs_free_get(i)
+                as = vfs_free_secs(i)
+                b = vfs_free_get(j)
+                bs = vfs_free_secs(j)
+                when a + as == b {
+                    vfs_free_put(i, a, as + bs)
+                    vfs_free_drop(j)
+                    again = 1
+                    break
+                }
+                when b + bs == a {
+                    vfs_free_put(i, b, as + bs)
+                    vfs_free_drop(j)
+                    again = 1
+                    break
+                }
+                j = j + 1
+            }
+            when again { break }
+            i = i + 1
+        }
+    }
+    -> 0
+}
+
+fn vfs_free_push lba secs {
+    ? lba == 0 -> 0
+    ? secs == 0 -> 0
+    when vfs_free_n >= 48 {
+        vfs_free_merge()
+        when vfs_free_n >= 48 {
+            when peek32(vfs_free + 1008) == 0 { poke32(vfs_free + 1008, vfs_extent_take(1)) }
+            ? peek32(vfs_free + 1008) == 0 -> 0
+        }
+    }
+    ? vfs_free_n >= 112 -> 0
+    vfs_free_put(vfs_free_n, lba, secs)
+    vfs_free_n = vfs_free_n + 1
+    vfs_free_merge()
+    -> 0
+}
+
+fn vfs_extent_take secs {
+    i = 0
+    loop {
+        when i >= vfs_free_n { break }
+        have = vfs_free_secs(i)
+        when have >= secs {
+            lba = vfs_free_get(i)
+            left = have - secs
+            when left > 0 {
+                vfs_free_put(i, lba + secs, left)
+            } otherwise {
+                j = i
+                loop {
+                    when j + 1 >= vfs_free_n { break }
+                    vfs_free_put(j, vfs_free_get(j + 1), vfs_free_secs(j + 1))
+                    j = j + 1
+                }
+                vfs_free_n = vfs_free_n - 1
+            }
+            -> lba
+        }
+        i = i + 1
+    }
+    when vfs_jbase == 0 { vfs_jsetup() }
+    ? vfs_heap + secs > vfs_jbase -> 0
+    lba = vfs_heap
+    vfs_heap = vfs_heap + secs
+    vfs_save_super()
+    -> lba
+}
+
+fn vfs_io32 off {
+    -> peek(vfs_io + off) + peek(vfs_io + off + 1) * 256 + peek(vfs_io + off + 2) * 65536 + peek(vfs_io + off + 3) * 16777216
+}
+
+fn vfs_iop32 off v {
+    poke(vfs_io + off, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_io + off + 1, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_io + off + 2, v - (v / 256) * 256)
+    v = v / 256
+    poke(vfs_io + off + 3, v - (v / 256) * 256)
+}
+
+fn vfs_ct_lba i {
+    map = 0
+    steps = 0
+    when i < vfs_base {
+        vfs_ct_side = i - (i / 2) * 2
+        -> vfs_data + 1 + i / 2
+    }
+    map = vfs_map
+    loop {
+        ? map == 0 -> 0
+        ? steps > 64 -> 0
+        ? vfs_sec_rd(map, vfs_io) != 0 -> 0
+        n = vfs_io32(4)
+        j = 0
+        loop {
+            when j >= n { break }
+            start = vfs_io32(12 + j * 16)
+            count = vfs_io32(16 + j * 16)
+            lba = vfs_io32(20 + j * 16)
+            when i >= start {
+                when i < start + count {
+                    rel = i - start
+                    vfs_ct_side = rel - (rel / 2) * 2
+                    -> lba + rel / 2
+                }
+            }
+            j = j + 1
+        }
+        map = vfs_io32(8)
+        steps = steps + 1
+    }
+    -> 0
+}
+
+fn vfs_load_ct i {
+    lba = vfs_ct_lba(i)
+    when lba == 0 {
+        z = 0
+        loop {
+            ? z >= 256 -> 0
+            poke(vfs_ct + z, 0)
+            z = z + 1
+        }
+    }
+    ? vfs_sec_rd(lba, vfs_sec) != 0 -> 0
+    vfs_copy(vfs_sec + vfs_ct_side * 256, vfs_ct, 256)
+    -> 0
+}
+
+fn vfs_zero_secs lba secs {
+    z = 0
+    loop {
+        when z >= 512 { break }
+        poke(vfs_sec + z, 0)
+        z = z + 1
+    }
+    s = 0
+    loop {
+        ? s >= secs -> 0
+        ? vfs_sec_wr(lba + s, vfs_sec) != 0 -> 1
+        s = s + 1
+    }
+    -> 0
+}
+
+fn vfs_map_add start count lba {
+    when vfs_map == 0 {
+        vfs_map = vfs_extent_take(1)
+        ? vfs_map == 0 -> 1
+        z = 0
+        loop {
+            when z >= 512 { break }
+            poke(vfs_io + z, 0)
+            z = z + 1
+        }
+        poke(vfs_io, 67)
+        poke(vfs_io + 1, 84)
+        poke(vfs_io + 2, 65)
+        poke(vfs_io + 3, 66)
+        vfs_iop32(4, 0)
+        vfs_iop32(8, 0)
+        ? vfs_sec_wr(vfs_map, vfs_io) != 0 -> 1
+    }
+    map = vfs_map
+    steps = 0
+    loop {
+        ? map == 0 -> 1
+        ? steps > 64 -> 1
+        ? vfs_sec_rd(map, vfs_io) != 0 -> 1
+        n = vfs_io32(4)
+        when n < 31 {
+            vfs_iop32(12 + n * 16, start)
+            vfs_iop32(16 + n * 16, count)
+            vfs_iop32(20 + n * 16, lba)
+            vfs_iop32(24 + n * 16, 0)
+            vfs_iop32(4, n + 1)
+            ? vfs_sec_wr(map, vfs_io) != 0 -> 1
+            -> 0
+        }
+        next = vfs_io32(8)
+        when next == 0 {
+            next = vfs_extent_take(1)
+            ? next == 0 -> 1
+            vfs_iop32(8, next)
+            ? vfs_sec_wr(map, vfs_io) != 0 -> 1
+            z = 0
+            loop {
+                when z >= 512 { break }
+                poke(vfs_io + z, 0)
+                z = z + 1
+            }
+            poke(vfs_io, 67)
+            poke(vfs_io + 1, 84)
+            poke(vfs_io + 2, 65)
+            poke(vfs_io + 3, 66)
+            ? vfs_sec_wr(next, vfs_io) != 0 -> 1
+        }
+        map = next
+        steps = steps + 1
+    }
+    -> 1
+}
+
+fn vfs_grow {
+    add = vfs_nodes
+    when add < 16 { add = 16 }
+    when add - (add / 2) * 2 != 0 { add = add + 1 }
+    secs = add / 2
+    lba = vfs_extent_take(secs)
+    ? lba == 0 -> 1
+    ? vfs_zero_secs(lba, secs) != 0 -> 1
+    ? vfs_map_add(vfs_nodes, add, lba) != 0 -> 1
+    vfs_nodes = vfs_nodes + add
+    vfs_save_super()
+    -> 0
+}
+
+fn vfs_jsetup {
+    vfs_jbase = vfs_data + syscall.hw(47, 0, 0) - 8
+    -> vfs_jbase
+}
+
+fn vfs_jcopy src n {
+    i = 0
+    loop {
+        when i >= 512 { break }
+        poke(vfs_j + i, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        ? i >= n -> n
+        poke(vfs_j + i, peek(src + i))
+        i = i + 1
+    }
+    -> n
+}
+
+fn vfs_journal_commit off n src {
+    when vfs_jbase == 0 { vfs_jsetup() }
+    i = 0
+    loop {
+        when i >= 512 { break }
+        poke(vfs_sec + i, 0)
+        i = i + 1
+    }
+    poke(vfs_sec, 74)
+    poke(vfs_sec + 1, 82)
+    poke(vfs_sec + 2, 78)
+    poke(vfs_sec + 3, 76)
+    vfs_su32(8, 1)
+    vfs_su32(12, off)
+    vfs_su32(16, n)
+    vfs_sec_wr(vfs_jbase, vfs_sec)
+    when src != vfs_j { vfs_jcopy(src, n) }
+    vfs_sec_wr(vfs_jbase + 1, vfs_j)
+    vfs_vol_wr(off, n, vfs_j)
+    ? vfs_sec_rd(vfs_jbase, vfs_sec) != 0 -> 0 - 1
+    vfs_su32(8, 0)
+    vfs_sec_wr(vfs_jbase, vfs_sec)
+    -> 0
+}
+
+fn vfs_journal_replay {
+    when vfs_jbase == 0 { vfs_jsetup() }
+    ? vfs_sec_rd(vfs_jbase, vfs_sec) != 0 -> 0
+    ? peek(vfs_sec) != 74 -> 0
+    ? vfs_sget(8) != 1 -> 0
+    off = vfs_sget(12)
+    n = vfs_sget(16)
+    ? n <= 0 -> 0
+    when n > 512 { n = 512 }
+    ? vfs_sec_rd(vfs_jbase + 1, vfs_j) != 0 -> 0
+    vfs_vol_wr(off, n, vfs_j)
+    ? vfs_sec_rd(vfs_jbase, vfs_sec) != 0 -> 0
+    vfs_su32(8, 0)
+    vfs_sec_wr(vfs_jbase, vfs_sec)
+    -> 1
+}
+
+fn vfs_touch {
+    vfs_pu32(60, bridge.ticks())
+    -> 0
+}
+
+fn vfs_save_ct i {
+    lba = vfs_ct_lba(i)
+    ? lba == 0 -> 1
+    vfs_touch()
+    off = (lba - vfs_data) * 512 + vfs_ct_side * 256
+    vfs_journal_commit(off, 256, vfs_ct)
+}
+
+fn vfs_save_super {
+    i = 0
+    loop {
+        when i >= 512 { break }
+        poke(vfs_sec + i, 0)
+        i = i + 1
+    }
+    poke(vfs_sec, 86)
+    poke(vfs_sec + 1, 65)
+    poke(vfs_sec + 2, 76)
+    poke(vfs_sec + 3, 86)
+    poke(vfs_sec + 4, 79)
+    poke(vfs_sec + 5, 76)
+    poke(vfs_sec + 6, 48)
+    poke(vfs_sec + 7, 50)
+    vfs_su32(8, 2)
+    vfs_su32(12, vfs_nodes)
+    vfs_su32(16, 256)
+    vfs_su32(20, vfs_heap)
+    vfs_su32(24, vfs_next)
+    vfs_su32(28, vfs_free_n)
+    i = 0
+    loop {
+        when i >= vfs_free_n { break }
+        when i >= 48 { break }
+        vfs_su32(32 + i * 8, vfs_free_get(i))
+        vfs_su32(36 + i * 8, vfs_free_secs(i))
+        i = i + 1
+    }
+    vfs_su32(416, vfs_base)
+    vfs_su32(420, vfs_map)
+    vfs_su32(424, peek32(vfs_free + 1008))
+    when vfs_free_n > 48 {
+        when peek32(vfs_free + 1008) != 0 {
+            z = 0
+            loop {
+                when z >= 512 { break }
+                poke(vfs_io + z, 0)
+                z = z + 1
+            }
+            i = 48
+            loop {
+                when i >= vfs_free_n { break }
+                vfs_iop32((i - 48) * 8, vfs_free_get(i))
+                vfs_iop32((i - 48) * 8 + 4, vfs_free_secs(i))
+                i = i + 1
+            }
+            vfs_sec_wr(peek32(vfs_free + 1008), vfs_io)
+        }
+    }
+    vfs_jcopy(vfs_sec, 512)
+    vfs_journal_commit(0, 512, vfs_j)
+}
+
+fn vfs_boot {
+    vfs_data = syscall.hw(41, 0, 0)
+    vfs_jsetup()
+    vfs_journal_replay()
+    ? vfs_sec_rd(vfs_data, vfs_sec) != 0 -> 1
+    ? peek(vfs_sec) != 86 -> 1
+    vfs_nodes = vfs_sget(12)
+    vfs_heap = vfs_sget(20)
+    vfs_next = vfs_sget(24)
+    vfs_free_n = vfs_sget(28)
+    vfs_base = vfs_sget(416)
+    vfs_map = vfs_sget(420)
+    poke32(vfs_free + 1008, vfs_sget(424))
+    when vfs_free_n > 112 { vfs_free_n = 0 }
+    when vfs_free_n > 48 {
+        when peek32(vfs_free + 1008) == 0 { vfs_free_n = 48 }
+    }
+    i = 0
+    loop {
+        when i >= vfs_free_n { break }
+        when i < 48 { vfs_free_put(i, vfs_sget(32 + i * 8), vfs_sget(36 + i * 8)) }
+        otherwise {
+            when vfs_sec_rd(peek32(vfs_free + 1008), vfs_io) != 0 { vfs_free_n = i }
+            otherwise { vfs_free_put(i, vfs_io32((i - 48) * 8), vfs_io32((i - 48) * 8 + 4)) }
+        }
+        i = i + 1
+    }
+    ? vfs_nodes < 2 -> 1
+    when vfs_base == 0 { vfs_base = vfs_nodes }
+    when vfs_base > vfs_nodes { vfs_base = vfs_nodes }
+    when vfs_heap < vfs_data + 1 + vfs_base / 2 { vfs_heap = vfs_data + 1 + vfs_base / 2 }
+    ? vfs_heap >= vfs_data + syscall.hw(47, 0, 0) -> 1
+    when vfs_next < 1 { vfs_next = 1 }
+    vfs_scopy(254208, vfs_cwd)
+    when peek(vfs_cwd) == 0 {
+        poke(vfs_cwd, 47)
+        poke(vfs_cwd + 1, 0)
+    }
+    vfs_user = peek64(253984)
+    vfs_mounted = peek32(12540)
+    vfs_aux_nodes = peek32(12544)
+    -> 0
+}
+
+fn vfs_live {
+    ? vfs_u32(0) != 1 -> 0
+    ? vfs_u32(16) == 2 -> 0
+    ? vfs_u32(16) == 3 -> 0
+    -> 1
+}
+
+fn vfs_find path {
+    when vfs_mnt_io { vfs_norm(path, vfs_path) }
+    otherwise { vfs_route(path, vfs_path) }
+    i = 0
+    loop {
+        ? i >= vfs_nodes -> 0 - 1
+        vfs_load_ct(i)
+        when vfs_live() {
+            ? vfs_eq(vfs_ct + 128, vfs_path) -> i
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn vfs_alloc {
+    i = 0
+    loop {
+        when i >= vfs_nodes { break }
+        vfs_load_ct(i)
+        ? vfs_u32(0) == 0 -> i
+        i = i + 1
+    }
+    ? vfs_grow() != 0 -> 0 - 1
+    i = 0
+    loop {
+        ? i >= vfs_nodes -> 0 - 1
+        vfs_load_ct(i)
+        ? vfs_u32(0) == 0 -> i
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn vfs_parent_id path {
+    when vfs_mnt_io { vfs_norm(path, vfs_par) }
+    otherwise { vfs_route(path, vfs_par) }
+    n = 0
+    loop {
+        when peek(vfs_par + n) == 0 { break }
+        n = n + 1
+    }
+    ? n <= 1 -> 1
+    last = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        when peek(vfs_par + i) == 47 { last = i }
+        i = i + 1
+    }
+    when last == 0 {
+        poke(vfs_name, 47)
+        poke(vfs_name + 1, 0)
+    } otherwise {
+        i = 0
+        loop {
+            when i >= last { break }
+            poke(vfs_name + i, peek(vfs_par + i))
+            i = i + 1
+        }
+        poke(vfs_name + last, 0)
+    }
+    p = vfs_find(vfs_name)
+    ? p < 0 -> 1
+    vfs_load_ct(p)
+    -> vfs_u32(4)
+}
+
+fn vfs_add path dir {
+    vfs_route(path, vfs_old)
+    e = vfs_find(vfs_old)
+    ? e >= 0 -> e
+    pid = vfs_parent_id(vfs_old)
+    i = vfs_alloc()
+    ? i < 0 -> 0 - 1
+    z = 0
+    loop {
+        when z >= 256 { break }
+        poke(vfs_ct + z, 0)
+        z = z + 1
+    }
+    vfs_pu32(0, 1)
+    vfs_pu32(4, vfs_next)
+    vfs_next = vfs_next + 1
+    vfs_pu32(8, pid)
+    when dir { vfs_pu32(12, 2) } otherwise { vfs_pu32(12, 1) }
+    when dir { vfs_pu32(20, 493) } otherwise { vfs_pu32(20, 420) }
+    vfs_pu32(24, vfs_user)
+    vfs_pu32(44, syscall.hw(46, 0, 0))
+    vfs_pu32(32, place_pool(64, 0))
+    vfs_pu32(36, place_medium(0, 0))
+    vfs_pu32(60, bridge.ticks())
+    vfs_copy(vfs_old, vfs_path, 192)
+    vfs_copy(vfs_path, vfs_ct + 128, 128)
+    vfs_base(vfs_path, vfs_name)
+    vfs_copy(vfs_name, vfs_ct + 64, 64)
+    vfs_save_ct(i)
+    vfs_save_super()
+    -> i
+}
+
+fn vfs_child_of path dir {
+    n = 0
+    loop {
+        when peek(dir + n) == 0 { break }
+        n = n + 1
+    }
+    when n == 1 {
+        when peek(dir) == 47 {
+            ? peek(path) != 47 -> 0
+            ? peek(path + 1) == 0 -> 0
+            j = 1
+            loop {
+                ? peek(path + j) == 0 -> 1
+                ? peek(path + j) == 47 -> 0
+                j = j + 1
+            }
+        }
+    }
+    i = 0
+    loop {
+        when i >= n {
+            ? peek(path + i) != 47 -> 0
+            j = i + 1
+            loop {
+                ? peek(path + j) == 0 -> 1
+                ? peek(path + j) == 47 -> 0
+                j = j + 1
+            }
+        }
+        ? peek(path + i) != peek(dir + i) -> 0
+        i = i + 1
+    }
+    -> 0
+}
+
+fn vfs_open path flags {
+    i = vfs_find(path)
+    when i < 0 {
+        ? flags < 64 -> 0 - 1
+        i = vfs_add(path, 0)
+    }
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    when flags > 511 {
+        ? vfs_u32(12) == 2 -> 0 - 1
+        vfs_pu32(28, 0)
+        vfs_save_ct(i)
+    }
+    vfs_norm(path, vfs_path)
+    vfs_copy(vfs_path, 254016, 192)
+    poke64(253992, vfs_u32(12))
+    poke64(254000, vfs_u32(28))
+    poke64(254008, vfs_u32(20))
+    poke64(253976, vfs_u32(24))
+    -> i
+}
+
+fn vfs_read node pos n {
+    vfs_route(254016, vfs_tmp)
+    ? node < 0 -> 0 - 1
+    vfs_load_ct(node)
+    ? vfs_u32(12) == 2 -> 0 - 1
+    size = vfs_u32(28)
+    lba = vfs_u32(52)
+    ? pos >= size -> 0
+    left = size - pos
+    when n < left { left = n }
+    ? left <= 0 -> 0
+    ? lba == 0 -> 0
+    when left > 4096 { left = 4096 }
+    -> vfs_disk_rd(lba, pos, left, 262144)
+}
+
+fn vfs_write node pos n {
+    vfs_route(254016, vfs_tmp)
+    ? node < 0 -> 0 - 1
+    vfs_load_ct(node)
+    ? vfs_u32(12) == 2 -> 0 - 1
+    when n > 4096 { n = 4096 }
+    need = (pos + n + 511) / 512
+    when vfs_u32(52) == 0 {
+        secs = 8
+        loop {
+            when secs >= need { break }
+            secs = secs * 2
+        }
+        vfs_pu32(52, vfs_extent_take(secs))
+        vfs_pu32(56, secs)
+        vfs_save_super()
+    }
+    when need > vfs_u32(56) {
+        old = vfs_u32(52)
+        olds = vfs_u32(56)
+        secs = olds
+        loop {
+            when secs >= need { break }
+            secs = secs * 2
+        }
+        neu = vfs_extent_take(secs)
+        copied = 0
+        loop {
+            when copied >= olds * 512 { break }
+            chunk = olds * 512 - copied
+            when chunk > 512 { chunk = 512 }
+            vfs_disk_rd(old, copied, chunk, vfs_io)
+            vfs_disk_wr(neu, copied, chunk, vfs_io)
+            copied = copied + chunk
+        }
+        vfs_pu32(52, neu)
+        vfs_pu32(56, secs)
+        vfs_free_push(old, olds)
+        vfs_save_super()
+    }
+    wrote = vfs_disk_wr(vfs_u32(52), pos, n, 262144)
+    when wrote > 0 {
+        end = pos + wrote
+        when end > vfs_u32(28) { vfs_pu32(28, end) }
+        vfs_pu32(48, vfs_u32(48) + 1)
+        vfs_save_ct(node)
+    }
+    -> wrote
+}
+
+fn vfs_stat path {
+    i = vfs_find(path)
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    z = 0
+    loop {
+        when z >= 144 { break }
+        poke(262144 + z, 0)
+        z = z + 1
+    }
+    perm = vfs_u32(20)
+    when vfs_u32(12) == 2 { perm = perm + 16384 }
+    poke(262144 + 24, perm - (perm / 256) * 256)
+    perm2 = perm / 256
+    poke(262144 + 25, perm2 - (perm2 / 256) * 256)
+    perm3 = perm / 65536
+    poke(262144 + 26, perm3 - (perm3 / 256) * 256)
+    poke(262144 + 27, perm / 16777216)
+    own = vfs_u32(24)
+    poke(262144 + 28, own - (own / 256) * 256)
+    own2 = own / 256
+    poke(262144 + 29, own2 - (own2 / 256) * 256)
+    poke(262144 + 30, 0)
+    poke(262144 + 31, 0)
+    gid = vfs_u32(44)
+    poke(262144 + 32, gid - (gid / 256) * 256)
+    poke(262144 + 33, (gid / 256) - (gid / 65536) * 256)
+    poke(262144 + 34, 0)
+    poke(262144 + 35, 0)
+    mt = vfs_u32(60)
+    poke(262144 + 56, mt - (mt / 256) * 256)
+    poke(262144 + 57, (mt / 256) - (mt / 65536) * 256)
+    poke(262144 + 58, (mt / 65536) - (mt / 16777216) * 256)
+    poke(262144 + 59, mt / 16777216)
+    sz = vfs_u32(28)
+    k = 0
+    loop {
+        when k >= 8 { break }
+        poke(262144 + 48 + k, sz - (sz / 256) * 256)
+        sz = sz / 256
+        k = k + 1
+    }
+    -> 0
+}
+
+fn vfs_has hay needle {
+    hit = 0
+    i = 0
+    loop {
+        when hit { break }
+        when peek(hay + i) == 0 { break }
+        j = 0
+        same = 1
+        loop {
+            when peek(needle + j) == 0 { break }
+            when peek(hay + i + j) != peek(needle + j) {
+                same = 0
+                break
+            }
+            j = j + 1
+        }
+        when same {
+            when peek(needle) != 0 { hit = 1 }
+        }
+        i = i + 1
+    }
+    -> hit
+}
+
+fn vfs_seen {
+    hit = 0
+    when vfs_user == 0 { hit = 1 }
+    when vfs_u32(24) == vfs_user { hit = 1 }
+    perm = vfs_u32(20)
+    when (perm / 4) - (perm / 8) * 2 != 0 { hit = 1 }
+    -> hit
+}
+
+fn vfs_suffix {
+    n = 0
+    loop {
+        when peek(vfs_path + n) == 0 { break }
+        n = n + 1
+    }
+    m = 0
+    loop {
+        when peek(vfs_tmp + m) == 0 { break }
+        m = m + 1
+    }
+    hit = 0
+    when m > 0 {
+        when m <= n {
+            hit = 1
+            i = 0
+            loop {
+                when i >= m { break }
+                when peek(vfs_path + n - m + i) != peek(vfs_tmp + i) { hit = 0 }
+                i = i + 1
+            }
+        }
+    }
+    -> hit
+}
+
+fn vfs_base_hit {
+    n = 0
+    last = 0
+    loop {
+        when peek(vfs_path + n) == 0 { break }
+        when peek(vfs_path + n) == 47 { last = n + 1 }
+        n = n + 1
+    }
+    -> vfs_eq(vfs_path + last, vfs_tmp)
+}
+
+fn vfs_match {
+    hit = 0
+    when peek(vfs_tmp) == 46 { hit = vfs_suffix() }
+    otherwise { hit = vfs_has(vfs_path, vfs_tmp) }
+    -> hit
+}
+
+fn vfs_score {
+    score = vfs_u32(40) + vfs_u32(44) * 4 + vfs_u32(48)
+    when vfs_base_hit() { score = score + 1000 }
+    pool = vfs_u32(32)
+    when pool == 0 { score = score + fate.i() / 10 }
+    when pool == 1 { score = score + fate.e() / 10 }
+    when pool == 2 { score = score + fate.r() / 10 }
+    when pool == 3 { score = score + (fate.i() + fate.e()) / 20 }
+    -> score
+}
+
+fn vfs_put_dent off cap {
+    nl = 0
+    loop {
+        when peek(vfs_path + nl) == 0 { break }
+        nl = nl + 1
+    }
+    reclen = 19 + nl + 1
+    when reclen - (reclen / 8) * 8 != 0 { reclen = reclen + 8 - (reclen - (reclen / 8) * 8) }
+    ? off + reclen > cap -> off
+    z = 0
+    loop {
+        when z >= reclen { break }
+        poke(vfs_dents + off + z, 0)
+        z = z + 1
+    }
+    poke(vfs_dents + off + 16, reclen - (reclen / 256) * 256)
+    poke(vfs_dents + off + 17, reclen / 256)
+    when vfs_u32(12) == 2 { poke(vfs_dents + off + 18, 4) } otherwise { poke(vfs_dents + off + 18, 8) }
+    j = 0
+    loop {
+        poke(vfs_dents + off + 19 + j, peek(vfs_path + j))
+        when peek(vfs_path + j) == 0 { break }
+        j = j + 1
+    }
+    -> off + reclen
+}
+
+fn vfs_list path {
+    vfs_copy(path, vfs_tmp, 192)
+    ? peek(vfs_tmp) == 0 -> 0 - 1
+    cap = peek64(253976)
+    when cap > 4096 { cap = 4096 }
+    off = 0
+    when peek(vfs_tmp) != 46 {
+        vfs_route(vfs_tmp, vfs_path)
+        hit = 0 - 1
+        i = 0
+        loop {
+            when i >= vfs_nodes { break }
+            vfs_load_ct(i)
+            when vfs_live() {
+                when vfs_seen() {
+                    when vfs_eq(vfs_ct + 128, vfs_path) { hit = i }
+                }
+            }
+            i = i + 1
+        }
+        when hit >= 0 {
+            vfs_load_ct(hit)
+            vfs_copy(vfs_ct + 128, vfs_path, 128)
+            off = vfs_put_dent(0, cap)
+            vfs_copy(vfs_dents, 262144, off)
+            -> off
+        }
+    }
+    fate.observe()
+    last_sc = 0
+    last_i = 0 - 1
+    loop {
+        best_sc = 0 - 1
+        best_i = 0 - 1
+        i = 0
+        loop {
+            when i >= vfs_nodes { break }
+            vfs_load_ct(i)
+            when vfs_live() {
+                when vfs_seen() {
+                    vfs_copy(vfs_ct + 128, vfs_path, 128)
+                    when vfs_match() {
+                        sc = vfs_score()
+                        take = 0
+                        when last_i < 0 { take = 1 }
+                        otherwise {
+                            when sc < last_sc { take = 1 }
+                            when sc == last_sc {
+                                when i > last_i { take = 1 }
+                            }
+                        }
+                        when take {
+                            when sc > best_sc {
+                                best_sc = sc
+                                best_i = i
+                            }
+                            when sc == best_sc {
+                                when best_i < 0 { best_i = i }
+                                otherwise {
+                                    when i < best_i { best_i = i }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = i + 1
+        }
+        when best_i < 0 { break }
+        vfs_load_ct(best_i)
+        vfs_copy(vfs_ct + 128, vfs_path, 128)
+        next = vfs_put_dent(off, cap)
+        when next == off { break }
+        off = next
+        last_sc = best_sc
+        last_i = best_i
+    }
+    vfs_copy(vfs_dents, 262144, off)
+    -> off
+}
+
+fn vfs_unlink path {
+    i = vfs_find(path)
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    ? vfs_u32(12) == 2 -> 0 - 1
+    ? vfs_u32(16) == 1 -> 0 - 1
+    ? vfs_u32(16) == 3 -> 0 - 1
+    vfs_pu32(16, 2)
+    vfs_save_ct(i)
+    -> 0
+}
+
+fn vfs_busy dir {
+    when vfs_mnt_io { vfs_norm(dir, vfs_old) }
+    otherwise { vfs_route(dir, vfs_old) }
+    i = 0
+    loop {
+        ? i >= vfs_nodes -> 0
+        vfs_load_ct(i)
+        when vfs_live() {
+            vfs_copy(vfs_ct + 128, vfs_path, 128)
+            ? vfs_child_of(vfs_path, vfs_old) -> 1
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn vfs_rmdir path {
+    i = vfs_find(path)
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    ? vfs_u32(12) != 2 -> 0 - 1
+    when vfs_mnt_io { vfs_norm(path, vfs_path) }
+    otherwise { vfs_route(path, vfs_path) }
+    when peek(vfs_path) == 47 {
+        ? peek(vfs_path + 1) == 0 -> 0 - 1
+    }
+    ? vfs_u32(16) == 1 -> 0 - 1
+    ? vfs_u32(16) == 3 -> 0 - 1
+    ? vfs_busy(vfs_path) -> 0 - 1
+    vfs_load_ct(i)
+    vfs_pu32(16, 2)
+    vfs_save_ct(i)
+    -> 0
+}
+
+fn vfs_prefix path dir {
+    n = 0
+    loop {
+        when peek(dir + n) == 0 { break }
+        ? peek(path + n) != peek(dir + n) -> 0
+        n = n + 1
+    }
+    ? peek(path + n) != 47 -> 0
+    -> n
+}
+
+fn vfs_rename a b {
+    i = vfs_find(a)
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    dir = 0
+    when vfs_u32(12) == 2 { dir = 1 }
+    vfs_copy(vfs_ct + 128, vfs_old, 128)
+    when vfs_mnt_io { vfs_norm(b, vfs_path) }
+    otherwise { vfs_route(b, vfs_path) }
+    ? vfs_find(vfs_path) >= 0 -> 0 - 1
+    vfs_load_ct(i)
+    vfs_copy(vfs_path, vfs_ct + 128, 128)
+    vfs_base(vfs_path, vfs_name)
+    vfs_copy(vfs_name, vfs_ct + 64, 64)
+    vfs_save_ct(i)
+    ? dir == 0 -> 0
+    n = 0
+    loop {
+        ? n >= vfs_nodes -> 0
+        when n != i {
+            vfs_load_ct(n)
+            when vfs_live() {
+                vfs_copy(vfs_ct + 128, vfs_tmp, 128)
+                cut = vfs_prefix(vfs_tmp, vfs_old)
+                when cut > 0 {
+                    vfs_scopy(vfs_path, vfs_abs)
+                    k = cut
+                    p = 0
+                    loop {
+                        when peek(vfs_abs + p) == 0 { break }
+                        p = p + 1
+                    }
+                    loop {
+                        c = peek(vfs_tmp + k)
+                        poke(vfs_abs + p, c)
+                        p = p + 1
+                        when c == 0 { break }
+                        k = k + 1
+                        when p > 190 {
+                            poke(vfs_abs + 191, 0)
+                            break
+                        }
+                    }
+                    vfs_load_ct(n)
+                    vfs_copy(vfs_abs, vfs_ct + 128, 128)
+                    vfs_base(vfs_abs, vfs_name)
+                    vfs_copy(vfs_name, vfs_ct + 64, 64)
+                    vfs_save_ct(n)
+                }
+            }
+        }
+        n = n + 1
+    }
+    -> 0
+}
+
+fn vfs_chdir path {
+    i = vfs_find(path)
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    ? vfs_u32(12) != 2 -> 0 - 1
+    vfs_norm(path, vfs_cwd)
+    vfs_copy(vfs_cwd, 254208, 192)
+    -> 0
+}
+
+fn vfs_gc {
+    n = 0
+    i = 0
+    loop {
+        when i >= vfs_nodes { break }
+        vfs_load_ct(i)
+        when vfs_u32(0) == 1 {
+            when vfs_u32(16) == 2 {
+                own = vfs_u32(24)
+                when vfs_user == 0 {
+                    own = vfs_user
+                }
+                when own == vfs_user {
+                    when vfs_u32(12) != 2 { vfs_free_push(vfs_u32(52), vfs_u32(56)) }
+                    vfs_pu32(0, 0)
+                    vfs_pu32(16, 0)
+                    vfs_pu32(52, 0)
+                    vfs_pu32(56, 0)
+                    vfs_save_ct(i)
+                    n = n + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    vfs_free_merge()
+    vfs_save_super()
+    -> n
+}
+
+fn vfs_preserve path on {
+    i = vfs_find(path)
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    when on {
+        when vfs_u32(16) == 2 { vfs_pu32(16, 3) }
+        when vfs_u32(16) == 0 { vfs_pu32(16, 1) }
+    } otherwise {
+        when vfs_u32(16) == 3 { vfs_pu32(16, 2) }
+        when vfs_u32(16) == 1 { vfs_pu32(16, 0) }
+    }
+    vfs_save_ct(i)
+    -> 0
+}
+
+fn vfs_organize {
+    i = 0
+    loop {
+        ? i >= vfs_nodes -> 0
+        vfs_load_ct(i)
+        when vfs_live() {
+            when vfs_u32(12) != 2 {
+                own = vfs_u32(24)
+                when vfs_user == 0 { own = 0 }
+                when own == vfs_user {
+                    hits = vfs_u32(44)
+                    writes = vfs_u32(48)
+                    when writes > hits { hits = writes }
+                    imp = vfs_u32(40)
+                    when hits > imp { imp = hits }
+                    when imp > 1000 { imp = 1000 }
+                    vfs_pu32(40, imp)
+                    pool = place_pool(64, hits)
+                    when pool < 0 { pool = 0 }
+                    vfs_pu32(32, pool)
+                    medium = place_medium(hits, writes)
+                    vfs_pu32(36, medium)
+                    vfs_save_ct(i)
+                }
+            }
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn vfs_chmod path perm {
+    i = vfs_find(path)
+    ? i < 0 -> 0 - 1
+    vfs_load_ct(i)
+    vfs_pu32(20, perm - (perm / 512) * 512)
+    vfs_save_ct(i)
+    -> 0
+}
+
+fn vfs_fsck {
+    bad = 0
+    live_n = 0
+    vfs_journal_replay()
+    ? vfs_sec_rd(vfs_data, vfs_sec) != 0 -> 1
+    ? peek(vfs_sec) != 86 -> 1
+    when vfs_heap >= vfs_jbase { bad = bad + 1 }
+    i = 0
+    loop {
+        when i >= vfs_nodes { break }
+        vfs_load_ct(i)
+        when vfs_live() {
+            when peek(vfs_ct + 128) != 47 { bad = bad + 1 }
+            when vfs_u32(52) != 0 {
+                when vfs_u32(52) + vfs_u32(56) > vfs_jbase { bad = bad + 1 }
+            }
+            live_n = live_n + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        ? i >= vfs_nodes -> bad
+        vfs_load_ct(i)
+        when vfs_live() {
+            when i != 0 {
+                pid = vfs_u32(8)
+                found = 0
+                j = 0
+                loop {
+                    when j >= vfs_nodes { break }
+                    vfs_load_ct(j)
+                    when vfs_live() {
+                        when vfs_u32(4) == pid { found = 1 }
+                    }
+                    j = j + 1
+                }
+                when found == 0 { bad = bad + 1 }
+            }
+        }
+        i = i + 1
+    }
+    -> bad
+}
+
+fn vfs_done rc {
+    vfs_aux_leave()
+    vfs_save_nodes = 0
+    vfs_mnt_io = 0
+    syscall.hw(42, rc, 0)
+    -> 0
+}
+
+when vfs_boot() != 0 { vfs_done(0 - 1) }
+
+nr = peek64(253952)
+when nr == 2 { vfs_done(vfs_open(254016, peek64(253968))) }
+when nr == 0 { vfs_done(vfs_read(peek64(253968), peek64(253976), peek64(254008))) }
+when nr == 1 { vfs_done(vfs_write(peek64(253968), peek64(253976), peek64(254008))) }
+when nr == 4 { vfs_done(vfs_stat(254016)) }
+when nr == 8 { vfs_done(0) }
+when nr == 79 {
+    vfs_scopy(vfs_cwd, 262144)
+    vfs_done(0)
+}
+when nr == 80 { vfs_done(vfs_chdir(254016)) }
+when nr == 82 { vfs_done(vfs_rename(254016, 254208)) }
+when nr == 83 {
+    i = vfs_add(254016, 1)
+    when i < 0 { vfs_done(0 - 1) }
+    vfs_done(0)
+}
+when nr == 84 { vfs_done(vfs_rmdir(254016)) }
+when nr == 87 { vfs_done(vfs_unlink(254016)) }
+when nr == 88 { vfs_done(vfs_organize()) }
+when nr == 90 { vfs_done(vfs_gc()) }
+when nr == 92 { vfs_done(vfs_preserve(254016, peek64(253968))) }
+when nr == 97 { vfs_done(vfs_chmod(254016, peek64(253976))) }
+when nr == 217 { vfs_done(vfs_list(254016)) }
+when nr == 98 { vfs_done(vfs_fsck()) }
+when nr == 101 { vfs_done(vfs_mount()) }
+when nr == 99 {
+    i = vfs_find(254016)
+    when i < 0 { vfs_done(0 - 1) }
+    vfs_load_ct(i)
+    vfs_pu32(24, peek64(253960))
+    vfs_pu32(44, peek64(253960))
+    vfs_save_ct(i)
+    vfs_done(0)
+}
+vfs_done(0 - 1)

@@ -1,0 +1,392 @@
+# Val desktop settings. Visible buttons for wallpaper, glass, renderer, effects, and snap.
+
+use val/fs
+use val/user
+use val/gpu
+
+fn val_dset cmd a b {
+    when cmd == 1 {
+        poke32(desk_win + 120, 1)
+        poke32(desk_win + 124, 1)
+        poke32(desk_win + 156, 2)
+        poke32(desk_win + 176, 2)
+        poke32(desk_win + 180, 1)
+        vuser_home_of(syscall.hw(27, 0, 0), vfs_cwd)
+        poke(desk_win + 480, 100)
+        poke(desk_win + 481, 101)
+        poke(desk_win + 482, 115)
+        poke(desk_win + 483, 107)
+        poke(desk_win + 484, 46)
+        poke(desk_win + 485, 99)
+        poke(desk_win + 486, 102)
+        poke(desk_win + 487, 103)
+        poke(desk_win + 488, 0)
+        vfs_join(vfs_cwd, desk_win + 480, desk_win + 544)
+        n = vfs_get(desk_win + 544, desk_win + 480, 60)
+        when n > 0 {
+            i = 0
+            loop {
+                when i >= n { break }
+                when peek(desk_win + 480 + i) == 119 {
+                    when peek(desk_win + 480 + i + 5) >= 48 {
+                        poke32(desk_win + 120, peek(desk_win + 480 + i + 5) - 48)
+                    }
+                }
+                when peek(desk_win + 480 + i) == 103 {
+                    when peek(desk_win + 480 + i + 6) == 48 { poke32(desk_win + 124, 0) }
+                    when peek(desk_win + 480 + i + 6) == 49 { poke32(desk_win + 124, 1) }
+                }
+                when peek(desk_win + 480 + i) == 114 {
+                    when peek(desk_win + 480 + i + 1) == 101 {
+                        when peek(desk_win + 480 + i + 5) >= 48 {
+                            poke32(desk_win + 156, peek(desk_win + 480 + i + 5) - 48)
+                        }
+                    }
+                }
+                when peek(desk_win + 480 + i) == 102 {
+                    when peek(desk_win + 480 + i + 1) == 120 {
+                        when peek(desk_win + 480 + i + 3) >= 48 {
+                            poke32(desk_win + 176, peek(desk_win + 480 + i + 3) - 48)
+                        }
+                    }
+                }
+                when peek(desk_win + 480 + i) == 115 {
+                    when peek(desk_win + 480 + i + 1) == 110 {
+                        when peek(desk_win + 480 + i + 5) == 48 { poke32(desk_win + 180, 0) }
+                        when peek(desk_win + 480 + i + 5) == 49 { poke32(desk_win + 180, 1) }
+                    }
+                }
+                i = i + 1
+            }
+        }
+        when peek32(desk_win + 120) > 2 { poke32(desk_win + 120, 1) }
+        when peek32(desk_win + 156) > 2 { poke32(desk_win + 156, 2) }
+        when peek32(desk_win + 176) > 6 { poke32(desk_win + 176, 2) }
+        -> 0
+    }
+    when cmd == 2 {
+        sw = peek32(desk_win + 68)
+        sh = peek32(desk_win + 72)
+        when sw < 1 { sw = 1024 }
+        when sh < 1 { sh = 768 }
+        x = peek32(desk_win + 48)
+        y = peek32(desk_win + 52)
+        poke(desk_win + 600, 87)
+        poke(desk_win + 601, 65)
+        poke(desk_win + 602, 76)
+        poke(desk_win + 603, 76)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 12, y + 36, desk_win + 600, 16777215, 4, 0)
+        color = 2438686
+        when peek32(desk_win + 120) == 0 { color = 4210816 }
+        val_layer(3, x + 88, y + 32, 64, 22, color, 220)
+        poke(desk_win + 600, 70)
+        poke(desk_win + 601, 76)
+        poke(desk_win + 602, 65)
+        poke(desk_win + 603, 84)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 96, y + 36, desk_win + 600, 16777215, 4, 0)
+        color = 2438686
+        when peek32(desk_win + 120) == 1 { color = 4210816 }
+        val_layer(3, x + 160, y + 32, 64, 22, color, 220)
+        poke(desk_win + 600, 66)
+        poke(desk_win + 601, 65)
+        poke(desk_win + 602, 78)
+        poke(desk_win + 603, 68)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 168, y + 36, desk_win + 600, 16777215, 4, 0)
+        color = 2438686
+        when peek32(desk_win + 120) == 2 { color = 4210816 }
+        val_layer(3, x + 232, y + 32, 64, 22, color, 220)
+        poke(desk_win + 600, 70)
+        poke(desk_win + 601, 65)
+        poke(desk_win + 602, 84)
+        poke(desk_win + 603, 69)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 240, y + 36, desk_win + 600, 16777215, 4, 0)
+        poke(desk_win + 600, 71)
+        poke(desk_win + 601, 76)
+        poke(desk_win + 602, 65)
+        poke(desk_win + 603, 83)
+        poke(desk_win + 604, 83)
+        poke(desk_win + 605, 0)
+        val_layer(6, x + 12, y + 72, desk_win + 600, 16777215, 5, 0)
+        color = 2438686
+        when peek32(desk_win + 124) { color = 4210816 }
+        val_layer(3, x + 88, y + 68, 64, 22, color, 220)
+        poke(desk_win + 600, 79)
+        poke(desk_win + 601, 78)
+        poke(desk_win + 602, 0)
+        val_layer(6, x + 108, y + 72, desk_win + 600, 16777215, 2, 0)
+        color = 2438686
+        when peek32(desk_win + 124) == 0 { color = 4210816 }
+        val_layer(3, x + 160, y + 68, 64, 22, color, 220)
+        poke(desk_win + 600, 79)
+        poke(desk_win + 601, 70)
+        poke(desk_win + 602, 70)
+        poke(desk_win + 603, 0)
+        val_layer(6, x + 176, y + 72, desk_win + 600, 16777215, 3, 0)
+        poke(desk_win + 600, 82)
+        poke(desk_win + 601, 69)
+        poke(desk_win + 602, 78)
+        poke(desk_win + 603, 68)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 12, y + 108, desk_win + 600, 16777215, 4, 0)
+        color = 2438686
+        when peek32(desk_win + 156) == 0 { color = 4210816 }
+        val_layer(3, x + 88, y + 104, 64, 22, color, 220)
+        poke(desk_win + 600, 79)
+        poke(desk_win + 601, 70)
+        poke(desk_win + 602, 70)
+        poke(desk_win + 603, 0)
+        val_layer(6, x + 104, y + 108, desk_win + 600, 16777215, 3, 0)
+        color = 2438686
+        when peek32(desk_win + 156) == 1 { color = 4210816 }
+        val_layer(3, x + 160, y + 104, 72, 22, color, 220)
+        poke(desk_win + 600, 77)
+        poke(desk_win + 601, 69)
+        poke(desk_win + 602, 83)
+        poke(desk_win + 603, 72)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 172, y + 108, desk_win + 600, 16777215, 4, 0)
+        color = 2438686
+        when peek32(desk_win + 156) == 2 { color = 4210816 }
+        val_layer(3, x + 240, y + 104, 64, 22, color, 220)
+        poke(desk_win + 600, 70)
+        poke(desk_win + 601, 88)
+        poke(desk_win + 602, 0)
+        val_layer(6, x + 260, y + 108, desk_win + 600, 16777215, 2, 0)
+        poke(desk_win + 600, 69)
+        poke(desk_win + 601, 70)
+        poke(desk_win + 602, 70)
+        poke(desk_win + 603, 0)
+        val_layer(6, x + 12, y + 144, desk_win + 600, 16777215, 3, 0)
+        val_layer(3, x + 88, y + 140, 28, 22, 4210816, 220)
+        poke(desk_win + 600, 60)
+        poke(desk_win + 601, 0)
+        val_layer(6, x + 96, y + 144, desk_win + 600, 16777215, 1, 0)
+        val_layer(3, x + 124, y + 140, 120, 22, 1714750, 200)
+        when peek32(desk_win + 176) == 0 {
+            poke(desk_win + 600, 78)
+            poke(desk_win + 601, 79)
+            poke(desk_win + 602, 78)
+            poke(desk_win + 603, 69)
+            poke(desk_win + 604, 0)
+        }
+        when peek32(desk_win + 176) == 1 {
+            poke(desk_win + 600, 70)
+            poke(desk_win + 601, 79)
+            poke(desk_win + 602, 71)
+            poke(desk_win + 603, 0)
+        }
+        when peek32(desk_win + 176) == 2 {
+            poke(desk_win + 600, 76)
+            poke(desk_win + 601, 73)
+            poke(desk_win + 602, 71)
+            poke(desk_win + 603, 72)
+            poke(desk_win + 604, 84)
+            poke(desk_win + 605, 0)
+        }
+        when peek32(desk_win + 176) == 3 {
+            poke(desk_win + 600, 80)
+            poke(desk_win + 601, 65)
+            poke(desk_win + 602, 82)
+            poke(desk_win + 603, 84)
+            poke(desk_win + 604, 0)
+        }
+        when peek32(desk_win + 176) == 4 {
+            poke(desk_win + 600, 83)
+            poke(desk_win + 601, 67)
+            poke(desk_win + 602, 65)
+            poke(desk_win + 603, 78)
+            poke(desk_win + 604, 0)
+        }
+        when peek32(desk_win + 176) == 5 {
+            poke(desk_win + 600, 71)
+            poke(desk_win + 601, 76)
+            poke(desk_win + 602, 79)
+            poke(desk_win + 603, 87)
+            poke(desk_win + 604, 0)
+        }
+        when peek32(desk_win + 176) == 6 {
+            poke(desk_win + 600, 70)
+            poke(desk_win + 601, 65)
+            poke(desk_win + 602, 68)
+            poke(desk_win + 603, 69)
+            poke(desk_win + 604, 0)
+        }
+        val_layer(6, x + 136, y + 144, desk_win + 600, 16777215, 5, 0)
+        val_layer(3, x + 252, y + 140, 28, 22, 4210816, 220)
+        poke(desk_win + 600, 62)
+        poke(desk_win + 601, 0)
+        val_layer(6, x + 260, y + 144, desk_win + 600, 16777215, 1, 0)
+        poke(desk_win + 600, 83)
+        poke(desk_win + 601, 78)
+        poke(desk_win + 602, 65)
+        poke(desk_win + 603, 80)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 12, y + 180, desk_win + 600, 16777215, 4, 0)
+        color = 2438686
+        when peek32(desk_win + 180) { color = 4210816 }
+        val_layer(3, x + 88, y + 176, 64, 22, color, 220)
+        poke(desk_win + 600, 79)
+        poke(desk_win + 601, 78)
+        poke(desk_win + 602, 0)
+        val_layer(6, x + 108, y + 180, desk_win + 600, 16777215, 2, 0)
+        color = 2438686
+        when peek32(desk_win + 180) == 0 { color = 4210816 }
+        val_layer(3, x + 160, y + 176, 64, 22, color, 220)
+        poke(desk_win + 600, 79)
+        poke(desk_win + 601, 70)
+        poke(desk_win + 602, 70)
+        poke(desk_win + 603, 0)
+        val_layer(6, x + 176, y + 180, desk_win + 600, 16777215, 3, 0)
+        val_layer(3, x + 88, y + 216, 96, 26, 4210816, 230)
+        poke(desk_win + 600, 83)
+        poke(desk_win + 601, 65)
+        poke(desk_win + 602, 86)
+        poke(desk_win + 603, 69)
+        poke(desk_win + 604, 0)
+        val_layer(6, x + 112, y + 222, desk_win + 600, 16777215, 4, 0)
+        -> 0
+    }
+    when cmd == 3 {
+        when a == 119 {
+            poke32(desk_win + 120, peek32(desk_win + 120) + 1)
+            when peek32(desk_win + 120) > 2 { poke32(desk_win + 120, 0) }
+        }
+        when a == 103 {
+            when peek32(desk_win + 124) { poke32(desk_win + 124, 0) }
+            otherwise { poke32(desk_win + 124, 1) }
+        }
+        when a == 114 {
+            poke32(desk_win + 156, peek32(desk_win + 156) + 1)
+            when peek32(desk_win + 156) > 2 { poke32(desk_win + 156, 0) }
+        }
+        when a == 101 {
+            poke32(desk_win + 176, peek32(desk_win + 176) + 1)
+            when peek32(desk_win + 176) > 6 { poke32(desk_win + 176, 0) }
+        }
+        when a == 110 {
+            when peek32(desk_win + 180) { poke32(desk_win + 180, 0) }
+            otherwise { poke32(desk_win + 180, 1) }
+        }
+        when a == 10 { val_dset(5, 0, 0) }
+        -> 0
+    }
+    when cmd == 4 {
+        x = peek32(desk_win + 48)
+        y = peek32(desk_win + 52)
+        when a >= x + 88 {
+            when b >= y + 32 {
+                when b < y + 54 {
+                    when a < x + 152 { poke32(desk_win + 120, 0) }
+                    when a >= x + 160 {
+                        when a < x + 224 { poke32(desk_win + 120, 1) }
+                    }
+                    when a >= x + 232 {
+                        when a < x + 296 { poke32(desk_win + 120, 2) }
+                    }
+                }
+            }
+            when b >= y + 68 {
+                when b < y + 90 {
+                    when a < x + 152 { poke32(desk_win + 124, 1) }
+                    when a >= x + 160 {
+                        when a < x + 224 { poke32(desk_win + 124, 0) }
+                    }
+                }
+            }
+            when b >= y + 104 {
+                when b < y + 126 {
+                    when a < x + 152 { poke32(desk_win + 156, 0) }
+                    when a >= x + 160 {
+                        when a < x + 232 { poke32(desk_win + 156, 1) }
+                    }
+                    when a >= x + 240 {
+                        when a < x + 304 { poke32(desk_win + 156, 2) }
+                    }
+                }
+            }
+            when b >= y + 140 {
+                when b < y + 162 {
+                    when a < x + 116 {
+                        poke32(desk_win + 176, peek32(desk_win + 176) + 6)
+                        when peek32(desk_win + 176) > 6 { poke32(desk_win + 176, peek32(desk_win + 176) - 7) }
+                    }
+                    when a >= x + 252 {
+                        when a < x + 280 {
+                            poke32(desk_win + 176, peek32(desk_win + 176) + 1)
+                            when peek32(desk_win + 176) > 6 { poke32(desk_win + 176, 0) }
+                        }
+                    }
+                }
+            }
+            when b >= y + 176 {
+                when b < y + 198 {
+                    when a < x + 152 { poke32(desk_win + 180, 1) }
+                    when a >= x + 160 {
+                        when a < x + 224 { poke32(desk_win + 180, 0) }
+                    }
+                }
+            }
+            when b >= y + 216 {
+                when b < y + 242 {
+                    when a < x + 184 { val_dset(5, 0, 0) }
+                }
+            }
+        }
+        -> 0
+    }
+    when cmd == 5 {
+        vuser_home_of(syscall.hw(27, 0, 0), vfs_cwd)
+        poke(desk_win + 480, 100)
+        poke(desk_win + 481, 101)
+        poke(desk_win + 482, 115)
+        poke(desk_win + 483, 107)
+        poke(desk_win + 484, 46)
+        poke(desk_win + 485, 99)
+        poke(desk_win + 486, 102)
+        poke(desk_win + 487, 103)
+        poke(desk_win + 488, 0)
+        vfs_join(vfs_cwd, desk_win + 480, desk_win + 544)
+        poke(desk_win + 480, 119)
+        poke(desk_win + 481, 97)
+        poke(desk_win + 482, 108)
+        poke(desk_win + 483, 108)
+        poke(desk_win + 484, 32)
+        poke(desk_win + 485, 48 + peek32(desk_win + 120))
+        poke(desk_win + 486, 10)
+        poke(desk_win + 487, 103)
+        poke(desk_win + 488, 108)
+        poke(desk_win + 489, 97)
+        poke(desk_win + 490, 115)
+        poke(desk_win + 491, 115)
+        poke(desk_win + 492, 32)
+        poke(desk_win + 493, 48 + peek32(desk_win + 124))
+        poke(desk_win + 494, 10)
+        poke(desk_win + 495, 114)
+        poke(desk_win + 496, 101)
+        poke(desk_win + 497, 110)
+        poke(desk_win + 498, 100)
+        poke(desk_win + 499, 32)
+        poke(desk_win + 500, 48 + peek32(desk_win + 156))
+        poke(desk_win + 501, 10)
+        poke(desk_win + 502, 102)
+        poke(desk_win + 503, 120)
+        poke(desk_win + 504, 32)
+        poke(desk_win + 505, 48 + peek32(desk_win + 176))
+        poke(desk_win + 506, 10)
+        poke(desk_win + 507, 115)
+        poke(desk_win + 508, 110)
+        poke(desk_win + 509, 97)
+        poke(desk_win + 510, 112)
+        poke(desk_win + 511, 32)
+        poke(desk_win + 512, 48 + peek32(desk_win + 180))
+        poke(desk_win + 513, 10)
+        poke(desk_win + 514, 0)
+        vfs_put(desk_win + 544, desk_win + 480, 34)
+        -> 0
+    }
+    -> 0
+}

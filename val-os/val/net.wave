@@ -1,6 +1,9 @@
 # e1000, Ethernet, ARP, IPv4, ICMP, DHCP, UDP, TCP, DNS. Written in Wave.
+# Inbound waits answer ARP before TCP.
 
 use val/hw
+use val/dev
+use val/wifi
 
 buf net_frame 0x0800
 buf net_pkt 0x0800
@@ -8,7 +11,7 @@ buf net_pay 512
 buf net_mac 8
 buf net_gwmac 8
 buf net_bcast 8
-buf net_st 64
+buf net_st 320
 
 fn net_nic { -> peek64(net_st) }
 fn net_set_nic v { poke64(net_st, v) }
@@ -29,15 +32,20 @@ fn net_set_ipid v { poke32(net_st + 32, v) }
 fn net_ok { -> peek32(net_st + 36) }
 fn net_set_ok v { poke32(net_st + 36, v) }
 
-net_set_nic(0)
-net_set_ip(0)
-net_set_gw(0)
-net_set_mask(0)
-net_set_rx(0)
-net_set_tx(0)
-net_set_gw_ok(0)
-net_set_ipid(1)
-net_set_ok(0)
+when peek32(net_st + 40) != 1313821745 {
+    net_set_nic(0)
+    net_set_ip(0)
+    net_set_gw(0)
+    net_set_mask(0)
+    net_set_rx(0)
+    net_set_tx(0)
+    net_set_gw_ok(0)
+    net_set_ipid(1)
+    net_set_ok(0)
+    poke32(net_st + 40, 1313821745)
+    poke64(net_st + 48, 0x1220000)
+}
+when peek64(net_st + 48) == 0 { poke64(net_st + 48, 0x1220000) }
 
 fn net_put16 b off v {
     b[off] = v - (v / 256) * 256
@@ -98,34 +106,316 @@ fn net_copy dst src n {
     }
 }
 
-fn net_find {
-    bus = 0
+fn net_nics { -> peek32(net_st + 44) }
+fn net_set_nics v { poke32(net_st + 44, v) }
+fn net_qbase { -> peek64(net_st + 48) }
+fn net_set_qbase v { poke64(net_st + 48, v) }
+
+fn net_xn_n { -> peek32(net_st + 56) }
+fn net_set_xn_n v { poke32(net_st + 56, v) }
+fn net_xbar i { -> peek64(net_st + 64 + i * 32) }
+fn net_xbase i { -> peek64(net_st + 72 + i * 32) }
+fn net_xrx i { -> peek32(net_st + 80 + i * 32) }
+fn net_xtx i { -> peek32(net_st + 84 + i * 32) }
+fn net_xip i { -> peek32(net_st + 88 + i * 32) }
+fn net_xset_rx i v { poke32(net_st + 80 + i * 32, v) }
+fn net_xset_tx i v { poke32(net_st + 84 + i * 32, v) }
+fn net_xset_ip i v { poke32(net_st + 88 + i * 32, v) }
+
+fn net_arm nic base {
+    ? nic == 0 -> 0 - 1
+    hw_w32(nic, hw_or(hw_r32(nic), 0x04000000))
+    hw_wait_ms(nic, 0x04000000, 0, 200)
+    hw_w32(nic, hw_or(hw_r32(nic), 96))
+    hw_w32(nic + 208, 0)
+    ral = hw_r32(nic + 0x5400)
+    rah = hw_r32(nic + 0x5404)
+    hw_w32(nic + 0x5400, ral)
+    hw_w32(nic + 0x5404, hw_or(hw_and(rah, 65535), 0x80000000))
+    hw_zero(base, 128)
+    hw_zero(base + 0x1000, 128)
+    i = 0
     loop {
-        when bus >= 8 { -> 0 - 1 }
-        slot = 0
-        loop {
-            when slot >= 32 { break }
-            id = hw_pci_read(bus, slot, 0, 0)
-            when hw_and(id, 65535) != 65535 {
-                cls = hw_pci_read(bus, slot, 0, 8)
-                when hw_shr(cls, 24) == 2 {
-                    when hw_and(id, 65535) == 0x8086 {
-                        hw_pci_enable(bus, slot, 0)
-                        net_set_nic(hw_bar(bus, slot, 0, 16))
-                        when net_nic() != 0 { -> 0 }
+        when i >= 8 { break }
+        hw_w64(base + i * 16, base + 0x2000 + i * 0x0800)
+        i = i + 1
+    }
+    hw_w32(nic + 0x2800, base)
+    hw_w32(nic + 0x2804, 0)
+    hw_w32(nic + 0x2808, 128)
+    hw_w32(nic + 0x2810, 0)
+    hw_w32(nic + 0x2818, 7)
+    hw_w32(nic + 256, 0x0400801E)
+    hw_w32(nic + 0x3800, base + 0x1000)
+    hw_w32(nic + 0x3804, 0)
+    hw_w32(nic + 0x3808, 128)
+    hw_w32(nic + 0x3810, 0)
+    hw_w32(nic + 0x3818, 0)
+    hw_w32(nic + 1024, 0x0004010A)
+    -> 0
+}
+
+fn net_bind_rest primary {
+    extra = 0
+    net_set_xn_n(0)
+    i = 0
+    loop {
+        ? i >= dev_count() -> extra
+        rec = dev_rec(i)
+        when peek32(rec + 16) == 5 {
+            ids = peek32(rec + 4)
+            vendor = ids - (ids / 65536) * 65536
+            device = ids / 65536
+            when vendor == 32902 {
+                when device == 4110 {
+                    loc = peek32(rec)
+                    bus = loc / 65536
+                    slot = (loc - bus * 65536) / 256
+                    func = loc - bus * 65536 - slot * 256
+                    hw_pci_enable(bus, slot, func)
+                    bar = hw_bar(bus, slot, func, 16)
+                    when bar != 0 {
+                        when bar != primary {
+                            when extra < 7 {
+                                base = 0x1250000 + extra * 0x10000
+                                when net_arm(bar, base) == 0 {
+                                    poke64(net_st + 64 + extra * 32, bar)
+                                    poke64(net_st + 72 + extra * 32, base)
+                                    net_xset_rx(extra, 0)
+                                    net_xset_tx(extra, 0)
+                                    net_xset_ip(extra, 0)
+                                    extra = extra + 1
+                                    net_set_xn_n(extra)
+                                }
+                            }
+                        }
                     }
                 }
             }
-            slot = slot + 1
         }
-        bus = bus + 1
+        i = i + 1
+    }
+    -> extra
+}
+
+fn net_kind { -> peek32(net_st + 304) }
+fn net_set_kind v { poke32(net_st + 304, v) }
+fn net_rio { -> peek32(net_st + 308) }
+fn net_set_rio v { poke32(net_st + 308, v) }
+fn net_roff { -> peek32(net_st + 312) }
+fn net_set_roff v { poke32(net_st + 312, v) }
+
+fn net_rtl_init {
+    io = net_rio()
+    ? io == 0 -> 0 - 1
+    hw_outb(io + 82, 0)
+    hw_outb(io + 55, 16)
+    start = bridge.ticks()
+    loop {
+        when hw_and(hw_inb(io + 55), 16) == 0 { break }
+        ? bridge.ticks() >= start + 200 -> 0 - 1
+    }
+    i = 0
+    loop {
+        when i >= 6 { break }
+        net_mac[i] = hw_inb(io + i)
+        i = i + 1
+    }
+    hw_zero(0x1230000, 12288)
+    hw_outl(io + 48, 0x1230000)
+    hw_outw(io + 60, 0)
+    hw_outl(io + 68, 143)
+    hw_outb(io + 55, 12)
+    net_set_roff(0)
+    net_set_rx(0)
+    net_set_tx(0)
+    -> 0
+}
+
+fn net_rtl_send len {
+    io = net_rio()
+    slot = net_tx()
+    txb = 0x1234000 + slot * 2048
+    hw_to(txb, net_frame, len)
+    hw_outl(io + 32 + slot * 4, txb)
+    hw_outl(io + 16 + slot * 4, len)
+    start = bridge.ticks()
+    loop {
+        st = hw_inl(io + 16 + slot * 4)
+        when hw_bit(st, 15) == 1 { break }
+        ? hw_bit(st, 14) == 1 -> 0 - 1
+        ? bridge.ticks() >= start + 200 -> 0 - 1
+    }
+    net_set_tx(slot + 1)
+    when net_tx() >= 4 { net_set_tx(0) }
+    -> 0
+}
+
+fn net_rtl_recv {
+    io = net_rio()
+    ? hw_bit(hw_inb(io + 55), 0) == 1 -> 0
+    off = net_roff()
+    head = 0x1230000 + off
+    status = hw_r8(head) + hw_r8(head + 1) * 256
+    len = hw_r8(head + 2) + hw_r8(head + 3) * 256
+    ? hw_bit(status, 0) == 0 -> 0
+    ? len < 4 -> 0
+    n = len - 4
+    when n > 1514 { n = 1514 }
+    hw_from(head + 4, net_frame, n)
+    off = off + len + 4
+    off = off + 3
+    off = off - (off - (off / 4) * 4)
+    when off >= 8192 { off = off - 8192 }
+    net_set_roff(off)
+    capr = off - 16
+    when capr < 0 { capr = capr + 65536 }
+    hw_outw(io + 56, capr)
+    -> n
+}
+
+fn net_find {
+    net_set_kind(0)
+    i = 0
+    loop {
+        when i >= dev_count() { break }
+        rec = dev_rec(i)
+        when peek32(rec + 16) == 5 {
+            ids = peek32(rec + 4)
+            vendor = ids - (ids / 65536) * 65536
+            when vendor == 32902 {
+                loc = peek32(rec)
+                bus = loc / 65536
+                slot = (loc - bus * 65536) / 256
+                func = loc - bus * 65536 - slot * 256
+                hw_pci_enable(bus, slot, func)
+                net_set_nic(hw_bar(bus, slot, func, 16))
+                when net_nic() != 0 {
+                    net_set_kind(1)
+                    -> 0
+                }
+            }
+        }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        ? i >= dev_count() -> 0 - 1
+        rec = dev_rec(i)
+        ids = peek32(rec + 4)
+        vendor = ids - (ids / 65536) * 65536
+        device = ids / 65536
+        when vendor == 4332 {
+            when device == 33081 {
+                loc = peek32(rec)
+                bus = loc / 65536
+                slot = (loc - bus * 65536) / 256
+                func = loc - bus * 65536 - slot * 256
+                hw_pci_enable(bus, slot, func)
+                io = hw_iobar(bus, slot, func, 16)
+                when io != 0 {
+                    net_set_rio(io)
+                    net_set_nic(io)
+                    net_set_kind(2)
+                    poke32(rec + 12, io)
+                    -> 0
+                }
+            }
+        }
+        i = i + 1
     }
     -> 0 - 1
 }
 
+fn net_inv_nics {
+    n = 0
+    i = 0
+    loop {
+        ? i >= dev_count() -> n
+        cls = peek32(dev_rec(i) + 8)
+        when cls / 16777216 == 2 { n = n + 1 }
+        i = i + 1
+    }
+    -> n
+}
+
+fn net_wifi_send len {
+    ? len < 14 -> 0 - 1
+    i = 0
+    loop {
+        when i >= 24 { break }
+        wifi_fr[i] = 0
+        i = i + 1
+    }
+    wifi_fr[0] = 8
+    wifi_fr[1] = 1
+    i = 0
+    loop {
+        when i >= 6 { break }
+        wifi_fr[4 + i] = peek(0x1275028 + i)
+        wifi_fr[10 + i] = net_frame[6 + i]
+        wifi_fr[16 + i] = net_frame[i]
+        i = i + 1
+    }
+    wifi_fr[24] = 170
+    wifi_fr[25] = 170
+    wifi_fr[26] = 3
+    wifi_fr[27] = 0
+    wifi_fr[28] = 0
+    wifi_fr[29] = 0
+    wifi_fr[30] = net_frame[12]
+    wifi_fr[31] = net_frame[13]
+    i = 14
+    loop {
+        when i >= len { break }
+        wifi_fr[18 + i] = net_frame[i]
+        i = i + 1
+    }
+    -> wifi_tx(len + 18)
+}
+
+fn net_wifi_recv {
+    tries = 0
+    loop {
+        ? tries >= 8 -> 0
+        n = wifi_rx()
+        when n >= 32 {
+            when wifi_fr[0] == 8 {
+                when hw_bit(wifi_fr[1], 1) == 1 {
+                    when wifi_fr[24] == 170 {
+                        when wifi_fr[25] == 170 {
+                            i = 0
+                            loop {
+                                when i >= 6 { break }
+                                net_frame[i] = wifi_fr[4 + i]
+                                net_frame[6 + i] = wifi_fr[16 + i]
+                                i = i + 1
+                            }
+                            net_frame[12] = wifi_fr[30]
+                            net_frame[13] = wifi_fr[31]
+                            i = 32
+                            loop {
+                                ? i >= n -> n - 18
+                                net_frame[i - 18] = wifi_fr[i]
+                                i = i + 1
+                            }
+                            -> n - 18
+                        }
+                    }
+                }
+            }
+        }
+        ? n == 0 -> 0
+        tries = tries + 1
+    }
+    -> 0
+}
+
 fn net_send len {
-    desc = 0x1221000 + net_tx() * 16
-    txb = 0x1224000 + net_tx() * 0x0800
+    ? net_kind() == 2 -> net_rtl_send(len)
+    ? net_kind() == 3 -> net_wifi_send(len)
+    desc = net_qbase() + 0x1000 + net_tx() * 16
+    txb = net_qbase() + 0x4000 + net_tx() * 0x0800
     hw_to(txb, net_frame, len)
     hw_zero(desc, 16)
     hw_w64(desc, txb)
@@ -136,23 +426,32 @@ fn net_send len {
     hw_w32(net_nic() + 0x3818, net_tx())
     start = bridge.ticks()
     loop {
-        when hw_bit(hw_r8(desc + 12), 0) == 1 { -> 0 }
-        when bridge.ticks() >= start + 200 { -> 0 - 1 }
+        ? hw_bit(hw_r8(desc + 12), 0) == 1 -> 0
+        ? bridge.ticks() >= start + 200 -> 0 - 1
     }
     -> 0 - 1
 }
 
-fn net_recv {
-    desc = 0x1220000 + net_rx() * 16
-    when hw_bit(hw_r8(desc + 12), 0) == 0 { -> 0 }
+fn net_recv_here {
+    ? net_kind() == 2 -> net_rtl_recv()
+    ? net_kind() == 3 -> net_wifi_recv()
+    desc = net_qbase() + net_rx() * 16
+    ? hw_bit(hw_r8(desc + 12), 0) == 0 -> 0
     n = hw_r8(desc + 8) + hw_r8(desc + 9) * 256
     when n > 1514 { n = 1514 }
-    hw_from(0x1222000 + net_rx() * 0x0800, net_frame, n)
+    hw_from(net_qbase() + 0x2000 + net_rx() * 0x0800, net_frame, n)
     hw_w8(desc + 12, 0)
     hw_w32(net_nic() + 0x2818, net_rx())
     net_set_rx(net_rx() + 1)
     when net_rx() >= 8 { net_set_rx(0) }
     -> n
+}
+
+fn net_recv {
+    n = net_recv_here()
+    ? n != 0 -> n
+    when net_qbase() == 0x1220000 { net_extra_service() }
+    -> 0
 }
 
 fn net_eth dst type n {
@@ -175,7 +474,7 @@ fn net_eth dst type n {
 }
 
 fn net_arp_learn n {
-    when n < 28 { -> 0 }
+    ? n < 28 -> 0
     op = net_get16be(net_pay, 6)
     sip = net_ip4(net_pay, 14)
     tip = net_ip4(net_pay, 24)
@@ -238,7 +537,7 @@ fn net_arp_req ip {
 }
 
 fn net_ip_send dst proto n {
-    when net_gw_ok() == 0 { -> 0 - 1 }
+    ? net_gw_ok() == 0 -> 0 - 1
     net_zero(net_pkt, 20)
     net_pkt[0] = 69
     net_put16be(net_pkt, 2, 20 + n)
@@ -267,7 +566,7 @@ fn net_ip_send dst proto n {
 
 fn net_poll {
     n = net_recv()
-    when n < 14 { -> 0 }
+    ? n < 14 -> 0
     when net_frame[12] == 8 {
         when net_frame[13] == 6 {
             i = 0
@@ -277,6 +576,24 @@ fn net_poll {
                 i = i + 1
             }
             net_arp_learn(n - 14)
+        }
+    }
+    -> n
+}
+
+fn net_pull {
+    n = net_recv()
+    ? n < 14 -> 0
+    when net_frame[12] == 8 {
+        when net_frame[13] == 6 {
+            i = 0
+            loop {
+                when i >= n - 14 { break }
+                net_pay[i] = net_frame[14 + i]
+                i = i + 1
+            }
+            net_arp_learn(n - 14)
+            -> 0
         }
     }
     -> n
@@ -321,15 +638,15 @@ fn net_dhcp_send n {
 fn net_dhcp_type n {
     i = 282
     loop {
-        when i >= n { -> 0 }
-        when net_frame[i] == 255 { -> 0 }
+        ? i >= n -> 0
+        ? net_frame[i] == 255 -> 0
         op = net_frame[i]
         when op == 0 {
             i = i + 1
         } otherwise {
             ln = net_frame[i + 1]
             when op == 53 {
-                when ln >= 1 { -> net_frame[i + 2] }
+                ? ln >= 1 -> net_frame[i + 2]
             }
             i = i + 2 + ln
         }
@@ -465,19 +782,39 @@ fn net_dhcp {
             }
         }
     }
-    net_set_ip(0x0A00020F)
-    net_set_gw(0x0A000202)
-    net_set_mask(0xFFFFFF00)
-    -> 0
+    net_set_ip(0)
+    net_set_gw(0)
+    net_set_mask(0)
+    -> 0 - 1
 }
 
 fn val_net_init {
-    when hw_bare() == 0 { -> 0 - 1 }
+    ? hw_bare() == 0 -> 0 - 1
+    ? net_ok() -> 0
     net_set_ok(0)
     net_set_ip(0)
     net_set_gw(0)
     net_set_gw_ok(0)
-    when net_find() != 0 { -> 0 - 1 }
+    ? net_find() != 0 -> 0 - 1
+    net_set_nics(net_inv_nics())
+    when net_kind() == 2 {
+        ? net_rtl_init() != 0 -> 0 - 1
+        poke32(12368, 1)
+        hw_delay(200)
+        net_dhcp()
+        net_arp_req(net_gw())
+        start = bridge.ticks()
+        loop {
+            when net_gw_ok() == 1 { break }
+            when bridge.ticks() >= start + 1000 { break }
+            net_poll()
+        }
+        ? net_ip() == 0 -> 0 - 1
+        net_set_ok(1)
+        -> 0
+    }
+    net_set_qbase(0x1220000)
+    net_bind_rest(net_nic())
     hw_w32(net_nic(), hw_or(hw_r32(net_nic()), 0x04000000))
     hw_wait_ms(net_nic(), 0x04000000, 0, 200)
     hw_w32(net_nic(), hw_or(hw_r32(net_nic()), 96))
@@ -514,6 +851,8 @@ fn val_net_init {
     hw_w32(net_nic() + 1024, 0x0004010A)
     net_set_rx(0)
     net_set_tx(0)
+    when hw_and(hw_r32(net_nic() + 8), 2) == 2 { poke32(12368, 1) }
+    otherwise { poke32(12368, 0) }
     hw_delay(1100)
     net_dhcp()
     net_arp_req(net_gw())
@@ -523,9 +862,225 @@ fn val_net_init {
         when bridge.ticks() >= start + 1000 { break }
         net_poll()
     }
-    when net_ip() == 0 { -> 0 - 1 }
+    ? net_ip() == 0 -> 0 - 1
     net_set_ok(1)
+    net_extra_join()
     -> 0
+}
+
+fn net_mac_read nic {
+    ral = hw_r32(nic + 0x5400)
+    rah = hw_r32(nic + 0x5404)
+    net_mac[0] = ral - (ral / 256) * 256
+    net_mac[1] = (ral / 256) - (ral / 65536) * 256
+    net_mac[2] = (ral / 65536) - (ral / 16777216) * 256
+    net_mac[3] = ral / 16777216
+    net_mac[4] = rah - (rah / 256) * 256
+    net_mac[5] = (rah / 256) - (rah / 65536) * 256
+    -> 0
+}
+
+fn net_extra_join {
+    ? net_xn_n() == 0 -> 0
+    snic = net_nic()
+    sq = net_qbase()
+    sip = net_ip()
+    sgw = net_gw()
+    smask = net_mask()
+    srx = net_rx()
+    stx = net_tx()
+    sgwok = net_gw_ok()
+    i = 0
+    loop {
+        when i >= 6 { break }
+        poke(net_st + 288 + i, net_mac[i])
+        poke(net_st + 296 + i, net_gwmac[i])
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= net_xn_n() { break }
+        net_set_nic(net_xbar(i))
+        net_set_qbase(net_xbase(i))
+        net_set_rx(net_xrx(i))
+        net_set_tx(net_xtx(i))
+        net_mac_read(net_nic())
+        net_set_ip(0)
+        net_set_gw(0)
+        net_set_gw_ok(0)
+        net_dhcp()
+        net_xset_ip(i, net_ip())
+        net_xset_rx(i, net_rx())
+        net_xset_tx(i, net_tx())
+        i = i + 1
+    }
+    net_set_nic(snic)
+    net_set_qbase(sq)
+    net_set_ip(sip)
+    net_set_gw(sgw)
+    net_set_mask(smask)
+    net_set_rx(srx)
+    net_set_tx(stx)
+    net_set_gw_ok(sgwok)
+    i = 0
+    loop {
+        when i >= 6 { break }
+        net_mac[i] = peek(net_st + 288 + i)
+        net_gwmac[i] = peek(net_st + 296 + i)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn net_extra_service {
+    ? net_xn_n() == 0 -> 0
+    snic = net_nic()
+    sq = net_qbase()
+    sip = net_ip()
+    sgw = net_gw()
+    sgwok = net_gw_ok()
+    srx = net_rx()
+    stx = net_tx()
+    i = 0
+    loop {
+        when i >= 6 { break }
+        poke(net_st + 288 + i, net_mac[i])
+        poke(net_st + 296 + i, net_gwmac[i])
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= net_xn_n() { break }
+        when net_xip(i) != 0 {
+            net_set_nic(net_xbar(i))
+            net_set_qbase(net_xbase(i))
+            net_set_rx(net_xrx(i))
+            net_set_tx(net_xtx(i))
+            net_mac_read(net_nic())
+            net_set_ip(net_xip(i))
+            n = net_recv_here()
+            when n >= 42 {
+                when net_frame[12] == 8 {
+                    when net_frame[13] == 6 {
+                        k = 0
+                        loop {
+                            when k >= n - 14 { break }
+                            net_pay[k] = net_frame[14 + k]
+                            k = k + 1
+                        }
+                        net_arp_learn(n - 14)
+                    }
+                }
+            }
+            net_xset_rx(i, net_rx())
+            net_xset_tx(i, net_tx())
+        }
+        i = i + 1
+    }
+    net_set_nic(snic)
+    net_set_qbase(sq)
+    net_set_ip(sip)
+    net_set_gw(sgw)
+    net_set_gw_ok(sgwok)
+    net_set_rx(srx)
+    net_set_tx(stx)
+    i = 0
+    loop {
+        when i >= 6 { break }
+        net_mac[i] = peek(net_st + 288 + i)
+        net_gwmac[i] = peek(net_st + 296 + i)
+        i = i + 1
+    }
+    -> 0
+}
+
+buf net_hold 64
+
+fn net_hold_save {
+    poke64(net_hold + 8, net_nic())
+    poke64(net_hold + 16, net_qbase())
+    poke32(net_hold + 24, net_ip())
+    poke32(net_hold + 28, net_gw())
+    poke32(net_hold + 32, net_mask())
+    poke32(net_hold + 36, net_rx())
+    poke32(net_hold + 40, net_tx())
+    poke32(net_hold + 44, net_gw_ok())
+    i = 0
+    loop {
+        when i >= 6 { break }
+        poke(net_hold + 48 + i, net_mac[i])
+        poke(net_hold + 56 + i, net_gwmac[i])
+        i = i + 1
+    }
+    -> 0
+}
+
+fn net_hold_load {
+    net_set_nic(peek64(net_hold + 8))
+    net_set_qbase(peek64(net_hold + 16))
+    net_set_ip(peek32(net_hold + 24))
+    net_set_gw(peek32(net_hold + 28))
+    net_set_mask(peek32(net_hold + 32))
+    net_set_rx(peek32(net_hold + 36))
+    net_set_tx(peek32(net_hold + 40))
+    net_set_gw_ok(peek32(net_hold + 44))
+    i = 0
+    loop {
+        when i >= 6 { break }
+        net_mac[i] = peek(net_hold + 48 + i)
+        net_gwmac[i] = peek(net_hold + 56 + i)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn net_use n {
+    ? val_net_init() != 0 -> 0 - 1
+    when n == 0 {
+        when peek32(net_hold) != 0 { net_hold_load() }
+        poke32(net_hold, 0)
+        -> net_ip()
+    }
+    ? n < 1 -> net_ip()
+    ? n > net_xn_n() -> net_ip()
+    when peek32(net_hold) == 0 { net_hold_save() }
+    poke32(net_hold, n)
+    i = n - 1
+    net_set_nic(net_xbar(i))
+    net_set_qbase(net_xbase(i))
+    net_set_rx(net_xrx(i))
+    net_set_tx(net_xtx(i))
+    net_mac_read(net_nic())
+    net_set_ip(net_xip(i))
+    net_set_gw(0)
+    net_set_gw_ok(0)
+    -> net_ip()
+}
+
+fn val_wifi_connect name {
+    ? hw_bare() == 0 -> 0 - 1
+    ? wifi_find() != 0 -> 0 - 2
+    wifi_want(name)
+    ? wifi_init() != 0 -> 0 - 1
+    ? wifi_join() != 0 -> 0 - 1
+    wifi_mac(net_mac)
+    net_set_kind(3)
+    net_set_ok(0)
+    net_set_ip(0)
+    net_set_gw(0)
+    net_set_gw_ok(0)
+    hw_delay(200)
+    net_dhcp()
+    net_arp_req(net_gw())
+    start = bridge.ticks()
+    loop {
+        when net_gw_ok() == 1 { break }
+        when bridge.ticks() >= start + 1000 { break }
+        net_poll()
+    }
+    ? net_ip() == 0 -> 0 - 1
+    net_set_ok(1)
+    -> net_ip()
 }
 
 fn val_net_ip {
@@ -537,9 +1092,9 @@ fn val_net_gw {
 }
 
 fn val_net_ping ip {
-    when hw_bare() == 0 { -> 0 - 1 }
+    ? hw_bare() == 0 -> 0 - 1
     when net_ok() == 0 {
-        when val_net_init() != 0 { -> 0 - 1 }
+        ? val_net_init() != 0 -> 0 - 1
     }
     when ip == 0 { ip = net_gw() }
     when net_gw_ok() == 0 {
@@ -561,7 +1116,7 @@ fn val_net_ping ip {
     net_ip_send(ip, 1, 16)
     start = bridge.ticks()
     loop {
-        when bridge.ticks() >= start + 1000 { -> 0 - 1 }
+        ? bridge.ticks() >= start + 1000 -> 0 - 1
         n = net_recv()
         when n >= 42 {
             when net_frame[12] == 8 {
@@ -579,7 +1134,7 @@ fn val_net_ping ip {
                     when net_frame[23] == 1 {
                         when net_frame[14 + ihl] == 0 {
                             when net_ip4(net_frame, 26) == ip {
-                                when net_get16be(net_frame, 14 + ihl + 4) == 0x5641 { -> 0 }
+                                ? net_get16be(net_frame, 14 + ihl + 4) == 0x5641 -> 0
                             }
                         }
                     }
@@ -590,29 +1145,60 @@ fn val_net_ping ip {
     -> 0 - 1
 }
 
-buf net_tcp 32
+buf net_tcp 160
+net_tcp_cur = 0
 
-fn net_tcp_sport { -> peek32(net_tcp) }
-fn net_set_tcp_sport v { poke32(net_tcp, v) }
-fn net_tcp_dport { -> peek32(net_tcp + 4) }
-fn net_set_tcp_dport v { poke32(net_tcp + 4, v) }
-fn net_tcp_seq { -> peek32(net_tcp + 8) }
-fn net_set_tcp_seq v { poke32(net_tcp + 8, v) }
-fn net_tcp_ack { -> peek32(net_tcp + 12) }
-fn net_set_tcp_ack v { poke32(net_tcp + 12, v) }
-fn net_tcp_ip { -> peek32(net_tcp + 16) }
-fn net_set_tcp_ip v { poke32(net_tcp + 16, v) }
-fn net_tcp_ok { -> peek32(net_tcp + 20) }
-fn net_set_tcp_ok v { poke32(net_tcp + 20, v) }
+fn net_tcp_base {
+    -> net_tcp + net_tcp_cur * 32
+}
+fn net_tcp_sport { -> peek32(net_tcp_base()) }
+fn net_set_tcp_sport v { poke32(net_tcp_base(), v) }
+fn net_tcp_dport { -> peek32(net_tcp_base() + 4) }
+fn net_set_tcp_dport v { poke32(net_tcp_base() + 4, v) }
+fn net_tcp_seq { -> peek32(net_tcp_base() + 8) }
+fn net_set_tcp_seq v { poke32(net_tcp_base() + 8, v) }
+fn net_tcp_ack { -> peek32(net_tcp_base() + 12) }
+fn net_set_tcp_ack v { poke32(net_tcp_base() + 12, v) }
+fn net_tcp_ip { -> peek32(net_tcp_base() + 16) }
+fn net_set_tcp_ip v { poke32(net_tcp_base() + 16, v) }
+fn net_tcp_ok { -> peek32(net_tcp_base() + 20) }
+fn net_set_tcp_ok v { poke32(net_tcp_base() + 20, v) }
+fn net_tcp_select slot {
+    when slot < 0 { slot = 0 }
+    when slot > 4 { slot = 0 }
+    net_tcp_cur = slot
+    -> net_tcp_cur
+}
+fn net_tcp_free {
+    i = 0
+    loop {
+        ? i >= 5 -> 0
+        ? peek32(net_tcp + i * 32 + 20) == 0 -> i
+        i = i + 1
+    }
+    -> 0
+}
 
-net_set_tcp_sport(40000)
-net_set_tcp_seq(1000)
-net_set_tcp_ok(0)
+when peek32(net_tcp + 24) != 1313821746 {
+    i = 0
+    loop {
+        when i >= 5 { break }
+        poke32(net_tcp + i * 32, 0)
+        poke32(net_tcp + i * 32 + 4, 0)
+        poke32(net_tcp + i * 32 + 8, 1000)
+        poke32(net_tcp + i * 32 + 12, 0)
+        poke32(net_tcp + i * 32 + 16, 0)
+        poke32(net_tcp + i * 32 + 20, 0)
+        i = i + 1
+    }
+    poke32(net_tcp + 24, 1313821746)
+}
+net_tcp_select(0)
 
 fn net_ready {
-    when hw_bare() == 0 { -> 0 - 1 }
+    ? hw_bare() == 0 -> 0 - 1
     when net_ok() == 0 {
-        when val_net_init() != 0 { -> 0 - 1 }
+        ? val_net_init() != 0 -> 0 - 1
     }
     when net_gw_ok() == 0 {
         net_arp_req(net_gw())
@@ -623,12 +1209,12 @@ fn net_ready {
             net_poll()
         }
     }
-    when net_gw_ok() == 0 { -> 0 - 1 }
+    ? net_gw_ok() == 0 -> 0 - 1
     -> 0
 }
 
 fn val_net_udp dst sport dport n {
-    when net_ready() != 0 { -> 0 - 1 }
+    ? net_ready() != 0 -> 0 - 1
     net_put16be(net_pkt, 0, sport)
     net_put16be(net_pkt, 2, dport)
     net_put16be(net_pkt, 4, 8 + n)
@@ -651,8 +1237,8 @@ fn val_net_udp dst sport dport n {
 fn val_net_udp_recv wait {
     start = bridge.ticks()
     loop {
-        when bridge.ticks() >= start + wait { -> 0 }
-        n = net_recv()
+        ? bridge.ticks() >= start + wait -> 0
+        n = net_pull()
         when n >= 42 {
             when net_frame[12] == 8 {
                 when net_frame[13] == 0 {
@@ -726,8 +1312,8 @@ fn net_tcp_out flags n {
 fn net_tcp_wait flags wait {
     start = bridge.ticks()
     loop {
-        when bridge.ticks() >= start + wait { -> 0 - 1 }
-        n = net_recv()
+        ? bridge.ticks() >= start + wait -> 0 - 1
+        n = net_pull()
         when n >= 54 {
             when net_frame[12] == 8 {
                 when net_frame[13] == 0 {
@@ -765,22 +1351,28 @@ fn net_tcp_wait flags wait {
 }
 
 fn val_net_tcp_connect ip port {
-    when net_ready() != 0 { -> 0 - 1 }
+    try = 0
+    ? net_ready() != 0 -> 0 - 1
+    net_tcp_select(net_tcp_free())
     net_set_tcp_ip(ip)
     net_set_tcp_dport(port)
-    net_set_tcp_seq(1000)
     net_set_tcp_ack(0)
     net_set_tcp_ok(0)
-    when net_tcp_out(2, 0) != 0 { -> 0 - 1 }
-    when net_tcp_wait(18, 1500) < 0 { -> 0 - 1 }
+    loop {
+        ? try >= 3 -> 0 - 1
+        net_set_tcp_seq(1000)
+        ? net_tcp_out(2, 0) != 0 -> 0 - 1
+        when net_tcp_wait(18, 1500) >= 0 { break }
+        try = try + 1
+    }
     net_set_tcp_seq(1001)
-    when net_tcp_out(16, 0) != 0 { -> 0 - 1 }
+    ? net_tcp_out(16, 0) != 0 -> 0 - 1
     net_set_tcp_ok(1)
     -> 0
 }
 
 fn val_net_tcp_send n {
-    when net_tcp_ok() == 0 { -> 0 - 1 }
+    ? net_tcp_ok() == 0 -> 0 - 1
     i = 0
     loop {
         when i >= n { break }
@@ -793,13 +1385,132 @@ fn val_net_tcp_send n {
         net_pay[20 + i] = net_pkt[i]
         i = i + 1
     }
-    when net_tcp_out(24, n) != 0 { -> 0 - 1 }
-    net_set_tcp_seq(net_tcp_seq() + n)
-    -> n
+    seq = net_tcp_seq()
+    try = 0
+    loop {
+        ? try >= 3 -> 0 - 1
+        i = 0
+        loop {
+            when i >= n { break }
+            net_pay[20 + i] = net_pkt[i]
+            i = i + 1
+        }
+        net_set_tcp_seq(seq)
+        ? net_tcp_out(24, n) != 0 -> 0 - 1
+        net_set_tcp_seq(seq + n - 1)
+        when net_tcp_wait(16, 800) >= 0 {
+            net_set_tcp_seq(seq + n)
+            -> n
+        }
+        try = try + 1
+    }
+    -> 0 - 1
+}
+
+fn net_tcp_parse {
+    ? net_frame[12] != 8 -> 0
+    ? net_frame[13] != 0 -> 0
+    ? net_frame[23] != 6 -> 0
+    -> 1
+}
+
+fn val_net_tcp_recv dst cap wait {
+    ? net_tcp_ok() == 0 -> 0 - 1
+    start = bridge.ticks()
+    loop {
+        ? bridge.ticks() >= start + wait -> 0 - 1
+        n = net_pull()
+        when n >= 54 {
+            when net_tcp_parse() {
+                ihl = hw_and(net_frame[14], 15) * 4
+                tcp = 14 + ihl
+                when net_ip4(net_frame, 26) == net_tcp_ip() {
+                    when net_get16be(net_frame, tcp) == net_tcp_dport() {
+                        when net_get16be(net_frame, tcp + 2) == net_tcp_sport() {
+                            seq = net_frame[tcp + 4] * 16777216 + net_frame[tcp + 5] * 65536 + net_frame[tcp + 6] * 256 + net_frame[tcp + 7]
+                            doff = hw_shr(net_frame[tcp + 12], 4) * 4
+                            total = net_get16be(net_frame, 16)
+                            plen = total - ihl - doff
+                            when plen < 0 { plen = 0 }
+                            got = net_frame[tcp + 13]
+                            when plen > 0 {
+                                i = 0
+                                loop {
+                                    when i >= plen { break }
+                                    when i >= cap { break }
+                                    poke(dst + i, net_frame[tcp + doff + i])
+                                    i = i + 1
+                                }
+                                net_set_tcp_ack(seq + plen)
+                                net_tcp_out(16, 0)
+                                -> i
+                            }
+                            when hw_and(got, 1) == 1 {
+                                net_set_tcp_ack(seq + 1)
+                                net_tcp_out(16, 0)
+                                net_set_tcp_ok(0)
+                                -> 0
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    -> 0 - 1
+}
+
+fn val_net_tcp_listen port {
+    ? net_ready() != 0 -> 0 - 1
+    net_set_tcp_sport(port)
+    net_set_tcp_ok(0)
+    -> 0
+}
+
+fn val_net_tcp_accept wait {
+    start = bridge.ticks()
+    loop {
+        ? bridge.ticks() >= start + wait -> 0 - 1
+        n = net_pull()
+        when n >= 54 {
+            when net_tcp_parse() {
+                ihl = hw_and(net_frame[14], 15) * 4
+                tcp = 14 + ihl
+                when net_get16be(net_frame, tcp + 2) == net_tcp_sport() {
+                    when hw_and(net_frame[tcp + 13], 2) == 2 {
+                        net_set_tcp_ip(net_ip4(net_frame, 26))
+                        net_set_tcp_dport(net_get16be(net_frame, tcp))
+                        seq = net_frame[tcp + 4] * 16777216 + net_frame[tcp + 5] * 65536 + net_frame[tcp + 6] * 256 + net_frame[tcp + 7]
+                        net_set_tcp_ack(seq + 1)
+                        net_set_tcp_seq(2000)
+                        ? net_tcp_out(18, 0) != 0 -> 0 - 1
+                        when net_tcp_wait(16, wait) < 0 {
+                            ? net_tcp_out(18, 0) != 0 -> 0 - 1
+                            ? net_tcp_wait(16, wait) < 0 -> 0 - 1
+                        }
+                        net_set_tcp_seq(2001)
+                        net_set_tcp_ok(1)
+                        -> 0
+                    }
+                }
+            }
+        }
+    }
+    -> 0 - 1
+}
+
+fn val_net_tcp_close {
+    when net_tcp_ok() {
+        net_tcp_out(17, 0)
+        net_set_tcp_seq(net_tcp_seq() + 1)
+    }
+    net_set_tcp_ok(0)
+    net_set_tcp_sport(40000)
+    -> 0
 }
 
 fn val_net_dns name {
-    when net_ready() != 0 { -> 0 - 1 }
+    ? net_ready() != 0 -> 0 - 1
     net_zero(net_pay, 128)
     net_pay[0] = 18
     net_pay[1] = 52
@@ -831,22 +1542,22 @@ fn val_net_dns name {
     net_pay[off + 2] = 0
     net_pay[off + 3] = 1
     off = off + 4
-    when val_net_udp(0x0A000203, 53000, 53, off) != 0 { -> 0 }
+    ? val_net_udp(0x0A000203, 53000, 53, off) != 0 -> 0
     n = val_net_udp_recv(2000)
-    when n < 12 { -> 0 }
+    ? n < 12 -> 0
     i = 12
     loop {
-        when i >= n { -> 0 }
+        ? i >= n -> 0
         when net_pay[i] == 0 { break }
         i = i + net_pay[i] + 1
     }
     i = i + 5
     loop {
-        when i + 12 >= n { -> 0 }
+        ? i + 12 >= n -> 0
         when hw_and(net_pay[i], 192) == 192 { i = i + 2 }
         otherwise {
             loop {
-                when i >= n { -> 0 }
+                ? i >= n -> 0
                 when net_pay[i] == 0 {
                     i = i + 1
                     break
@@ -858,9 +1569,7 @@ fn val_net_dns name {
         ln = net_pay[i + 8] * 256 + net_pay[i + 9]
         i = i + 10
         when typ == 1 {
-            when ln == 4 {
-                -> net_ip4(net_pay, i)
-            }
+            ? ln == 4 -> net_ip4(net_pay, i)
         }
         i = i + ln
     }

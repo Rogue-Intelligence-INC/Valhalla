@@ -1,0 +1,42 @@
+buf query 64
+buf dents 4096
+
+fn copy_arg i dst {
+    n = arglen(i)
+    j = 0
+    loop {
+        when j >= n { break }
+        when j >= 62 { break }
+        poke(dst + j, argbyte(i, j))
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+when argc() < 2 {
+    out "find needs a name\n"
+    syscall.exit(1)
+}
+copy_arg(1, query)
+n = syscall.getdents(query, dents, 4096)
+when n <= 0 {
+    out "find found nothing\n"
+    syscall.exit(1)
+}
+off = 0
+loop {
+    when off >= n { break }
+    reclen = peek(dents + off + 16) + peek(dents + off + 17) * 256
+    when reclen <= 0 { break }
+    i = 0
+    loop {
+        c = peek(dents + off + 19 + i)
+        when c == 0 { break }
+        putchar(c)
+        i = i + 1
+    }
+    putchar(10)
+    off = off + reclen
+}
+syscall.exit(0)
