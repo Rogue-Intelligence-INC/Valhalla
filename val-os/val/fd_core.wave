@@ -1,0 +1,390 @@
+# Descriptor table and pipes for the native kernel.
+# All record storage is owned here and allocated from the independent table
+# arena.  The capacities are 64-bit runtime values, not packed 16-bit limits.
+# The initial sizes are starting allocations only; full tables grow by
+# allocating a larger block, copying it, publishing the new pointer slot, and
+# releasing the old block.  FD 0-2 retain their existing stdio behavior.
+#
+# State (qword offsets):
+#   +0 fds base, +8 pipes base, +16 time_refresh ptr,
+#   +24 fd capacity, +32 pipe capacity, +40 allocator, +48 free,
+#   +56 arena base, +64 arena end, +72 pipe buffer bytes,
+#   +80 fd_slots (two qwords: current fds and pipes), +88 initialized.
+# Fd records remain 228 bytes: used0 node4 pos8 dir12 kind16 pend20
+# owner24 perm28 size32 path36.  Pipe records are 48 bytes:
+# used0 n4 r8 w12 readers16 writers20 buf24 (qword) buf_cap32 (qword).
+
+unified {
+    i: 0.8
+}
+
+fn fd_at addr -> peek64(addr - 0x600000)
+fn fd_put_at addr value {
+    poke64(addr - 0x600000, value)
+}
+fn fd_base state -> fd_at(state)
+fn fd_rec state fd -> fd_base(state) + fd * 228
+fn fd_max state -> fd_at(state + 24)
+fn fd_pmax state -> fd_at(state + 32)
+fn fd_alloc_fn state -> fd_at(state + 40)
+fn fd_free_fn state -> fd_at(state + 48)
+fn fd_slots state -> fd_at(state + 80)
+fn fd_alloc_block state bytes align -> bare.call(fd_alloc_fn(state), bytes, align)
+fn fd_free_block state ptr {
+    when ptr != 0 { bare.call(fd_free_fn(state), ptr) }
+    -> 0
+}
+fn fd_publish state {
+    slots = fd_slots(state)
+    ? slots == 0 -> 0
+    fd_put_at(slots, fd_base(state))
+    fd_put_at(slots + 8, fd_at(state + 8))
+    -> 0
+}
+fn fd_copy_bytes dst src n {
+    d = dst - 0x600000
+    s = src - 0x600000
+    i = 0
+    loop {
+        when i + 8 > n { break }
+        poke64(d + i, peek64(s + i))
+        i = i + 8
+    }
+    loop {
+        when i >= n { break }
+        poke(d + i, peek(s + i))
+        i = i + 1
+    }
+    -> 0
+}
+
+# Starting capacities are deliberately only initial allocations.  They are
+# increased by fd_grow_fds/fd_grow_pipes when the running system needs more.
+fn fd_init state {
+    ? fd_at(state + 88) != 0 -> 0
+    ? fd_alloc_fn(state) == 0 || fd_free_fn(state) == 0 -> 0 - 1
+    ? fd_at(state + 56) == 0 || fd_at(state + 64) <= fd_at(state + 56) -> 0 - 1
+    fd_cap = 32
+    pipe_cap = 4
+    pipe_bytes = (fd_at(state + 64) - fd_at(state + 56)) / 1024
+    when pipe_bytes < 4096 { pipe_bytes = 4096 }
+    fds = fd_alloc_block(state, fd_cap * 228, 8)
+    ? fds == 0 -> 0 - 1
+    pipes = fd_alloc_block(state, pipe_cap * 48, 8)
+    when pipes == 0 {
+        fd_free_block(state, fds)
+        -> 0 - 1
+    }
+    fd_put_at(state, fds)
+    fd_put_at(state + 8, pipes)
+    fd_put_at(state + 24, fd_cap)
+    fd_put_at(state + 32, pipe_cap)
+    fd_put_at(state + 72, pipe_bytes)
+    fd_put_at(state + 88, 1)
+    fd_publish(state)
+    -> 0
+}
+
+fn fd_grow_fds state {
+    old = fd_base(state)
+    oldcap = fd_max(state)
+    ? old == 0 || oldcap <= 0 -> 0 - 1
+    newcap = oldcap * 2
+    ? newcap <= oldcap -> 0 - 1
+    bytes = newcap * 228
+    ? bytes / 228 != newcap -> 0 - 1
+    new = fd_alloc_block(state, bytes, 8)
+    ? new == 0 -> 0 - 1
+    fd_copy_bytes(new, old, oldcap * 228)
+    fd_put_at(state, new)
+    fd_put_at(state + 24, newcap)
+    fd_publish(state)
+    fd_free_block(state, old)
+    -> 0
+}
+
+fn fd_grow_pipes state {
+    old = fd_at(state + 8)
+    oldcap = fd_pmax(state)
+    ? old == 0 || oldcap <= 0 -> 0 - 1
+    newcap = oldcap * 2
+    ? newcap <= oldcap -> 0 - 1
+    bytes = newcap * 48
+    ? bytes / 48 != newcap -> 0 - 1
+    new = fd_alloc_block(state, bytes, 8)
+    ? new == 0 -> 0 - 1
+    fd_copy_bytes(new, old, oldcap * 48)
+    fd_put_at(state + 8, new)
+    fd_put_at(state + 32, newcap)
+    fd_publish(state)
+    fd_free_block(state, old)
+    -> 0
+}
+
+# peek32 is zero-extending. Keep raw access for unsigned Fd fields such as
+# pos/owner/perm/size, and use the signed accessor for C int fields.
+fn sx32 value ? value >= 2147483648 -> value - 4294967296
+fn sx32 value -> value
+fn fd_get32 state fd off -> peek32(fd_rec(state, fd) + off - 0x600000)
+fn fd_gets32 state fd off -> sx32(peek32(fd_rec(state, fd) + off - 0x600000))
+fn fd_put32 state fd off value {
+    poke32(fd_rec(state, fd) + off - 0x600000, value)
+}
+fn pipe_rec state p -> fd_at(state + 8) + p * 48
+fn pipe_get32 state p off -> peek32(pipe_rec(state, p) + off - 0x600000)
+fn pipe_gets32 state p off -> sx32(peek32(pipe_rec(state, p) + off - 0x600000))
+fn pipe_put32 state p off value {
+    poke32(pipe_rec(state, p) + off - 0x600000, value)
+}
+fn pipe_buf state p -> fd_at(pipe_rec(state, p) + 24)
+fn pipe_buf_cap state p -> fd_at(pipe_rec(state, p) + 32)
+fn pipe_set_buf state p buf cap {
+    fd_put_at(pipe_rec(state, p) + 24, buf)
+    fd_put_at(pipe_rec(state, p) + 32, cap)
+    -> 0
+}
+fn pipe_free_buf state p {
+    buffer = pipe_buf(state, p)
+    when buffer != 0 { fd_free_block(state, buffer) }
+    pipe_set_buf(state, p, 0, 0)
+    -> 0
+}
+
+fn fd_drop_in state fd {
+    ? fd < 0 || fd >= fd_max(state) -> 0
+    ? fd_gets32(state, fd, 0) == 0 -> 0
+    when fd_gets32(state, fd, 16) == 1 {
+        p = fd_gets32(state, fd, 4)
+        when p >= 0 {
+            when p < fd_pmax(state) {
+                when pipe_gets32(state, p, 0) != 0 {
+                    when fd_gets32(state, fd, 20) != 0 {
+                        pipe_put32(state, p, 20, pipe_gets32(state, p, 20) - 1)
+                    } otherwise {
+                        pipe_put32(state, p, 16, pipe_gets32(state, p, 16) - 1)
+                    }
+                    when pipe_gets32(state, p, 16) <= 0 {
+                        when pipe_gets32(state, p, 20) <= 0 {
+                            pipe_put32(state, p, 0, 0)
+                            pipe_free_buf(state, p)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fd_put32(state, fd, 0, 0)
+    fd_put32(state, fd, 16, 0)
+    -> 0
+}
+
+fn fd_alloc_in state node dir {
+    i = 3
+    loop {
+        when i >= fd_max(state) {
+            ? fd_grow_fds(state) != 0 -> 0 - 1
+        }
+        when fd_gets32(state, i, 0) == 0 {
+            fd_put32(state, i, 0, 1)
+            fd_put32(state, i, 4, node)
+            fd_put32(state, i, 8, 0)
+            fd_put32(state, i, 12, dir)
+            fd_put32(state, i, 16, 0)
+            fd_put32(state, i, 20, 0)
+            -> i
+        }
+        i = i + 1
+    }
+}
+
+fn fd_dup_in state old neu {
+    ? old < 0 || old >= fd_max(state) || neu < 0 || neu >= fd_max(state) -> 0 - 1
+    ? fd_gets32(state, old, 0) == 0 -> 0 - 1
+    ? old == neu -> neu
+    when fd_gets32(state, neu, 0) != 0 { fd_drop_in(state, neu) }
+    src = fd_rec(state, old)
+    dst = fd_rec(state, neu)
+    fd_copy_bytes(dst, src, 228)
+    fd_put32(state, neu, 0, 1)
+    when fd_gets32(state, neu, 16) == 1 {
+        p = fd_gets32(state, neu, 4)
+        when p >= 0 {
+            when p < fd_pmax(state) {
+                when pipe_gets32(state, p, 0) != 0 {
+                    when fd_gets32(state, neu, 20) != 0 {
+                        pipe_put32(state, p, 20, pipe_gets32(state, p, 20) + 1)
+                    } otherwise {
+                        pipe_put32(state, p, 16, pipe_gets32(state, p, 16) + 1)
+                    }
+                }
+            }
+        }
+    }
+    -> neu
+}
+
+fn pipe_read_in state p buf n {
+    ? p < 0 || p >= fd_pmax(state) -> 0 - 1
+    ? pipe_gets32(state, p, 0) == 0 -> 0 - 1
+    ? buf == 0 -> 0 - 1
+    cap = pipe_buf_cap(state, p)
+    ? cap <= 0 -> 0 - 1
+    tr = fd_at(state + 16)
+    i = 0
+    loop {
+        ? i >= n -> i
+        loop {
+            when pipe_gets32(state, p, 4) != 0 { break }
+            when pipe_gets32(state, p, 20) <= 0 { -> i }
+            bare.call(tr)
+            bare.wait_irq()
+        }
+        r = pipe_gets32(state, p, 8)
+        poke(buf - 0x600000 + i, peek(pipe_buf(state, p) - 0x600000 + r))
+        pipe_put32(state, p, 8, (r + 1) % cap)
+        pipe_put32(state, p, 4, pipe_gets32(state, p, 4) - 1)
+        i = i + 1
+    }
+}
+
+fn pipe_write_in state p buf n {
+    ? p < 0 || p >= fd_pmax(state) -> 0 - 1
+    ? pipe_gets32(state, p, 0) == 0 -> 0 - 1
+    ? buf == 0 -> 0 - 1
+    cap = pipe_buf_cap(state, p)
+    ? cap <= 0 -> 0 - 1
+    tr = fd_at(state + 16)
+    i = 0
+    loop {
+        ? i >= n -> i
+        loop {
+            when pipe_gets32(state, p, 4) < cap { break }
+            when pipe_gets32(state, p, 16) <= 0 {
+                when i != 0 { -> i }
+                -> 0 - 1
+            }
+            bare.call(tr)
+            bare.wait_irq()
+        }
+        w = pipe_gets32(state, p, 12)
+        poke(pipe_buf(state, p) - 0x600000 + w, peek(buf - 0x600000 + i))
+        pipe_put32(state, p, 12, (w + 1) % cap)
+        pipe_put32(state, p, 4, pipe_gets32(state, p, 4) + 1)
+        i = i + 1
+    }
+}
+
+fn fd_grow_pipe_buffer state p {
+    ? p < 0 || p >= fd_pmax(state) -> 0 - 1
+    ? pipe_gets32(state, p, 0) == 0 -> 0 - 1
+    old = pipe_buf(state, p)
+    oldcap = pipe_buf_cap(state, p)
+    ? old == 0 || oldcap <= 0 -> 0 - 1
+    newcap = oldcap * 2
+    ? newcap <= oldcap -> 0 - 1
+    new = fd_alloc_block(state, newcap, 8)
+    ? new == 0 -> 0 - 1
+    fd_copy_bytes(new, old, oldcap)
+    pipe_set_buf(state, p, new, newcap)
+    fd_free_block(state, old)
+    -> 0
+}
+
+fn sys_pipe_in state dst {
+    ? dst == 0 -> 0 - 1
+    p = 0
+    loop {
+        when p >= fd_pmax(state) {
+            ? fd_grow_pipes(state) != 0 -> 0 - 1
+        }
+        when pipe_gets32(state, p, 0) == 0 {
+            pipe_free_buf(state, p)
+            break
+        }
+        p = p + 1
+    }
+    bytes = fd_at(state + 72)
+    ? bytes <= 0 -> 0 - 1
+    buffer = fd_alloc_block(state, bytes, 8)
+    ? buffer == 0 -> 0 - 1
+    rfd = fd_alloc_in(state, 0 - 1, 0)
+    wfd = fd_alloc_in(state, 0 - 1, 0)
+    when rfd < 0 || wfd < 0 {
+        when rfd >= 0 { fd_put32(state, rfd, 0, 0) }
+        when wfd >= 0 { fd_put32(state, wfd, 0, 0) }
+        fd_free_block(state, buffer)
+        -> 0 - 1
+    }
+    pipe_put32(state, p, 0, 1)
+    pipe_put32(state, p, 4, 0)
+    pipe_put32(state, p, 8, 0)
+    pipe_put32(state, p, 12, 0)
+    pipe_put32(state, p, 16, 1)
+    pipe_put32(state, p, 20, 1)
+    pipe_set_buf(state, p, buffer, bytes)
+    fd_put32(state, rfd, 16, 1)
+    fd_put32(state, rfd, 4, p)
+    fd_put32(state, rfd, 20, 0)
+    fd_put32(state, wfd, 16, 1)
+    fd_put32(state, wfd, 4, p)
+    fd_put32(state, wfd, 20, 1)
+    poke64(dst - 0x600000, rfd)
+    poke64(dst - 0x600000 + 8, wfd)
+    -> 0
+}
+
+fn fd_close_from state start {
+    i = start
+    loop {
+        ? i >= fd_max(state) -> 0
+        fd_drop_in(state, i)
+        i = i + 1
+    }
+}
+
+fn fd_record_addr state fd {
+    ? fd < 0 || fd >= fd_max(state) -> 0
+    -> fd_rec(state, fd)
+}
+fn fd_inspect state fd field {
+    ? fd < 0 || fd >= fd_max(state) -> 0
+    rec = fd_rec(state, fd)
+    ? field == 0 -> peek32(rec - 0x600000)
+    ? field == 1 -> peek32(rec + 16 - 0x600000)
+    ? field == 2 -> peek32(rec + 24 - 0x600000)
+    ? field == 3 -> peek32(rec + 28 - 0x600000)
+    -> 0
+}
+
+fn fd_core op state a b c d e {
+    when op == 0 { -> fd_alloc_in(state, a, b) }
+    when op == 1 {
+        fd_drop_in(state, a)
+        -> 0
+    }
+    when op == 2 { -> fd_dup_in(state, a, b) }
+    when op == 3 { -> pipe_read_in(state, a, b, c) }
+    when op == 4 { -> pipe_write_in(state, a, b, c) }
+    when op == 5 { -> sys_pipe_in(state, a) }
+    when op == 6 {
+        when fd_gets32(state, 0, 0) != 0 { fd_drop_in(state, 0) }
+        when fd_gets32(state, 1, 0) != 0 { fd_drop_in(state, 1) }
+        -> 0
+    }
+    when op == 7 {
+        fd_put_at(state + 16, a)
+        fd_put_at(state + 40, b)
+        fd_put_at(state + 48, e)
+        fd_put_at(state + 56, c)
+        fd_put_at(state + 64, d)
+        -> fd_init(state)
+    }
+    ? op == 8 -> fd_base(state)
+    ? op == 9 -> fd_max(state)
+    ? op == 10 -> fd_record_addr(state, a)
+    ? op == 11 -> fd_inspect(state, a, b)
+    ? op == 12 -> fd_pmax(state)
+    ? op == 13 -> fd_grow_pipe_buffer(state, a)
+    ? op == 14 -> fd_close_from(state, a)
+    -> 0
+}

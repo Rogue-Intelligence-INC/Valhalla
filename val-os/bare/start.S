@@ -1,7 +1,7 @@
     .section .text.boot
     .code64
     .global _start
-    .extern kmain
+    .extern boot_main
     .extern __bss_start
     .extern __bss_end
 _start:
@@ -10,7 +10,14 @@ _start:
     sub     %rdi, %rcx
     xor     %eax, %eax
     rep     stosb
-    call    kmain
+    call    boot_main
 1:
     hlt
     jmp     1b
+
+    .global boot_jump
+    .type boot_jump,@function
+boot_jump:
+    mov     %rdi, %rsp
+    jmp     *%rsi
+    .size boot_jump, .-boot_jump

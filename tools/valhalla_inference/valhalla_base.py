@@ -25,6 +25,8 @@ from typing import Any, Literal
 
 REPO = Path(__file__).resolve().parents[2]
 BIN = REPO / "target/release/valhalla_base"
+if os.name == "nt" and not BIN.is_file() and BIN.with_suffix(".exe").is_file():
+    BIN = BIN.with_suffix(".exe")
 DEFAULT_LM = "Qwen/Qwen2.5-0.5B-Instruct"
 
 

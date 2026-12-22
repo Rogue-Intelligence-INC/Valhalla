@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -42,6 +43,8 @@ RESOURCE_BUDGET_ENV: dict[str, str] = {
 
 REPO = Path(__file__).resolve().parents[2]
 VB_BIN = REPO / "target" / "release" / "valhalla_base"
+if os.name == "nt" and not VB_BIN.is_file() and VB_BIN.with_suffix(".exe").is_file():
+    VB_BIN = VB_BIN.with_suffix(".exe")
 
 CUDA_LIB = "/opt/cuda/targets/x86_64-linux/lib"
 CUDA_RUSTFLAGS = "-L /opt/cuda/lib64"
@@ -186,16 +189,42 @@ def serve_enabled() -> bool:
 def kill_serve_on_port(port: int | None = None) -> None:
     """Terminate any process listening on the ValhallaBase serve port."""
     port = port or int(os.environ.get("VALHALLA_BASE_PORT", str(DEFAULT_SERVE_PORT)))
-    for cmd in (
-        ["fuser", "-k", f"{port}/tcp"],
-        ["sh", "-c", f"lsof -ti:{port} | xargs -r kill -9 2>/dev/null || true"],
-    ):
+    if os.name == "nt":
         try:
-            subprocess.run(cmd, capture_output=True, timeout=15, check=False)
-        except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+            out = subprocess.run(
+                ["netstat", "-ano", "-p", "tcp"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            pids: set[str] = set()
+            for line in out.stdout.splitlines():
+                parts = line.split()
+                if len(parts) < 5 or parts[3] != "LISTENING":
+                    continue
+                if parts[1].rsplit(":", 1)[-1] == str(port):
+                    pids.add(parts[4])
+            for pid in pids:
+                subprocess.run(
+                    ["taskkill", "/F", "/PID", pid],
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                )
+        except (subprocess.TimeoutExpired, OSError):
             pass
+    else:
+        for cmd in (
+            ["fuser", "-k", f"{port}/tcp"],
+            ["sh", "-c", f"lsof -ti:{port} | xargs -r kill -9 2>/dev/null || true"],
+        ):
+            try:
+                subprocess.run(cmd, capture_output=True, timeout=15, check=False)
+            except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+                pass
     os.environ.pop("VALHALLA_BASE_URL", None)
-    time.sleep(2.0)
+    time.sleep(1.0)
 
 
 def _serve_force_fresh() -> bool:
@@ -321,6 +350,17 @@ def valhalla_serve(
         text=True,
     )
     we_started = True
+    stderr_buf: list[str] = []
+
+    def _drain_stderr() -> None:
+        if not proc.stderr:
+            return
+        for line in proc.stderr:
+            stderr_buf.append(line)
+            print(line, end="", flush=True)
+
+    drain = threading.Thread(target=_drain_stderr, daemon=True)
+    drain.start()
     try:
         _wait_health(url)
         os.environ["VALHALLA_BASE_URL"] = url
@@ -328,7 +368,9 @@ def valhalla_serve(
         try:
             wait_infer_ready(url, lm_model=lm, timeout_s=600.0)
         except RuntimeError as exc:
-            print(f"valhalla_serve: warmup skipped ({exc})")
+            print(f"valhalla_serve: warmup skipped ({exc})", flush=True)
+        else:
+            print(f"valhalla_serve: LM kept at {url}", flush=True)
         yield url
     finally:
         if we_started:
@@ -339,9 +381,7 @@ def valhalla_serve(
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-            err = proc.stderr.read() if proc.stderr else ""
-            if err.strip():
-                print(err, end="", flush=True)
+            drain.join(timeout=5)
         release_lm_via_http(url)
         os.environ.pop("VALHALLA_BASE_URL", None)
         if we_started:

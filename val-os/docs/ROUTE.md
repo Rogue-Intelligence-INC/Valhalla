@@ -19,6 +19,28 @@ Val OS 用 Wave 编写，作为独立系统在空白 QEMU 虚拟机里运行。�
 5. 登录用户 `val` / `val`。密码不回显。
 6. 需要交互时，用 README 里的 QEMU 命令打开同一张镜像。
 
+### 模块化回归
+
+`check.ps1` 默认仍按依赖顺序完整执行。可先列出模块，再单独运行：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1 -ListModules
+powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1 -Module boot
+powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1 -Module smp
+powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1 -Module ahci
+```
+
+有状态链会自动包含依赖：`boot → fs → network → process → http → desktop → process-session → persist`；AHCI/NVMe 会继续使用 persist 后的镜像。root、guest、smp 和 rtl8139 从不可变基础镜像独立运行。每个会话使用独立镜像副本、动态端口和自己拥有的 QEMU PID；不要手动按进程名杀 QEMU。`-SkipBuild` 可复用刚构建的镜像，`-KeepWork` 可保留失败时的临时产物。
+
+迁移过程中的快速验证可加 `-NoDependencies`：只运行指定的自包含模块，每个模块直接从不可变 base image 启动，不执行前置阶段。例如：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1 -Module fs -NoDependencies -SkipBuild
+powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1 -Module process-session -NoDependencies -SkipBuild
+```
+
+它不替代需要前置状态的 persist/AHCI/NVMe 测试；这些测试以及最终完整回归仍使用默认依赖模式。
+
 ## 通过标准
 
 - 启动链：`Val boot 16` → `stage2` → `VBE ready` → `IDT ready` → `Disk ata` → `SVC wave` → `Val jump Wave` → `Val-OS Login`

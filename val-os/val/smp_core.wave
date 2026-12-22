@@ -1,0 +1,614 @@
+# Application-processor machine wrapper: LAPIC, kernel lock, per-core tables,
+# INIT/SIPI bring-up, AP loop, and AP syscall handling. Replaces bare/smp.c.
+# State layout (absolute, owned by wave_native.S .bss; ap_asm.S mirrors offsets):
+#   +0 lock, +8 lock owner, +16 lock depth, +24 boot core, +32 ap up flag,
+#   +40 allocated AP slot count, +48 ready, +56 cpu capacity, +64 runtime table,
+#   +72 trampoline start, +80 trampoline size, +88 trampoline pm, +96 lm,
+#   +104 ap entry stub, +112 syscall entry,
+#   +120 SMP arena base (0x2800000), +128 used (half-open end 0x2c00000),
+#   +136 job slots, +144 job live, +152 core online, +160 apic of core,
+#   +168 syscall regs, +176 loop rsp table, +184 park stacks, +192 kstack tops,
+#   +200 syscall stack base, +352 reserved legacy fast map (unused),
+#   +1376..1400 trampoline scratch, +1440 fresh table, +1448 IRQ stack table,
+#   +1456 AP TSS table, +1464 launch timeout flag, +1472 x2APIC request flag.
+# Each syscall record is 160 bytes, including its own result, CPU and stack.
+# Runtime table indices (addresses bound by wave_native.S):
+#   0 proc_ap_state, 1 proc_ap_run, 2 proc_ap_save_frame, 3 proc_ap_fault_done,
+#   4 proc_ap_syscall_enter, 5 proc_ap_syscall_leave, 6 proc_ap_exited,
+#   7 syscall_dispatch, 8 cpu_ap_load, 9 cpu_ap_ltr, 10 mmu_ap_prepare,
+#   11 mmu_ap_enter, 12 mmu_ap_cr3, 13 mmu_map_os, 14 cpu_tables,
+#   15 time_refresh, 16 ap_syscall_entry, 17 smp_ap_entry stub,
+#   18 cpu_ap_tss, 19 ap_park_land, 20 BSP-style kernel syscall entry,
+#   21 cpu_prepare_processors (runtime-sized AP GDT).
+
+unified {
+    i: 0.8
+}
+
+fn sm_read_at addr -> peek64(addr - 0x600000)
+fn sm_write_at addr value {
+    poke64(addr - 0x600000, value)
+}
+fn sm_read state off -> peek64(state + off - 0x600000)
+fn sm_write state off value {
+    poke64(state + off - 0x600000, value)
+}
+fn sm_read32 state off -> peek32(state + off - 0x600000)
+fn sm_write32 state off value {
+    poke32(state + off - 0x600000, value)
+}
+fn sm_rt state idx -> sm_read_at(sm_read(state, 64) + idx * 8)
+
+fn sm_x2apic {
+    base = bare.rdmsr(0x1b)
+    -> base / 1024 % 2
+}
+fn sm_enable_x2apic state {
+    base = bare.rdmsr(0x1b)
+    when base / 2048 % 2 == 0 { base = base + 2048 }
+    when base / 1024 % 2 == 0 { base = base + 1024 }
+    bare.wrmsr(0x1b, base)
+    sm_write(state, 1472, 1)
+    -> 1
+}
+fn lp_read reg {
+    ? sm_x2apic() == 1 -> bare.rdmsr(0x800 + reg / 16) % 4294967296
+    -> peek32(0xfee00000 - 0x600000 + reg)
+}
+fn lp_write reg value {
+    when sm_x2apic() == 1 {
+        ? reg == 768 -> 0 - 1
+        ? reg == 784 -> 0 - 1
+        bare.wrmsr(0x800 + reg / 16, value)
+        -> 0
+    }
+    poke32(0xfee00000 - 0x600000 + reg, value)
+}
+fn sm_apic_id {
+    ? sm_x2apic() == 1 -> bare.rdmsr(0x802) % 4294967296
+    -> lp_read(32) / 16777216 % 256
+}
+fn sm_ipi id low {
+    when sm_x2apic() == 1 {
+        bare.wrmsr(0x830, id * 4294967296 + low)
+        -> 0
+    }
+    ? id > 255 -> 0 - 1
+    lp_write(784, id * 16777216)
+    lp_write(768, low)
+    -> 0
+}
+fn lp_wait {
+    i = 0
+    loop {
+        when lp_read(768) / 4096 % 2 == 0 { break }
+        when i >= 100000 { break }
+        bare.pause()
+        i = i + 1
+    }
+    -> 0
+}
+fn sm_delay n {
+    i = 0
+    loop {
+        ? i >= n -> 0
+        bare.pause()
+        i = i + 1
+    }
+}
+
+fn sm_cpu state {
+    cr3 = bare.cr3()
+    ? cr3 / 4096 * 4096 == 589824 -> 0
+    id = sm_apic_id()
+    cap = sm_read(state, 56)
+    ? cap < 2 -> 0
+    core = 1
+    loop {
+        ? core >= cap -> 0
+        ? sm_read_at(sm_read(state, 160) + core * 8) == id -> core
+        core = core + 1
+    }
+    -> 0
+}
+
+fn sm_lock state {
+    me = sm_cpu(state)
+    when sm_read32(state, 0) != 0 {
+        when sm_read32(state, 8) == me {
+            sm_write32(state, 16, sm_read32(state, 16) + 1)
+            -> 0
+        }
+    }
+    loop {
+        when bare.cas32(state, 0, 1) != 0 {
+            sm_write32(state, 8, me)
+            sm_write32(state, 16, 1)
+            -> 0
+        }
+        bare.pause()
+    }
+}
+
+fn sm_unlock state {
+    me = sm_cpu(state)
+    when sm_read32(state, 0) == 0 { -> 0 }
+    when sm_read32(state, 8) != me { -> 0 }
+    when sm_read32(state, 16) > 1 {
+        sm_write32(state, 16, sm_read32(state, 16) - 1)
+        -> 0
+    }
+    sm_write32(state, 16, 0)
+    sm_write32(state, 8, 4294967295)
+    bare.cas32(state, 1, 0)
+    -> 0
+}
+
+fn sm_unlock_all state {
+    me = sm_cpu(state)
+    loop {
+        when sm_read32(state, 0) == 0 { break }
+        when sm_read32(state, 8) != me { break }
+        sm_unlock(state)
+    }
+    -> 0
+}
+
+fn sm_release state core {
+    cap = sm_read(state, 56)
+    ? core <= 0 || core >= cap -> 0
+    sm_write_at(sm_read(state, 144) + core * 8, 0)
+    sm_write_at(sm_read(state, 136) + core * 8, 0)
+    -> 0
+}
+
+fn sm_slot state core {
+    cap = sm_read(state, 56)
+    ? core <= 0 || core >= cap -> 0
+    ? sm_read_at(sm_read(state, 144) + core * 8) == 0 -> 0
+    -> sm_read_at(sm_read(state, 136) + core * 8)
+}
+
+fn sm_align value align -> (value + align - 1) / align * align
+fn sm_alloc state n align {
+    base = sm_read(state, 120)
+    used = sm_read(state, 128)
+    ? base == 0 || base >= 0x2c00000 || n <= 0 || align == 0 -> 0
+    off = sm_align(used, align)
+    ? off < used -> 0
+    available = 0x2c00000 - base
+    ? off > available || n > available - off -> 0
+    sm_write(state, 128, off + n)
+    cursor = base + off - 0x600000
+    end = cursor + n
+    loop {
+        when cursor + 8 > end { break }
+        poke64(cursor, 0)
+        cursor = cursor + 8
+    }
+    loop {
+        when cursor >= end { break }
+        poke(cursor, 0)
+        cursor = cursor + 1
+    }
+    -> base + off
+}
+
+# Exact upper bound for the allocations in sm_tables, including alignment and
+# the per-AP 8192-byte kernel stack.  There is no fixed per-CPU budget constant.
+fn sm_required state cap {
+    ? cap <= 0 -> 0
+    used = 0
+    used = sm_align(used, 8) + cap * 8
+    used = sm_align(used, 8) + cap * 8
+    used = sm_align(used, 8) + cap * 8
+    used = sm_align(used, 8) + cap * 8
+    used = sm_align(used, 8) + cap * 8
+    used = sm_align(used, 16) + cap * 160
+    used = sm_align(used, 8) + cap * 8
+    used = sm_align(used, 4096) + cap * 4096
+    used = sm_align(used, 8) + cap * 8
+    used = sm_align(used, 4096) + cap * 16384
+    used = sm_align(used, 4096) + cap * 12288
+    used = sm_align(used, 8) + cap * 104
+    i = 1
+    loop {
+        when i >= cap { break }
+        used = sm_align(used, 16) + 8192
+        i = i + 1
+    }
+    -> used
+}
+
+fn sm_tables state {
+    cap = peek32(12548)
+    when cap < 1 { cap = 1 }
+    ? sm_read(state, 120) >= 0x2c00000 -> 0
+    # Degrade only to a count that fits the actual arena; never to a compiled
+    # processor maximum.  The firmware count remains in 12548.
+    loop {
+        required = sm_required(state, cap)
+        arena = 0x2c00000 - sm_read(state, 120)
+        when required <= arena { break }
+        ? cap <= 1 -> 0
+        cap = cap - 1
+    }
+    # 12552 is the allocated core count (BSP plus attempted AP slots).
+    poke32(12552, 1)
+    job_slot = sm_alloc(state, cap * 8, 8)
+    ? job_slot == 0 -> 0
+    job_live = sm_alloc(state, cap * 8, 8)
+    ? job_live == 0 -> 0
+    online = sm_alloc(state, cap * 8, 8)
+    ? online == 0 -> 0
+    apic_of = sm_alloc(state, cap * 8, 8)
+    ? apic_of == 0 -> 0
+    fresh = sm_alloc(state, cap * 8, 8)
+    ? fresh == 0 -> 0
+    sys_regs = sm_alloc(state, cap * 160, 16)
+    ? sys_regs == 0 -> 0
+    loop_rsp = sm_alloc(state, cap * 8, 8)
+    ? loop_rsp == 0 -> 0
+    park = sm_alloc(state, cap * 4096, 4096)
+    ? park == 0 -> 0
+    kstacks = sm_alloc(state, cap * 8, 8)
+    ? kstacks == 0 -> 0
+    sysstack = sm_alloc(state, cap * 16384, 4096)
+    ? sysstack == 0 -> 0
+    irqstack = sm_alloc(state, cap * 12288, 4096)
+    ? irqstack == 0 -> 0
+    tss = sm_alloc(state, cap * 104, 8)
+    ? tss == 0 -> 0
+    sm_write(state, 136, job_slot)
+    sm_write(state, 144, job_live)
+    sm_write(state, 152, online)
+    sm_write(state, 160, apic_of)
+    sm_write(state, 1440, fresh)
+    sm_write(state, 168, sys_regs)
+    sm_write(state, 176, loop_rsp)
+    sm_write(state, 184, park)
+    sm_write(state, 192, kstacks)
+    sm_write(state, 200, sysstack)
+    sm_write(state, 1448, irqstack)
+    sm_write(state, 1456, tss)
+    sm_write(state, 56, cap)
+    # Core numbers are 1..cap-1; core 0 is the bootstrap processor.
+    i = 1
+    loop {
+        ? i >= cap -> 1
+        p = sm_alloc(state, 8192, 16)
+        ? p == 0 -> 0
+        sm_write_at(kstacks + i * 8, p + 8192)
+        regs = sys_regs + i * 160
+        sm_write_at(regs + 136, i)
+        sm_write_at(regs + 144, regs)
+        sm_write_at(regs + 152, sysstack + i * 16384)
+        i = i + 1
+    }
+}
+
+fn sm_tramp_install state {
+    src = sm_read(state, 72)
+    n = sm_read(state, 80)
+    pm = sm_read(state, 88)
+    lm = sm_read(state, 96)
+    dst = 28672 - 0x600000
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, peek(src - 0x600000 + i))
+        i = i + 1
+    }
+    i = 0
+    loop {
+        ? i + 7 >= n -> 0
+        when peek(dst + i) == 234 {
+            when peek(dst + i + 1) == 0 {
+                when peek(dst + i + 2) == 112 {
+                    when peek(dst + i + 3) == 0 {
+                        when peek(dst + i + 4) == 0 {
+                            when peek(dst + i + 5) == 8 {
+                                poke(dst + i + 1, pm % 256)
+                                poke(dst + i + 2, pm / 256 % 256)
+                                poke(dst + i + 3, pm / 65536 % 256)
+                                poke(dst + i + 4, pm / 16777216 % 256)
+                            }
+                            when peek(dst + i + 5) == 24 {
+                                poke(dst + i + 1, lm % 256)
+                                poke(dst + i + 2, lm / 256 % 256)
+                                poke(dst + i + 3, lm / 65536 % 256)
+                                poke(dst + i + 4, lm / 16777216 % 256)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn sm_ap_loop state core {
+    rt = sm_read(state, 64)
+    loop {
+        live = sm_read_at(sm_read(state, 144) + core * 8)
+        when live == 0 {
+            bare.wait_irq()
+        }
+        otherwise {
+            st = bare.call(sm_read_at(rt), core)
+            when st == 4 {
+                bare.wait_irq()
+            }
+            otherwise {
+                when st == 3 || st == 0 {
+                    sm_release(state, core)
+                }
+                otherwise {
+                    bare.call(sm_read_at(rt + 8), core)
+                }
+            }
+        }
+    }
+}
+
+fn sm_ap_entry state {
+    when sm_read(state, 1472) != 0 {
+        ? sm_enable_x2apic(state) == 0 -> 0
+    }
+    rt = sm_read(state, 64)
+    core = sm_read(state, 24)
+    bare.call(sm_read_at(rt + 64))
+    bare.call(sm_read_at(rt + 88), core)
+    bare.call(sm_read_at(rt + 72), core)
+    v = lp_read(240)
+    lp_write(240, v + (1 - (v / 256 % 2)) * 256)
+    lp_write(128, 0)
+    lp_write(224, 4026531840)
+    lp_write(208, 0)
+    lp_write(800, 65536)
+    lp_write(848, 65536)
+    lp_write(864, 65536)
+    id = sm_apic_id()
+    sm_write_at(sm_read(state, 160) + core * 8, id)
+    sm_write_at(sm_read(state, 152) + core * 8, 1)
+    bare.wrmsr(0xc0000081, 0x0008001800000000)
+    bare.wrmsr(0xc0000082, sm_read_at(rt + 128))
+    bare.wrmsr(0xc0000084, 0x200)
+    bare.wrmsr(0xc0000101, 0)
+    bare.wrmsr(0xc0000102, sm_read(state, 168) + core * 160)
+    efer = bare.rdmsr(0xc0000080)
+    when efer % 2 == 0 { bare.wrmsr(0xc0000080, efer + 1) }
+    lp_write(992, 3)
+    lp_write(800, 131072 + 48)
+    lp_write(896, 2000000)
+    bare.call(sm_read_at(rt + 104))
+    sm_write(state, 32, 1)
+    sm_ap_loop(state, core)
+    -> 0
+}
+
+fn sm_tick state frame {
+    rt = sm_read(state, 64)
+    core = sm_cpu(state)
+    ? core <= 0 -> 0
+    ? frame == 0 -> 0
+    bare.call(sm_read_at(rt + 120))
+    slot = sm_slot(state, core)
+    ? slot == 0 -> 0
+    fr = frame - 0x600000
+    ? peek64(fr + 144) != 59 -> 0
+    st = bare.call(sm_read_at(rt), core)
+    when st == 4 || st == 3 {
+        bare.call(sm_read_at(rt + 16), core, frame)
+        poke64(fr + 136, sm_read_at(rt + 152))
+        poke64(fr + 144, 24)
+        poke64(fr + 152, 2)
+        poke64(fr + 160, sm_read(state, 184) + core * 4096 + 4096)
+        poke64(fr + 168, 32)
+        when st == 3 { sm_release(state, core) }
+    }
+    -> 0
+}
+
+fn sm_start state id {
+    rt = sm_read(state, 64)
+    ? sm_read(state, 48) == 0 -> 0
+    # A timeout belongs to this attempt; later APs must still be tried.
+    sm_write(state, 1464, 0)
+    when sm_x2apic() == 0 {
+        ? id > 255 -> 0
+    }
+    cap = sm_read(state, 56)
+    slot = sm_read(state, 40)
+    ? slot >= cap - 1 -> 0
+    core = slot + 1
+    ? bare.call(sm_read_at(rt + 80), core) == 0 -> 0
+    irqstack = sm_read(state, 1448) + core * 12288
+    tss = sm_read(state, 1456) + core * 104
+    ? bare.call(sm_read_at(rt + 144), core, tss, irqstack + 8192, irqstack + 12288) == 0 -> 0
+    sm_write(state, 24, core)
+    sm_write_at(sm_read(state, 160) + core * 8, id)
+    sm_write(state, 40, slot + 1)
+    poke32(12552, slot + 2)
+    cr3 = bare.call(sm_read_at(rt + 96), core)
+    bare.call(sm_read_at(rt + 112), state + 1376, state + 1384, state + 1392, state + 1400)
+    gdt = 28928 - 0x600000
+    sm_write_at(gdt + 0x600000, 0)
+    sm_write_at(gdt + 0x600000 + 8, 0x00cf9a000000ffff)
+    sm_write_at(gdt + 0x600000 + 16, 0x00cf92000000ffff)
+    sm_write_at(gdt + 0x600000 + 24, 0x00af9a000000ffff)
+    sm_write_at(gdt + 0x600000 + 32, 0x00af92000000ffff)
+    pb = 32512 - 0x600000
+    poke(pb + 0, 39)
+    poke(pb + 1, 0)
+    poke32(pb + 2, 28928)
+    gl = peek(state + 1376 - 0x600000) + peek(state + 1376 - 0x600000 + 1) * 256
+    gb = sm_read_at(state + 1384)
+    il = peek(state + 1392 - 0x600000) + peek(state + 1392 - 0x600000 + 1) * 256
+    ib = sm_read_at(state + 1400)
+    poke32(pb + 16, cr3)
+    poke(pb + 24, gl % 256)
+    poke(pb + 25, gl / 256)
+    poke64(pb + 26, gb)
+    poke(pb + 40, il % 256)
+    poke(pb + 41, il / 256)
+    poke64(pb + 42, ib)
+    poke64(pb + 56, sm_read_at(sm_read(state, 192) + core * 8))
+    poke64(pb + 64, sm_read_at(rt + 136))
+    sm_write(state, 32, 0)
+    sm_ipi(id, 50432)
+    lp_wait()
+    sm_delay(200000)
+    sm_ipi(id, 34048)
+    lp_wait()
+    sm_delay(20000)
+    sm_ipi(id, 1543)
+    lp_wait()
+    sm_delay(20000)
+    sm_ipi(id, 1543)
+    lp_wait()
+    i = 0
+    loop {
+        ? sm_read_at(sm_read(state, 152) + core * 8) != 0 -> 1
+        when i >= 1000000 {
+            sm_write(state, 1464, 1)
+            -> 0
+        }
+        bare.pause()
+        i = i + 1
+    }
+}
+
+fn smp_core op state a b c d e {
+    when op == 0 {
+        -> sm_cpu(state)
+    }
+    when op == 1 {
+        sm_lock(state)
+        -> 0
+    }
+    when op == 2 {
+        sm_unlock(state)
+        -> 0
+    }
+    when op == 3 {
+        sm_unlock_all(state)
+        -> 0
+    }
+    ? op == 4 -> sm_read32(state, 16)
+    when op == 5 {
+        ? sm_read32(state, 0) == 0 -> 0
+        ? sm_read32(state, 8) > 0 -> 1
+        -> 0
+    }
+    when op == 6 {
+        cap = sm_read(state, 56)
+        ? a <= 0 || a >= cap -> 0
+        ? sm_read_at(sm_read(state, 152) + a * 8) == 0 -> 0
+        ? sm_read_at(sm_read(state, 144) + a * 8) != 0 -> 0
+        -> 1
+    }
+    when op == 7 {
+        cap = sm_read(state, 56)
+        ? a <= 0 || a >= cap -> 0
+        sm_write_at(sm_read(state, 136) + a * 8, b)
+        sm_write_at(sm_read(state, 144) + a * 8, 1)
+        id = sm_read_at(sm_read(state, 160) + a * 8)
+        sm_ipi(id, 16384 + 49)
+        lp_wait()
+        -> 0
+    }
+    when op == 8 {
+        sm_release(state, a)
+        -> 0
+    }
+    when op == 9 {
+        -> sm_slot(state, a)
+    }
+    when op == 10 {
+        -> sm_start(state, a)
+    }
+    when op == 11 {
+        rt = sm_read(state, 64)
+        core = sm_read_at(a + 136)
+        sm_write_at(a + 128, 0)
+        sm_lock(state)
+        # Native Ring-0 Wave service syscalls use the service-aware entry.
+        bare.wrmsr(0xc0000082, sm_read_at(rt + 160))
+        bare.call(sm_read_at(rt + 32), core)
+        rc = bare.call(sm_read_at(rt + 56), sm_read_at(a), sm_read_at(a + 40), sm_read_at(a + 32), sm_read_at(a + 24))
+        exited = bare.call(sm_read_at(rt + 48))
+        bare.call(sm_read_at(rt + 40), core)
+        bare.wrmsr(0xc0000082, sm_read_at(rt + 128))
+        when exited != 0 {
+            sm_write_at(a + 128, 1)
+            sm_release(state, core)
+        }
+        sm_unlock_all(state)
+        -> rc
+    }
+    when op == 12 {
+        sm_write(state, 64, a)
+        -> 0
+    }
+    when op == 13 {
+        cap = sm_read(state, 56)
+        ? a <= 0 || a >= cap -> 0
+        -> sm_read_at(sm_read(state, 1440) + a * 8)
+    }
+    when op == 14 {
+        cap = sm_read(state, 56)
+        ? a <= 0 || a >= cap -> 0
+        sm_write_at(sm_read(state, 1440) + a * 8, b)
+        -> 0
+    }
+    when op == 15 {
+        cap = sm_read(state, 56)
+        ? a < 0 || a >= cap -> 0
+        -> sm_read(state, 168) + a * 160
+    }
+    when op == 16 {
+        sm_tick(state, a)
+        -> 0
+    }
+    when op == 17 {
+        rt = sm_read(state, 64)
+        core = sm_cpu(state)
+        bare.call(sm_read_at(rt + 24), core)
+        sm_release(state, core)
+        bare.call(sm_read_at(rt + 152))
+        -> 0
+    }
+    when op == 20 {
+        ? sm_read(state, 48) != 0 -> 0
+        sm_write(state, 72, a)
+        sm_write(state, 80, b)
+        sm_write(state, 88, 28672 + (c - a))
+        sm_write(state, 96, 28672 + (d - a))
+        sm_write(state, 128, 0)
+        sm_write(state, 120, 0x2800000)
+        sm_write(state, 64, e)
+        ? b == 0 -> 0
+        ? b >= 256 -> 0
+        ? sm_tables(state) == 0 -> 0
+        rt = sm_read(state, 64)
+        when sm_read_at(rt + 168) != 0 {
+            ? bare.call(sm_read_at(rt + 168), sm_read(state, 56)) == 0 -> 0
+        }
+        sm_tramp_install(state)
+        sm_write(state, 48, 1)
+        -> 0
+    }
+    when op == 21 {
+        sm_ap_entry(state)
+        -> 0
+    }
+    when op == 18 {
+        ? sm_cpu(state) != 0 -> 1
+        -> 0
+    }
+    ? op == 19 -> sm_apic_id()
+    ? op == 22 -> sm_enable_x2apic(state)
+    -> 0
+}

@@ -1,0 +1,304 @@
+# Native console, input polling and language-facing platform slots.
+unified {
+    i: 0.8
+}
+
+fn kn_ref ctx field -> peek64(ctx - 0x600000 + field * 8)
+
+fn kn_copy dst src n {
+    d = dst - 0x600000
+    s = src - 0x600000
+    i = 0
+    loop {
+        when i + 8 > n { break }
+        poke64(d + i, peek64(s + i))
+        i = i + 8
+    }
+    loop {
+        ? i >= n -> dst
+        poke(d + i, peek(s + i))
+        i = i + 1
+    }
+}
+
+fn kn_string dst src {
+    d = dst - 0x600000
+    s = src - 0x600000
+    i = 0
+    loop {
+        ch = peek(s + i)
+        poke(d + i, ch)
+        ? ch == 0 -> 0
+        i = i + 1
+    }
+}
+
+fn kn_putc ch {
+    loop {
+        when bare.in8(0x3fd) / 32 % 2 != 0 { break }
+    }
+    bare.out8(0x3f8, ch)
+    -> 0
+}
+
+fn kn_serial addr n {
+    p = addr - 0x600000
+    i = 0
+    last = 0
+    loop {
+        ? i >= n -> 0
+        ch = peek(p + i)
+        when ch == 10 && last != 13 { kn_putc(13) }
+        kn_putc(ch)
+        last = ch
+        i = i + 1
+    }
+}
+
+fn kn_hex val {
+    i = 4096
+    loop {
+        ? i == 0 -> 0
+        ch = val / i % 16
+        when ch < 10 { kn_putc(ch + 48) }
+        otherwise { kn_putc(ch + 87) }
+        i = i / 16
+    }
+}
+
+fn kn_echo ch {
+    when peek32(0x30c0) != 0 { kn_putc(ch) }
+    -> 0
+}
+
+fn kn_usb_requeue ctx {
+    slot = peek32(0x3088)
+    dci = peek32(0x308c)
+    idx = peek32(0x30ac)
+    cycle = peek32(0x30b0)
+    ? slot == 0 || dci == 0 -> 0
+    ring = 0x1480000 + (slot * 32 + dci) * 256
+    writer = kn_ref(ctx, 0)
+    when idx == 15 {
+        trb = ring + 240
+        bare.call(writer, trb, ring)
+        bare.call(writer, trb + 4, 0)
+        bare.call(writer, trb + 8, 0)
+        bare.call(writer, trb + 12, 6146 + cycle)
+        idx = 0
+        cycle = 1 - cycle
+    }
+    trb = ring + idx * 16
+    bare.call(writer, trb, 0x1451000)
+    bare.call(writer, trb + 4, 0)
+    bare.call(writer, trb + 8, 8)
+    bare.call(writer, trb + 12, 1056 + cycle)
+    bare.call(writer, peek64(0x3094) + slot * 4, dci)
+    poke32(0x30ac, idx + 1)
+    poke32(0x30b0, cycle)
+}
+
+fn kn_usb_poll ctx {
+    ? peek32(0x3090) != 1 -> 0
+    rt = peek64(0x309c)
+    idx = peek32(0x30a4)
+    cycle = peek32(0x30a8)
+    n = 0
+    loop {
+        ? n >= 16 -> 0
+        trb = 0x1442000 + idx * 16
+        ctrl = bare.call(kn_ref(ctx, 1), trb + 12)
+        ? ctrl % 2 != cycle -> 0
+        typ = ctrl / 1024 % 64
+        slot = ctrl / 16777216
+        dci = ctrl / 65536 % 32
+        ? typ == 32 && peek32(0x30c8) != 0 && slot == peek32(0x30b4) && dci == peek32(0x30b8) -> 0
+        idx = idx + 1
+        when idx == 16 {
+            idx = 0
+            cycle = 1 - cycle
+        }
+        bare.call(kn_ref(ctx, 2), rt + 56, 0x1442008 + idx * 16)
+        poke32(0x30a4, idx)
+        poke32(0x30a8, cycle)
+        when typ == 32 && slot == peek32(0x3088) && dci == peek32(0x308c) { kn_usb_requeue(ctx) }
+        n = n + 1
+    }
+}
+
+fn kn_usb_key ctx {
+    kn_usb_poll(ctx)
+    ? peek32(0x3088) == 0 -> 0 - 1
+    rep = 0x1451000 - 0x600000
+    key = peek(rep + 2)
+    mods = peek(rep)
+    prev = kn_ref(ctx, 3) - 0x600000
+    old = peek(prev)
+    poke(prev, key)
+    ? key == 0 || key == old -> 0 - 1
+    when key >= 4 && key <= 29 {
+        ch = 97 + key - 4
+        when mods / 2 % 2 != 0 || mods / 32 % 2 != 0 { ch = ch - 32 }
+        -> ch
+    }
+    ? key >= 30 && key <= 38 -> 49 + key - 30
+    ? key == 39 -> 48
+    ? key == 40 -> 10
+    ? key == 42 -> 8
+    ? key == 44 -> 32
+    -> 0 - 1
+}
+
+fn kn_uart {
+    ch = bare.in8(0x3f8)
+    ? ch == 13 -> 10
+    -> ch
+}
+
+fn kn_tick ctx {
+    ? peek32(0x30c8) == 0 -> 0
+    n = 0
+    loop {
+        when n >= 16 || bare.in8(0x3fd) % 2 == 0 { break }
+        bare.call(kn_ref(ctx, 4), kn_uart())
+        n = n + 1
+    }
+    key = kn_usb_key(ctx)
+    when key >= 0 { bare.call(kn_ref(ctx, 4), key) }
+    -> 0
+}
+
+fn kn_read ctx {
+    waiting = kn_ref(ctx, 6) - 0x600000
+    poke32(waiting, 1)
+    loop {
+        bare.call(kn_ref(ctx, 7))
+        bare.sti()
+        key = 0 - 1
+        serial = peek32(0x30c8) == 0
+        when serial && bare.in8(0x3fd) % 2 != 0 { key = kn_uart() }
+        otherwise {
+            key = bare.call(kn_ref(ctx, 5))
+            when key < 0 && serial { key = kn_usb_key(ctx) }
+        }
+        when key >= 0 {
+            kn_echo(key)
+            poke32(waiting, 0)
+            -> key
+        }
+        bare.call(kn_ref(ctx, 8))
+        when bare.call(kn_ref(ctx, 9)) == 0 { bare.call(kn_ref(ctx, 10)) }
+        bare.wait_irq()
+        when bare.call(kn_ref(ctx, 9)) == 0 { bare.call(kn_ref(ctx, 11)) }
+    }
+}
+
+fn kn_arg off -> peek64(0xda000 + off) % 0x100000000
+
+fn kn_lang ctx {
+    op = peek64(0xda018)
+    result = 0
+    display = peek32(0x1014)
+    when op == 70 || op == 71 || op == 86 { result = 3 }
+    when op == 73 {
+        result = 12 + (display != 0) + 2 * (peek32(0x200c) != 0)
+        poke32(0x3018, result)
+    }
+    when op == 74 || op == 75 || op == 82 || op == 85 {
+        bare.call(kn_ref(ctx, 7))
+        when op == 74 && display {
+            result = peek32(0x3018)
+            when result == 0 { result = 15 }
+        }
+        when op == 75 { result = peek32(0x3000) }
+        when op == 82 { result = peek32(0x3004) }
+        when op == 85 {
+            when peek32(0x200c) == 0 {
+                poke32(0x2000, 0x2100)
+                poke32(0x2004, 0)
+                poke32(0x2008, 0)
+                poke32(0x200c, 1)
+            }
+            result = display
+        }
+    }
+    when op == 76 { result = peek32(0x1004) }
+    when op == 77 { result = peek32(0x1008) }
+    when op == 78 { result = display }
+    when op == 79 {
+        fb = peek32(0x1000)
+        pitch = peek32(0x100c)
+        when fb != 0 && pitch != 0 {
+            addr = (fb + kn_arg(0x88) * pitch + kn_arg(0x80) * 4) % 0x100000000
+            poke32(addr - 0x600000, kn_arg(0x90))
+        }
+        result = 1
+    }
+    when op == 110 {
+        bare.call(kn_ref(ctx, 12))
+        bare.call(kn_ref(ctx, 13))
+    }
+    when op == 110 || op == 114 || op == 115 { result = peek32(kn_ref(ctx, 14) - 0x600000) }
+    when op == 111 { bare.call(kn_ref(ctx, 15), kn_arg(0x80)) }
+    when op == 112 {
+        poke32(kn_ref(ctx, 16) - 0x600000, kn_arg(0x80))
+        poke32(kn_ref(ctx, 17) - 0x600000, kn_arg(0x90))
+        poke32(kn_ref(ctx, 18) - 0x600000, kn_arg(0xa0))
+        poke32(kn_ref(ctx, 19) - 0x600000, kn_arg(0xb0))
+    }
+    when op == 113 {
+        req = kn_ref(ctx, 20)
+        p = req - 0x600000
+        poke64(p, kn_arg(0x80))
+        poke64(p + 8, kn_arg(0x90))
+        poke64(p + 16, kn_arg(0xa0))
+        poke64(p + 24, kn_arg(0xb0))
+        poke64(p + 32, kn_arg(0xc0))
+        bare.call(kn_ref(ctx, 21), req)
+    }
+    poke64(0xda028, result)
+    poke64(0xda030, 0)
+    -> result
+}
+
+fn kernel_native op ctx a b c d e {
+    ? op == 0 -> kn_copy(a, b, c)
+    ? op == 1 -> kn_string(a, b)
+    ? op == 2 -> kn_putc(a)
+    ? op == 3 -> kn_serial(a, b)
+    ? op == 4 -> kn_hex(a)
+    ? op == 5 -> kn_usb_key(ctx)
+    ? op == 6 -> kn_echo(a)
+    ? op == 7 -> kn_tick(ctx)
+    ? op == 8 -> kn_read(ctx)
+    ? op == 9 -> kn_lang(ctx)
+    when op == 10 {
+        poke64(0xe0008, kn_ref(ctx, 22))
+        poke64(0xe0010, 1)
+        poke64(0xd8008, kn_ref(ctx, 23))
+        poke64(0xd8010, 1)
+        poke64(0xd9008, kn_ref(ctx, 24))
+        poke64(0xd9010, 1)
+        poke64(0xda008, kn_ref(ctx, 25))
+        poke64(0xda010, 1)
+        -> 0
+    }
+    when op == 11 {
+        pool = bare.call(kn_ref(ctx, 26), 64)
+        ? pool < 0 -> 0
+        -> pool
+    }
+    when op == 12 {
+        bare.call(kn_ref(ctx, 27))
+        bare.call(kn_ref(ctx, 28), 83, 0, 0, 0)
+        node = bare.call(kn_ref(ctx, 28), 2, 577, 0)
+        when node >= 0 {
+            poke64(kn_ref(ctx, 29) - 0x600000, b)
+            kn_copy(kn_ref(ctx, 30), a, b)
+            bare.call(kn_ref(ctx, 28), 1, node, 0)
+        }
+        -> 0
+    }
+    ? op == 13 -> bare.call(kn_ref(ctx, 31), kn_ref(ctx, 32))
+    -> 0
+}

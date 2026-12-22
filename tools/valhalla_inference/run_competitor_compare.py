@@ -211,7 +211,8 @@ def main() -> int:
 
     apply_resource_budget()
     apply_gpu_env()
-    os.environ.setdefault("VALHALLA_BASE_NO_SERVE", "1")
+    # One engine process keeps the LM. Do not force a fresh process per question.
+    os.environ.pop("VALHALLA_BASE_NO_SERVE", None)
     backbone = args.backbone or benchmark_calibration_lm()
     os.environ["VALHALLA_LM_MODEL"] = backbone
 

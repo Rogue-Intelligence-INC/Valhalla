@@ -48,7 +48,7 @@ tokenizers = { version = "0.20", optional = true }
 
 [features]
 default = ["patch-lm"]
-patch-lm = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers"]
+patch-lm = ["dep:candle-core", "dep:candle-nn", "dep:candle-transformers", "dep:tokenizers", "candle-core/cuda", "candle-nn/cuda", "candle-transformers/cuda"]
 
 [[bin]]
 name = "valhalla_dl_front_smoke"

@@ -4,10 +4,10 @@
 use val/hw
 use val/dev
 
-buf cpu_ids 32
 cpu_n = 1
 cpu_online = 1
 cpu_ready = 0
+cpu_x2apic_needed = 0
 
 fn cpu_count {
     -> cpu_online
@@ -92,18 +92,40 @@ fn acpi_u32 addr {
     -> hw_r8(addr) + hw_r8(addr + 1) * 256 + hw_r8(addr + 2) * 65536 + hw_r8(addr + 3) * 16777216
 }
 
+fn acpi_u64 addr {
+    -> acpi_u32(addr) + acpi_u32(addr + 4) * 4294967296
+}
+
 fn acpi_find_madt rsdp {
-    rsdt = acpi_u32(rsdp + 16)
-    ? rsdt == 0 -> 0
-    ? acpi_sig(rsdt, 82, 83, 68, 84) == 0 -> 0
-    len = acpi_u32(rsdt + 4)
+    revision = hw_r8(rsdp + 15)
+    use_xsdt = 0
+    table = 0
+    entry_size = 4
+    when revision >= 2 {
+        table = acpi_u64(rsdp + 24)
+        use_xsdt = 1
+        entry_size = 8
+    }
+    when use_xsdt == 0 {
+        table = acpi_u32(rsdp + 16)
+    }
+    ? table == 0 -> 0
+    when use_xsdt == 1 {
+        ? acpi_sig(table, 88, 83, 68, 84) == 0 -> 0
+    }
+    when use_xsdt == 0 {
+        ? acpi_sig(table, 82, 83, 68, 84) == 0 -> 0
+    }
+    len = acpi_u32(table + 4)
     ? len < 36 -> 0
-    ? acpi_sum(rsdt, len) != 0 -> 0
-    n = (len - 36) / 4
+    ? acpi_sum(table, len) != 0 -> 0
+    n = (len - 36) / entry_size
     i = 0
     loop {
         ? i >= n -> 0
-        ent = acpi_u32(rsdt + 36 + i * 4)
+        ent = 0
+        when use_xsdt == 1 { ent = acpi_u64(table + 36 + i * 8) }
+        when use_xsdt == 0 { ent = acpi_u32(table + 36 + i * 4) }
         when acpi_sig(ent, 65, 80, 73, 67) == 1 {
             elen = acpi_u32(ent + 4)
             when elen >= 36 {
@@ -132,53 +154,106 @@ fn cpu_note_print {
     putchar(80)
     putchar(85)
     putchar(32)
-    putchar(48 + cpu_online)
+    n = cpu_online
+    d = 1
+    loop {
+        when n / d < 10 { break }
+        d = d * 10
+    }
+    loop {
+        putchar(48 + n / d % 10)
+        when d == 1 { break }
+        d = d / 10
+    }
     putchar(10)
     -> 0
+}
+
+fn cpu_entry_enabled madt off kind elen {
+    enabled = 0
+    when kind == 0 {
+        when elen >= 8 {
+            flags = acpi_u32(madt + off + 4)
+            enabled = hw_bit(flags, 0)
+        }
+    }
+    when kind == 9 {
+        when elen >= 16 {
+            flags = acpi_u32(madt + off + 8)
+            enabled = hw_bit(flags, 0)
+            when enabled == 1 { cpu_x2apic_needed = 1 }
+        }
+    }
+    -> enabled
+}
+
+fn cpu_entry_id madt off kind {
+    id = 0
+    when kind == 0 { id = hw_r8(madt + off + 3) }
+    when kind == 9 { id = acpi_u32(madt + off + 4) }
+    -> id
+}
+
+fn cpu_scan_count madt {
+    len = acpi_u32(madt + 4)
+    off = 44
+    n = 0
+    loop {
+        ? len < off + 2 -> n
+        kind = hw_r8(madt + off)
+        elen = hw_r8(madt + off + 1)
+        ? elen < 2 -> n
+        ? off + elen > len -> n
+        when cpu_entry_enabled(madt, off, kind, elen) == 1 { n = n + 1 }
+        off = off + elen
+    }
+    -> n
 }
 
 fn val_cpu_boot {
     ? hw_bare() == 0 -> 1
     ? cpu_ready -> cpu_online
+    cpu_x2apic_needed = 0
     cpu_n = 1
     cpu_online = 1
     rsdp = acpi_find_rsdp()
     madt = 0
     when rsdp != 0 { madt = acpi_find_madt(rsdp) }
+    when madt != 0 { cpu_n = cpu_scan_count(madt) }
+    when cpu_n < 1 { cpu_n = 1 }
+    # Discovered CPU count; 12504 remains the process-table limit.
+    poke32(12548, cpu_n)
+    bsp = cpu_lapic_on()
+    syscall.hw(68, 0, 0)
+    when cpu_x2apic_needed == 1 {
+        when syscall.hw(72, 0, 0) != 1 { cpu_x2apic_needed = 2 }
+    }
+    full_bsp = syscall.hw(71, 0, 0)
+    when full_bsp >= 0 { bsp = full_bsp }
+    poke32(12500, 1)
+    cpu_online = 1
     when madt != 0 {
         len = acpi_u32(madt + 4)
         off = 44
-        cpu_n = 0
+        seen = 0
         loop {
+            when seen >= cpu_n { break }
             when len < off + 2 { break }
-            when cpu_n >= 8 { break }
             kind = hw_r8(madt + off)
             elen = hw_r8(madt + off + 1)
             when elen < 2 { break }
-            when kind == 0 {
-                when elen >= 8 {
-                    flags = acpi_u32(madt + off + 4)
-                    when hw_bit(flags, 0) == 1 {
-                        poke32(cpu_ids + cpu_n * 4, hw_r8(madt + off + 3))
-                        cpu_n = cpu_n + 1
+            when off + elen > len { break }
+            when cpu_entry_enabled(madt, off, kind, elen) == 1 {
+                id = cpu_entry_id(madt, off, kind)
+                when kind != 9 || cpu_x2apic_needed == 1 {
+                    when id != bsp {
+                        when syscall.hw(69, id, 0) == 1 { cpu_online = cpu_online + 1 }
                     }
                 }
+                seen = seen + 1
             }
             off = off + elen
         }
-        when cpu_n < 1 { cpu_n = 1 }
-    }
-    bsp = cpu_lapic_on()
-    syscall.hw(68, 0, 0)
-    cpu_online = 1
-    i = 0
-    loop {
-        when i >= cpu_n { break }
-        id = peek32(cpu_ids + i * 4)
-        when id != bsp {
-            when syscall.hw(69, id, 0) == 1 { cpu_online = cpu_online + 1 }
-        }
-        i = i + 1
     }
     poke32(12500, cpu_online)
     cpu_ready = 1

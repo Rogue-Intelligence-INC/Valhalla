@@ -17,19 +17,19 @@ Val-OS 的目标是系统内零 C 文件：系统逻辑全部用 Wave 写，机�
 | 系统调用参数检查 | `val/ksvc_abi.wave` | `ksvc_abi(mode,state,...)` |
 | 其余系统服务 | `val/vfs.wave`、`val/ksvc.wave`、`val/nsvc.wave`、`val/psvc.wave` 等 | 服务包（SVCP）装入后按寄存器约定调用，逻辑已在 Wave |
 
-还剩的系统内 C 文件：
+过渡期仍链接的系统内 C 文件：
 
-| 文件 | 行数 | 职责 |
-|---|---|---|
-| `bare/kernel.c` | 3337 | 系统调用分发、进程表/调度、fd 表与管道、Tile/Fate/GPU 分发胶水、服务包装载与进入/离开约定、用户程序装载与执行、`os_boot`/`kmain`、硬件探测、看门狗与崩溃记录 |
-| `bare/cpu.c` | 211 | IRQ 分发（已转调 `irq_core`）、故障打印、AP 的 TSS 描述符（已转调 `irq_core`）、`lgdt/lidt/ltr` 与 SSE 初始化、`cpu_init` |
-| `bare/smp.c` | 496 | LAPIC 读写、内核自旋锁、核占用表、INIT/SIPI 启动序列、AP 主循环、AP 系统调用入口与进出用户态的寄存器切换（裸汇编部分） |
+| 文件 | 职责 |
+|---|---|
+| `bare/kernel.c` | 系统调用分发、进程表/调度、fd 表与管道、Tile/Fate/GPU 分发胶水、服务包装载与进入/离开约定、用户程序装载与执行、启动 API 适配器、`os_boot`、硬件探测、看门狗与崩溃记录 |
+
+`bare/cpu.c` 已删除。`bare/smp.c` 是未链接的旧实现参考，不能与新 `smp_core.wave` 同时链接；完整零 C 目标尚未完成，见下方当前状态。
 
 不在系统内的宿主文件保持不变：`bare/mkimg.c`（宿主打包工具）、`bare/boot.S`、`bare/stage2.S`、`bare/start.S`、`bare/irq.S`、`bare/smp_tramp.S`、`bare/wave_native.S`，以及 wave-stage0 编译器本身。
 
 ## 设计原则
 
-1. **沿用已验证的原生模块模式。** 每个新模块写成 `fn xxx_core op state a b c d e f`（参数超过 6 个时最后一个为 mapper 回调，照 `blk_core`），用 `--static --native-entry xxx_core` 编译，字节以 `.inc` 形式由 `bare/wave_native.S` 的 `wave_entry` 宏挂接。`build.ps1` 的原生模块列表统一追加。
+1. **沿用已验证的原生模块模式。** 原生入口使用七个机器字参数，参数名称按模块调整（例如 `op state nr a b c unused_g`；`blk_core` 的 mapper 位于最后一个参数）。用 `--static --native-entry xxx_core` 编译，字节以 `.inc` 形式由 `bare/wave_native.S` 的 `wave_entry` 宏挂接。`build.ps1` 的原生模块列表统一追加。
 2. **状态表按探测结果增长，不设写死上限。** 卷容器表已经是这个模式（起始表装满后从 extent 堆划新段并记进容器图）。处理器表、进程表、fd 表照此办理：起始段在模块状态块里，装满后从页池划新页并链接，计数与上限都来自运行时探测，不出现 `CPU_MAX` 式的常数。
 3. **只在汇编层留机器原语。** 寄存器切换、入口跳板、`lretq` 返回用户态、INIT/SIPI 的跳板代码留在 `.S`；其余逻辑（判断、循环、表管理、打印）全部进 Wave。编译器已提供的 `bare.load_gdt`、`bare.load_idt`、`bare.load_tr`、`bare.load_cr0/cr3/cr4`、`bare.cr0/cr2/cr3/cr4`、`bare.sti/cli/hlt`、`bare.segments`、`bare.in8/out8/in16/out16/in32/out32`、`bare.cas32`、`bare.rdmsr/wrmsr`、`bare.tsc`、`bare.invlpg` 足够表达 `cpu.c`/`smp.c` 的非裸汇编部分，不需要先改编译器。
 4. **对外行为不变。** 串口横幅（`Val boot 16` … `Val jump Wave`）、shell 命令、syscall 编号、`syscall.hw` 50–63、桌面行为全部保持，`check.ps1` 的 216 条断言就是回归门禁。
@@ -42,6 +42,14 @@ Val-OS 的目标是系统内零 C 文件：系统逻辑全部用 Wave 写，机�
 2. **按数分配。** 每核的根页表、栈、AP 中断栈从 `mmu_core` 的页池按需取页（取页动作发生时计数才增长），物理址写进处理器表行里，不再用 `基址+核号*步长` 公式——顺带消除现有公式在核号变大时与 IRQ 栈固定地址的潜在重叠。GDT 按 `9+2*(核数-1)` 项在页池中划出整表，BSP 的 TSS 占第 8 项，每个 AP 的 TSS 描述符占一对项，序号写进处理器表行。
 3. **驱动选择。** `place_core(核数)`、`psvc` 的目标核、内核的忙闲标志位图（现在写在 12508 起的一排槽位）全部改读处理器表：行数即核数，`jobs` 的 CORE 列、`cpus` 的返回值与之同源。`cpus` 打印走多位小数输出（已有），启动串口的 `CPU n` 打印改多位数。
 4. **退化规则。** 池子取不到页时停在上一个可用核数并继续启动（与设备清单 96 项上限、容器表增长的现有退化方式一致），串口照常打印实际上线的核数。QEMU 侧的验证阶梯：`-smp 2`（现有）→ `-smp 4` → `-smp 8` → `-smp 16` 逐级确认，APIC id 的分布以 QEMU 实际给出的为准，不预设。
+
+## 共享内存约定
+
+- `12500`（`0x30D4`）：实际上线核心数，用于显示。
+- `12504`（`0x30D8`）：进程表上限，不再兼作 CPU 计数。
+- `12548`（`0x3104`）：固件发现的核心数，供 SMP 建表使用。
+- `12552`（`0x3108`）：已分配核心数（BSP 加已尝试的 AP 槽），供调度器遍历；offline 核会被跳过。
+- 旧的 `12508` 起忙碌位图不再由当前 C 调度路径写入，`place_core` 直接经 op70 查询 Wave 核状态。
 
 ## 模块映射（C 函数分组 → Wave 模块）
 
@@ -102,13 +110,22 @@ fd 表、每 fd 的节点/偏移、管道缓冲与读写、`stdio_restore` 搬�
 5. `proc_core.wave`：替换进程管理，裸汇编切换收进 `.S`。
 6. `sys_core.wave`：替换分发主体，`kernel.c` 删除。最后全仓搜索确认 `bare/` 下无 `.c`（`mkimg.c` 是宿主工具，按上表保留并在此注明）。
 
+## 当前状态与验收边界
+
+- 当前 `build.ps1` 实际注册的原生模块是 `gpu_cpu`、`gpu_transport`、`ksvc_abi`、`mmu_core`、`cpu_core`、`smp_core`、`irq_core`、`ata_core`、`ps2_core`、`blk_core`、`tile_core`、`fate_core`、`fd_core`、`boot_core`、`proc_core` 和 `sys_core`。`sys_core` 已接入系统调用路由、文件/VFS 操作、用户字符串复制和 WAVE 加载；其余 C 处理器和回调仍为过渡实现。
+- `bare/start.S` 已通过 `boot_main` 进入 `boot_core`；`proc_core` 已验证启动表、tick、restore/resume、PID/exec/wait、fault/watch、op 6、op 7（nest_restore）、op 8（resume_slot）、op 9（slot_by_pid）和 AP 回调。`idle_run_bg` 的 C 部分只保留直接 `idle_save` continuation 和对 native op 8 的调用，`bare/kernel.c` 仍保留硬件、部分 syscall、服务包装载和启动回调，零运行时 C 的目标尚未完成。新修复不引入新的 C 业务逻辑，机器胶水仅负责现有接口。
+- 近期增量已通过 `build.ps1` 和快速 `fs`、`root`、`guest`、`process-session`、`smp` 验证；当前变更后的完整默认 `check.ps1` 回归仍待执行，之前的全量通过结果不代替本次验证。
+- `proc_core` 的 op 6 已采用安全拆分：Wave 只负责选择可后台运行的 slot 并正常返回；C 直接执行 `idle_save` 保存 continuation，再调用已验证的 native op 8 恢复进程。Wave 不再通过 `bare.call` 保存或恢复 continuation，避免 reusable-stack EXC。快速 `process-session` 和 `smp` 验证通过。
+- AP GS/KernelGSBase、`ap_resume_user` 四参数 ABI、op70 空闲核查询、共享内存槽位和 AP 超时重试已修正。MADT 两遍扫描、type 9/full-ID 映射和 x2APIC MSR 后端已加入，但大 APIC/x2APIC 的真实硬件或 QEMU 验证仍待执行。
+- 每个后续迁移步骤执行 `build.ps1` 和对应的快速模块验证；迁移阶段完成后再运行完整 `check.ps1`。文档中的设计目标不能替代构建和 QEMU 结果。
+
 ## 风险与对策
 
 - **AP 启动时序敏感**：INIT/SIPI 的延时与重试次数、跳板 GDT 的自修改都保留现有数值搬进 Wave，不在迁移时调参。
-- **入口寄存器约定**：原生模块的入参顺序（op、state、a、b、c、d、e、mapper）与 `wave_native.S` 现有宏对齐，每加一个模块在同一文件里加对应宏，不改既有挂接。
+- **入口寄存器约定**：原生模块使用七个机器字入参，参数名称因模块而异，与 `wave_native.S` 的 `wave_entry` 宏对齐；mapper 等回调只在特定模块占用最后一个参数。每加一个模块在同一文件里加对应宏，不改既有挂接。
 - **服务包调用约定**：`ksvc/vfs/nsvc/psvc` 的进入/离开是寄存器级约定，迁移时只搬决策逻辑，裸汇编原样收进 `.S`。
 - **页表地址变更**：每核根页表改分配制后，`mmu_ap_cr3` 返回处理器表行里的地址；切换 CR3 的裸汇编（`bare.load_cr3`）用 `module` 侧给出的物理址。
-- **核数超过 255 的 APIC id**：MADT 的 LAPIC 条目按 32 位读，矩阵按处理器表行索引，不用 APIC id 作数组下标。
+- **大 APIC ID/x2APIC**：MADT type 9 使用 32 位 ID，核心表按行索引，不用 APIC ID 作数组下标；legacy type 0 仍为 8 位，未启用 x2APIC 的大 ID 明确失败，不静默截断。
 
 ## 非目标
 

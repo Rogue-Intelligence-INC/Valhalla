@@ -63,14 +63,38 @@ class RunMetrics:
         }
 
 
+_LM_KEEP: dict[str, tuple[Any, Any]] = {}
+
+
+def release_cached_lm() -> None:
+    """Drop the process-local LM kept across full-context questions."""
+    _LM_KEEP.clear()
+    try:
+        import gc
+
+        gc.collect()
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
 def _load_lm_and_tokenizer(backbone: str):
     from test_context_arch_compare import resolve_lm_path  # noqa: WPS433
     from loader import ValhallaLLM  # noqa: WPS433
     from transformers import AutoTokenizer  # type: ignore
 
     path = resolve_lm_path(backbone)
-    tok = AutoTokenizer.from_pretrained(str(path), trust_remote_code=True)
+    key = str(path)
+    hit = _LM_KEEP.get(key)
+    if hit is not None:
+        print(f"    LM kept: {key}", flush=True)
+        return hit
+    tok = AutoTokenizer.from_pretrained(key, trust_remote_code=True)
     lm = ValhallaLLM(path)
+    _LM_KEEP[key] = (lm, tok)
     return lm, tok
 
 
@@ -138,14 +162,27 @@ def run_valhalla_base(
     score_fn: Callable[[str, dict], bool],
     proactive: bool = True,
 ) -> RunMetrics:
-    from benchmark_env import apply_resource_budget, production_valhalla_base_kwargs  # noqa: WPS433
+    from benchmark_env import apply_resource_budget, production_valhalla_base_kwargs, valhalla_serve  # noqa: WPS433
     from valhalla_base import ValhallaBase  # noqa: WPS433
 
     apply_resource_budget()
+    # The Python full-context LM and the engine LM must not both sit on the GPU.
+    release_cached_lm()
     m = RunMetrics()
     base = ValhallaBase(**production_valhalla_base_kwargs(lm_model=backbone, max_new=128))
 
-    for item in items:
+    # One serve process for the whole arm. Weights stay in the engine cache
+    # across questions; each question still sends its own context.
+    with valhalla_serve():
+        _run_valhalla_questions(
+            base, items, score_fn=score_fn, proactive=proactive, metrics=m
+        )
+    return m
+
+
+def _run_valhalla_questions(base, items, *, score_fn, proactive: bool, metrics: RunMetrics) -> None:
+    for index, item in enumerate(items, 1):
+        print(f"    [{index}/{len(items)}] {item.get('id', '')}", flush=True)
         corpus = [ln for ln in (item.get("corpus") or item.get("session_lines") or []) if ln.strip()]
         q = str(item.get("question") or item.get("prompt") or "")
         ref = item.get("reference_answer") or item.get("answer") or item.get("gold")
@@ -172,19 +209,18 @@ def run_valhalla_base(
                 pdoc = base.proactive_idle()
                 p = pdoc.get("proactive") or {}
                 if p.get("emitted"):
-                    m.proactive_emitted += 1
+                    metrics.proactive_emitted += 1
             except Exception:
                 pass
 
         ok = score_fn(ans, item)
-        m.n += 1
-        m.correct += int(ok)
-        m.tokens_prompt_cum += int(doc.get("telemetry", {}).get("lm_prefill_tokens") or len(q.split()) * 4)
-        m.tokens_decode_cum += 64
-        m.latency_ms_cum += dt
-        m.session_reload_bytes_cum += wire_reload - wire_before
-        m.rows.append({"id": item.get("id"), "correct": ok, "decode_path": (doc.get("rows") or [{}])[0].get("decode_path")})
-    return m
+        metrics.n += 1
+        metrics.correct += int(ok)
+        metrics.tokens_prompt_cum += int(doc.get("telemetry", {}).get("lm_prefill_tokens") or len(q.split()) * 4)
+        metrics.tokens_decode_cum += 64
+        metrics.latency_ms_cum += dt
+        metrics.session_reload_bytes_cum += wire_reload - wire_before
+        metrics.rows.append({"id": item.get("id"), "correct": ok, "decode_path": (doc.get("rows") or [{}])[0].get("decode_path")})
 
 
 def _mem0_local_memory(persist_dir: str):

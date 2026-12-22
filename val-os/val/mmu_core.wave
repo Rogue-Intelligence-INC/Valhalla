@@ -1,5 +1,11 @@
 # Runtime x86-64 page tables. Stage2 supplies the initial identity map.
-# State holds the page-pool index, BSP stack page table and eight CPU-ready flags.
+# The on-demand page arena is [0x2c00000,0x2f00000), disjoint from the
+# table arena [0x2400000,0x2800000), SMP arena [0x2800000,0x2c00000),
+# Wave payload [0x2000000,0x2400000), and all service/process regions.
+# State holds the page-pool index, the BSP stack page table, and the AP list.
+# Each allocated AP record stores its next pointer, ordinal, root, stack and PD.
+# Records and their pages are allocated from the pool on demand, so the
+# number of CPUs is whatever ACPI probing found, not a compiled-in count.
 unified {
     i: 0.8
 }
@@ -10,26 +16,23 @@ fn vm_write addr value {
 }
 fn vm_page value -> value / 4096 * 4096
 fn vm_large value -> value / 0x200000 * 0x200000
-fn vm_root(cpu) ? cpu == 0 -> 0x90000
-fn vm_root(cpu) -> 0x1600000 + cpu * 0x8000
-fn vm_pd(cpu) ? cpu == 0 -> 0x92000
-fn vm_pd(cpu) -> vm_root(cpu) + 8192
-fn vm_stack_phys(cpu) ? cpu == 0 -> 0x8d0000
-fn vm_stack_phys(cpu) -> 0x1700000 + cpu * 0x20000
-
-fn vm_ready state cpu {
-    ? cpu < 0 || cpu >= 8 -> 0
-    -> vm_read(state + 16 + cpu * 8)
+fn vm_rec state cpu {
+    rec = vm_read(state + 16)
+    loop {
+        ? rec == 0 -> 0
+        ? vm_read(rec + 8) == cpu -> rec
+        rec = vm_read(rec)
+    }
 }
 
-fn vm_current state {
+fn vm_current_record state {
     root = vm_page(bare.cr3())
     ? root == 0x90000 -> 0
-    cpu = 1
+    rec = vm_read(state + 16)
     loop {
-        ? cpu == 8 -> 0
-        ? vm_ready(state, cpu) && vm_root(cpu) == root -> cpu
-        cpu = cpu + 1
+        ? rec == 0 -> 0
+        ? vm_read(rec + 16) == root -> rec
+        rec = vm_read(rec)
     }
 }
 
@@ -55,10 +58,18 @@ fn vm_copy_page dest src {
     }
 }
 
+fn vm_can_alloc state n {
+    total = (0x2f00000 - 0x2c00000) / 4096
+    next = vm_read(state)
+    ? next > total -> 0
+    ? n > total - next -> 0
+    -> 1
+}
 fn vm_alloc state {
     next = vm_read(state)
-    ? next >= 256 -> 0
-    page = 0x1c00000 + next * 4096
+    ? vm_can_alloc(state, 1) == 0 -> 0
+    page = 0x2c00000 + next * 4096
+    ? page < 0x2c00000 || page >= 0x2f00000 -> 0
     vm_write(state, next + 1)
     vm_zero(page, 4096)
     -> page
@@ -75,24 +86,23 @@ fn vm_stack_table pt stack {
     }
 }
 
-fn vm_split_stack state cpu {
-    when cpu == 0 {
-        ? vm_read(state + 8) != 0 -> 0
-        pt = vm_alloc(state)
-        ? pt == 0 -> 0
-        vm_write(state + 8, pt)
-        vm_stack_table(pt, vm_stack_phys(0))
-        vm_write(vm_pd(0) + 32, pt + 7)
-    }
+fn vm_split_stack state {
+    ? vm_read(state + 8) != 0 -> 0
+    pt = vm_alloc(state)
+    ? pt == 0 -> 0
+    vm_write(state + 8, pt)
+    vm_stack_table(pt, 0x8d0000)
+    vm_write(0x92000 + 32, pt + 7)
     -> 0
 }
 
 fn vm_view state code data user {
-    cpu = vm_current(state)
-    pd = vm_pd(cpu)
+    rec = vm_current_record(state)
+    pd = 0x92000
+    when rec != 0 { pd = vm_read(rec + 32) }
     flags = 0x83
     when user {
-        vm_split_stack(state, cpu)
+        when rec == 0 { vm_split_stack(state) }
         flags = 0x87
     }
     vm_write(pd + 16, vm_large(code) + flags)
@@ -101,10 +111,35 @@ fn vm_view state code data user {
 }
 
 fn vm_prepare state cpu {
-    ? cpu < 1 || cpu >= 8 -> 0
-    ? vm_ready(state, cpu) -> 1
-    root = vm_root(cpu)
-    pdpt = root + 4096
+    ? cpu < 1 -> 0
+    ? vm_rec(state, cpu) != 0 -> 1
+    # Root, PDPT, four PDs, 32 stack pages, stack PT and the AP record.
+    # Preflight all 40 pages before allocating any of them.
+    ? vm_can_alloc(state, 40) == 0 -> 0
+    rec = vm_alloc(state)
+    ? rec == 0 -> 0
+    root = vm_alloc(state)
+    ? root == 0 -> 0
+    pdpt = vm_alloc(state)
+    ? pdpt == 0 -> 0
+    pd_base = vm_alloc(state)
+    ? pd_base == 0 -> 0
+    i = 1
+    loop {
+        when i >= 4 { break }
+        when vm_alloc(state) == 0 { -> 0 }
+        i = i + 1
+    }
+    stack = vm_alloc(state)
+    ? stack == 0 -> 0
+    i = 1
+    loop {
+        when i >= 32 { break }
+        when vm_alloc(state) == 0 { -> 0 }
+        i = i + 1
+    }
+    pt = vm_alloc(state)
+    ? pt == 0 -> 0
     src = vm_page(vm_read(0x90000))
     when src == 0 { src = 0x91000 }
     vm_copy_page(root, 0x90000)
@@ -115,7 +150,7 @@ fn vm_prepare state cpu {
         entry = vm_read(src + i * 8)
         old = vm_page(entry)
         when old == 0 { old = 0x92000 + i * 4096 }
-        new = vm_pd(cpu) + i * 4096
+        new = pd_base + i * 4096
         vm_copy_page(new, old)
         vm_write(pdpt + i * 8, new + entry % 4096)
         i = i + 1
@@ -123,15 +158,16 @@ fn vm_prepare state cpu {
     flags = vm_read(0x90000) % 4096
     when flags / 4 % 2 == 0 { flags = flags + 4 }
     vm_write(root, pdpt + flags)
-    stack = vm_stack_phys(cpu)
-    pt = root + 0x6000
-    vm_zero(stack, 0x20000)
     vm_stack_table(pt, stack)
-    pd = vm_pd(cpu)
-    vm_write(pd + 16, 0x400083)
-    vm_write(pd + 24, 0x600083)
-    vm_write(pd + 32, pt + 7)
-    vm_write(state + 16 + cpu * 8, 1)
+    vm_write(pd_base + 16, 0x400083)
+    vm_write(pd_base + 24, 0x600083)
+    vm_write(pd_base + 32, pt + 7)
+    vm_write(rec, vm_read(state + 16))
+    vm_write(rec + 8, cpu)
+    vm_write(rec + 16, root)
+    vm_write(rec + 24, stack)
+    vm_write(rec + 32, pd_base)
+    vm_write(state + 16, rec)
     -> 1
 }
 
@@ -165,12 +201,12 @@ fn vm_map state phys bytes {
     when addr < 0x100000000 { addr = 0x100000000 }
     loop {
         ? addr > end -> 0
-        vm_map_one(state, vm_root(0), addr)
-        cpu = 1
+        vm_map_one(state, 0x90000, addr)
+        rec = vm_read(state + 16)
         loop {
-            when cpu == 8 { break }
-            when vm_ready(state, cpu) { vm_map_one(state, vm_root(cpu), addr) }
-            cpu = cpu + 1
+            when rec == 0 { break }
+            vm_map_one(state, vm_read(rec + 16), addr)
+            rec = vm_read(rec)
         }
         bare.invlpg(addr)
         addr = addr + 0x200000
@@ -181,7 +217,7 @@ fn mmu_core op state a b unused_c unused_d unused_e {
     when op == 0 {
         vm_write(state, 0)
         vm_write(state + 8, 0)
-        vm_write(state + 16, 1)
+        vm_write(state + 16, 0)
         root = vm_read(0x90000)
         pdpt = vm_read(0x91000)
         when root / 4 % 2 == 0 { vm_write(0x90000, root + 4) }
@@ -192,19 +228,35 @@ fn mmu_core op state a b unused_c unused_d unused_e {
     when op == 2 { vm_view(state, a, b, 1) }
     ? op == 3 -> vm_read(state)
     when op == 4 {
-        ? vm_ready(state, a) -> vm_stack_phys(a) + 0x10000
+        rec = vm_rec(state, a)
+        ? rec != 0 -> vm_read(rec + 24) + 0x10000
         -> 0x8e0000
     }
     when op == 5 {
-        ? vm_ready(state, a) -> vm_root(a)
-        -> vm_root(0)
+        rec = vm_rec(state, a)
+        ? rec != 0 -> vm_read(rec + 16)
+        -> 0x90000
     }
     ? op == 6 -> vm_prepare(state, a)
     when op == 7 {
-        root = vm_root(0)
-        when vm_ready(state, a) { root = vm_root(a) }
+        root = 0x90000
+        rec = vm_rec(state, a)
+        when rec != 0 { root = vm_read(rec + 16) }
         bare.load_cr3(root)
     }
     when op == 8 { vm_map(state, a, b) }
+    when op >= 9 && op <= 14 {
+        width = 8
+        when op == 9 || op == 10 { width = 1 }
+        when op == 11 || op == 12 { width = 4 }
+        vm_map(state, a, width)
+        addr = a - 0x600000
+        ? op == 9 -> peek(addr)
+        ? op == 11 -> peek32(addr)
+        ? op == 13 -> peek64(addr)
+        when op == 10 { poke(addr, b) }
+        when op == 12 { poke32(addr, b) }
+        when op == 14 { poke64(addr, b) }
+    }
     -> 0
 }

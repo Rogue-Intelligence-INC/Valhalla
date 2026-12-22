@@ -1,0 +1,413 @@
+# CPU tables, IRQ dispatch, fault reporting, and halt/reboot for the native kernel.
+# Replaces bare/cpu.c and absorbs the former irq_core.wave logic.
+# State layout (absolute, owned by wave_native.S .bss):
+#   +0 ticks, +8 callback table ptr, +16 idt (4096), +4112 idtr (16),
+#   +4128 gdtr (16), +4144 BSP gdt (72), +4216 BSP tss (128),
+#   +4344 double-fault stack (4096), +8440 IRQ stack (8192),
+#   +16632 dynamic AP gdt ptr, +16640 entry count, +16648 allocator,
+#   +16656 free, +16664 table arena base, +16672 arena end,
+#   +16680 runtime processor count. Callback indices 0..12 are the original
+#   callbacks; 13 table_arena_alloc and 14 table_arena_free.
+
+unified {
+    i: 0.8
+}
+
+fn cr_read addr -> peek64(addr - 0x600000)
+fn cr_write addr value {
+    poke64(addr - 0x600000, value)
+}
+fn cr_read32 addr -> peek32(addr - 0x600000)
+fn cr_write32 addr value {
+    poke32(addr - 0x600000, value)
+}
+fn cpu_copy dst src n {
+    d = dst - 0x600000
+    s = src - 0x600000
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(d + i, peek(s + i))
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cpu_serial_putc c {
+    loop {
+        when bare.in8(1021) / 32 % 2 == 1 { break }
+    }
+    bare.out8(1016, c)
+    -> 0
+}
+
+fn cpu_serial_hex v {
+    cpu_serial_putc(48)
+    s = 60
+    loop {
+        when s < 0 { break }
+        d = bare.shr(v, s) % 16
+        when d < 10 {
+            cpu_serial_putc(48 + d)
+        } otherwise {
+            cpu_serial_putc(87 + d)
+        }
+        s = s - 4
+    }
+    -> 0
+}
+
+fn cpu_say_halt {
+    cpu_serial_putc(86)
+    cpu_serial_putc(97)
+    cpu_serial_putc(108)
+    cpu_serial_putc(32)
+    cpu_serial_putc(104)
+    cpu_serial_putc(97)
+    cpu_serial_putc(108)
+    cpu_serial_putc(116)
+    cpu_serial_putc(13)
+    cpu_serial_putc(10)
+    -> 0
+}
+
+fn cpu_say_reboot {
+    cpu_serial_putc(86)
+    cpu_serial_putc(97)
+    cpu_serial_putc(108)
+    cpu_serial_putc(32)
+    cpu_serial_putc(114)
+    cpu_serial_putc(101)
+    cpu_serial_putc(98)
+    cpu_serial_putc(111)
+    cpu_serial_putc(111)
+    cpu_serial_putc(116)
+    cpu_serial_putc(13)
+    cpu_serial_putc(10)
+    -> 0
+}
+
+fn cpu_say_idt {
+    cpu_serial_putc(73)
+    cpu_serial_putc(68)
+    cpu_serial_putc(84)
+    cpu_serial_putc(32)
+    cpu_serial_putc(114)
+    cpu_serial_putc(101)
+    cpu_serial_putc(97)
+    cpu_serial_putc(100)
+    cpu_serial_putc(121)
+    cpu_serial_putc(13)
+    cpu_serial_putc(10)
+    -> 0
+}
+
+fn cpu_halt_now {
+    cpu_say_halt()
+    bare.cli()
+    loop {
+        bare.hlt()
+    }
+    -> 0
+}
+
+fn cpu_reboot_now {
+    cpu_say_reboot()
+    bare.out8(100, 254)
+    bare.cli()
+    loop {
+        bare.hlt()
+    }
+    -> 0
+}
+
+fn cpu_cb state idx -> cr_read(cr_read(state + 8) + idx * 8)
+
+fn cpu_fault state vec err frame {
+    cb = cr_read(state + 8)
+    fr = frame - 0x600000
+    rip = peek64(fr + 136)
+    cs = peek64(fr + 144)
+    cr2 = 0
+    when vec == 14 { cr2 = bare.cr2() }
+    cpu_serial_putc(69)
+    cpu_serial_putc(88)
+    cpu_serial_putc(67)
+    cpu_serial_putc(32)
+    cpu_serial_hex(vec)
+    cpu_serial_putc(32)
+    cpu_serial_putc(114)
+    cpu_serial_putc(114)
+    cpu_serial_putc(32)
+    cpu_serial_hex(err)
+    when vec == 14 {
+        cpu_serial_putc(32)
+        cpu_serial_putc(114)
+        cpu_serial_putc(50)
+        cpu_serial_putc(32)
+        cpu_serial_hex(cr2)
+    }
+    cpu_serial_putc(32)
+    cpu_serial_putc(114)
+    cpu_serial_putc(105)
+    cpu_serial_putc(112)
+    cpu_serial_putc(32)
+    cpu_serial_hex(rip)
+    cpu_serial_putc(32)
+    cpu_serial_putc(115)
+    cpu_serial_putc(32)
+    cpu_serial_hex(cs)
+    cpu_serial_putc(10)
+    handled = bare.call(cr_read(cb), vec, err, cr2)
+    when handled != 0 {
+        when bare.call(cr_read(cb + 72)) != 0 {
+            bare.call(cr_read(cb + 80))
+        } otherwise {
+            bare.call(cr_read(cb + 64))
+        }
+    }
+    bare.call(cr_read(cb + 88), vec, err, rip)
+    cpu_reboot_now()
+    -> 0
+}
+
+fn cpu_sse {
+    cr0 = bare.cr0()
+    cr0 = cr0 - (cr0 / 4 % 2) * 4
+    cr0 = cr0 + (1 - (cr0 / 2 % 2)) * 2
+    bare.load_cr0(cr0)
+    cr4 = bare.cr4()
+    cr4 = cr4 + (1 - (cr4 / 512 % 2)) * 512 + (1 - (cr4 / 1024 % 2)) * 1024
+    bare.load_cr4(cr4)
+    -> 0
+}
+
+fn cpu_idt table vectors idtr count slots selector {
+    dst = table - 0x600000
+    src = vectors - 0x600000
+    desc = idtr - 0x600000
+    i = 0
+    loop {
+        when i == slots { break }
+        when i < count {
+            handler = peek64(src + i * 8)
+            ist = 0
+            when i == 8 { ist = 1 }
+            lo = handler % 65536 + selector * 65536 + ist * 0x100000000 + 0x8e0000000000
+            lo = lo + (handler / 65536 % 65536) * 0x1000000000000
+            poke64(dst + i * 16, lo)
+            poke64(dst + i * 16 + 8, handler / 0x100000000)
+        } otherwise {
+            poke64(dst + i * 16, 0)
+            poke64(dst + i * 16 + 8, 0)
+        }
+        i = i + 1
+    }
+    descriptor_limit = slots * 16 - 1
+    poke(desc, descriptor_limit % 256)
+    poke(desc + 1, descriptor_limit / 256)
+    poke64(desc + 2, table)
+    bare.load_idt(idtr)
+}
+
+fn cpu_legacy_controller {
+    bare.out8(0x20, 0x11)
+    bare.out8(0xa0, 0x11)
+    bare.out8(0x21, 0x20)
+    bare.out8(0xa1, 0x28)
+    bare.out8(0x21, 0x04)
+    bare.out8(0xa1, 0x02)
+    bare.out8(0x21, 0x01)
+    bare.out8(0xa1, 0x01)
+    bare.out8(0x21, 0xf8)
+    bare.out8(0xa1, 0xef)
+    divider = 1193
+    bare.out8(0x43, 0x36)
+    bare.out8(0x40, divider % 256)
+    bare.out8(0x40, divider / 256)
+}
+
+fn cpu_syscall_setup entry {
+    bare.wrmsr(0xc0000081, 0x0008001800000000)
+    bare.wrmsr(0xc0000082, entry)
+    bare.wrmsr(0xc0000084, 0x200)
+    efer = bare.rdmsr(0xc0000080)
+    when efer % 2 == 0 { bare.wrmsr(0xc0000080, efer + 1) }
+}
+
+fn cpu_tss base gdt index rsp ist {
+    tp = base - 0x600000
+    i = 0
+    loop {
+        when i >= 104 { break }
+        poke64(tp + i, 0)
+        i = i + 8
+    }
+    poke64(tp + 4, rsp)
+    poke64(tp + 36, ist)
+    poke32(tp + 100, 104 * 65536)
+    dp = gdt - 0x600000 + index * 8
+    lo = 103 + (base % 0x1000000) * 65536 + 0x890000000000
+    lo = lo + (base / 0x1000000 % 256) * 0x100000000000000
+    poke64(dp, lo)
+    poke64(dp + 8, base / 0x100000000)
+}
+
+fn cpu_gdt_build base gdt rsp ist {
+    p = gdt - 0x600000
+    poke64(p, 0)
+    poke64(p + 8, 0x00cf9a000000ffff)
+    poke64(p + 16, 0x00cf92000000ffff)
+    poke64(p + 24, 0x00af9a000000ffff)
+    poke64(p + 32, 0x00af92000000ffff)
+    poke64(p + 56, 0x00affa000000ffff)
+    poke64(p + 64, 0x00aff2000000ffff)
+    cpu_tss(base, gdt, 5, rsp, ist)
+}
+
+fn cpu_dispatch state vec err frame {
+    cb = cr_read(state + 8)
+    when vec < 32 {
+        cpu_fault(state, vec, err, frame)
+        -> 0
+    }
+    when vec == 32 {
+        cr_write32(state, cr_read32(state) + 1)
+        bare.call(cr_read(cb + 8))
+        bare.call(cr_read(cb + 16))
+    }
+    when vec == 33 || vec == 44 { bare.call(cr_read(cb + 24)) }
+    when vec >= 40 { bare.out8(0xa0, 0x20) }
+    bare.out8(0x20, 0x20)
+    when vec == 32 {
+        bare.call(cr_read(cb + 32))
+        bare.call(cr_read(cb + 40))
+        bare.call(cr_read(cb + 48), frame)
+    }
+    when vec == 48 || vec == 49 {
+        when vec == 48 { bare.call(cr_read(cb + 56), frame) }
+        poke32(0xfee000b0 - 0x600000, 0)
+    }
+    -> 0
+}
+
+# Prepare the AP GDT after ACPI has supplied the runtime processor count and
+# before the first AP is started.  The BSP bootstrap GDT remains in the state
+# block; AP descriptors use this separately allocated, exactly sized table.
+fn cpu_prepare_processors state count {
+    when count < 1 { count = 1 }
+    cb = cr_read(state + 8)
+    alloc = cr_read(cb + 104)
+    ? alloc == 0 -> 0
+    entries = 9 + (count - 1) * 2
+    ? entries < 9 -> 0
+    bytes = entries * 8
+    ? bytes / 8 != entries -> 0
+    new = bare.call(alloc, bytes, 8)
+    ? new == 0 -> 0
+    old = cr_read(state + 16632)
+    when old == 0 { old = state + 4144 }
+    cpu_copy(new, old, 72)
+    cr_write(state + 16632, new)
+    cr_write(state + 16640, entries)
+    cr_write(state + 16648, alloc)
+    cr_write(state + 16656, cr_read(cb + 112))
+    cr_write(state + 16664, 0x2400000)
+    cr_write(state + 16672, 0x2800000)
+    cr_write(state + 16680, count)
+    gdt_limit = entries * 8 - 1
+    poke(state + 4128 - 0x600000, gdt_limit % 256)
+    poke(state + 4128 - 0x600000 + 1, gdt_limit / 256)
+    poke64(state + 4128 - 0x600000 + 2, new)
+    bare.load_gdt(state + 4128)
+    -> 1
+}
+
+fn cpu_core op state a b c d e {
+    when op == 0 {
+        idt = state + 16
+        idtr = state + 4112
+        gdtr = state + 4128
+        gdt = state + 4144
+        tss = state + 4216
+        df_top = state + 4344 + 4096
+        irq_top = state + 8440 + 8192
+        cpu_gdt_build(tss, gdt, irq_top, df_top)
+        desc_limit = 72 - 1
+        poke(gdtr - 0x600000, desc_limit % 256)
+        poke(gdtr - 0x600000 + 1, desc_limit / 256)
+        poke64(gdtr - 0x600000 + 2, gdt)
+        bare.load_gdt(gdtr)
+        bare.segments(0x20, 0x18)
+        bare.load_tr(0x28)
+        cpu_idt(idt, a, idtr, 50, 256, 0x18)
+        cpu_sse()
+        cpu_legacy_controller()
+        bare.call(cr_read(cr_read(state + 8) + 96))
+        bare.sti()
+        cpu_say_idt()
+        -> 0
+    }
+    when op == 1 {
+        glim = peek(state + 4128 - 0x600000) + peek(state + 4128 - 0x600000 + 1) * 256
+        ilim = peek(state + 4112 - 0x600000) + peek(state + 4112 - 0x600000 + 1) * 256
+        poke(a - 0x600000, glim % 256)
+        poke(a - 0x600000 + 1, glim / 256)
+        gdt = cr_read(state + 16632)
+        when gdt == 0 { gdt = state + 4144 }
+        poke64(b - 0x600000, gdt)
+        poke(c - 0x600000, ilim % 256)
+        poke(c - 0x600000 + 1, ilim / 256)
+        poke64(d - 0x600000, state + 16)
+        -> 0
+    }
+    when op == 2 {
+        index = 9 + (a - 1) * 2
+        gdt = cr_read(state + 16632)
+        entries = cr_read(state + 16640)
+        ? gdt == 0 || entries == 0 -> 0
+        ? a < 1 || index < 9 || index + 2 > entries -> 0
+        cpu_tss(b, gdt, index, c, d)
+        -> 1
+    }
+    when op == 3 {
+        index = 9 + (a - 1) * 2
+        gdt = cr_read(state + 16632)
+        entries = cr_read(state + 16640)
+        ? gdt == 0 || entries == 0 -> 0
+        ? a < 1 || index + 2 > entries -> 0
+        bare.load_tr(0x48 + (a - 1) * 16)
+        -> 0
+    }
+    when op == 4 {
+        bare.load_gdt(state + 4128)
+        bare.load_idt(state + 4112)
+        bare.segments(0x20, 0x18)
+        cpu_sse()
+        bare.cli()
+        -> 0
+    }
+    when op == 5 {
+        cpu_dispatch(state, a, b, c)
+        -> 0
+    }
+    when op == 6 {
+        cr_write(state + 8, a)
+        -> 0
+    }
+    ? op == 7 -> cr_read32(state)
+    when op == 8 {
+        cpu_halt_now()
+        -> 0
+    }
+    when op == 9 {
+        cpu_reboot_now()
+        -> 0
+    }
+    when op == 10 {
+        cpu_syscall_setup(a)
+        -> 0
+    }
+    when op == 11 { -> cpu_prepare_processors(state, a) }
+    -> 0
+}

@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#include "table_layout.h"
+
 #define MEM_BASE     0x600000ull
 #define CODE_BASE    0x401000ull
 #define MEM_SIZE     (1u << 20)
@@ -17,12 +19,46 @@
 #define TILE_OFF     0xD9000ull
 #define LANG_OFF     0xDA000ull
 
-extern uint64_t irq_wave_abi(uint64_t op, uint64_t a, uint64_t b, uint64_t c,
-                              uint64_t d, uint64_t e, uint64_t f);
+extern void cpu_syscall_setup(uint64_t entry);
+extern void ksvc_enter(void);
+extern void ksvc_leave(void);
+extern void vfs_enter(void);
+extern void vfs_leave(void);
+extern void nsvc_enter(void);
+extern void nsvc_leave(void);
+extern void psvc_enter(void);
+extern void psvc_leave(void);
+extern void restore_child_now(void);
+extern int idle_save(void);
+extern void enter_user(uint64_t rip, uint64_t rsp);
+extern void syscall_entry(void);
 
 enum { KSVC_ROUTE, KSVC_USER_SPAN, KSVC_USER_ADDR, KSVC_LINEAR_SPAN };
 extern uint64_t ksvc_wave_abi(uint64_t mode, uint64_t a, uint64_t b, uint64_t c,
                               uint64_t d, uint64_t e, uint64_t f);
+extern uint64_t proc_wave_abi(uint64_t op, uint64_t state, uint64_t a, uint64_t b,
+                              uint64_t c, uint64_t d, uint64_t e);
+static void proc_wave_init(void);
+static uint64_t proc_call(uint64_t op, uint64_t a, uint64_t b, uint64_t c,
+                          uint64_t d, uint64_t e);
+static uint32_t proc_get32(int slot, uint32_t off);
+static void proc_set32(int slot, uint32_t off, uint32_t value);
+static uint64_t proc_get64(int slot, uint32_t off);
+static void proc_set64(int slot, uint32_t off, uint64_t value);
+static int proc_limit(void);
+static int proc_child_get(int slot);
+static void proc_child_set(int slot, int value);
+static int proc_adapter_path(int slot);
+static int proc_ipc_send(int dst, uint32_t from, const void *src, uint32_t n);
+static uint32_t proc_ipc_size(int slot);
+static int proc_ipc_recv(int slot, void *dst, uint32_t n);
+static int proc_find_pid(uint32_t pid);
+static int proc_active_count(void);
+extern uint64_t sys_wave_abi(uint64_t op, uint64_t state, uint64_t nr, uint64_t a,
+                             uint64_t b, uint64_t c, uint64_t unused_g);
+static void sys_wave_init(void);
+static uint64_t sys_wave_state[2];
+static int sys_wave_ready;
 
 static int ksvc_linear_ok(uint64_t offset, uint64_t bytes) {
     return (int)ksvc_wave_abi(KSVC_LINEAR_SPAN, offset, bytes, 0, 0, 0, 0);
@@ -51,6 +87,347 @@ static void *kmemcpy(void *d, const void *s, size_t n) {
     return d;
 }
 void *memcpy(void *d, const void *s, size_t n) { return kmemcpy(d, s, n); }
+
+/* ---- bounded physical arena for Wave-owned dynamic tables ---- */
+typedef struct TableArenaBlock {
+    uint64_t magic;
+    uint64_t size;
+    uint64_t next_free;
+    uint64_t reserved;
+} TableArenaBlock;
+
+#define TABLE_BLOCK_USED 0x54424c4f434b45ull
+#define TABLE_BLOCK_FREE 0x54424c4f43465ull
+#define TABLE_BLOCK_RETIRED 0x54424c4f434552ull
+#define TABLE_BLOCK_HEADER 32ull
+
+static uint64_t table_arena_cursor;
+static uint64_t table_arena_free_head;
+static uint64_t table_arena_retired_head;
+static int table_arena_spin;
+
+static void table_arena_acquire(void) {
+    while (!__sync_bool_compare_and_swap(&table_arena_spin, 0, 1)) {
+        __asm__ volatile("pause");
+    }
+}
+
+static void table_arena_release(void) {
+    __sync_lock_release(&table_arena_spin);
+}
+
+static int table_arena_block_valid(uint64_t address, const TableArenaBlock *block) {
+    uint64_t size;
+    if (address < TABLE_ARENA_BASE || address >= TABLE_ARENA_END) return 0;
+    if (block->magic != TABLE_BLOCK_USED && block->magic != TABLE_BLOCK_FREE &&
+        block->magic != TABLE_BLOCK_RETIRED) return 0;
+    size = block->size;
+    if (size < TABLE_BLOCK_HEADER || size > TABLE_ARENA_END - address) return 0;
+    return 1;
+}
+
+static int table_arena_align_up(uint64_t value, uint64_t align, uint64_t *result) {
+    uint64_t adjusted;
+    if (value > ~(uint64_t)0 - (align - 1)) return 0;
+    adjusted = value + align - 1;
+    *result = adjusted / align * align;
+    return 1;
+}
+
+static void table_arena_remove_free(uint64_t address) {
+    uint64_t *link = &table_arena_free_head;
+    while (*link) {
+        TableArenaBlock *block = (TableArenaBlock *)(uintptr_t)*link;
+        if (*link == address) {
+            *link = block->next_free;
+            return;
+        }
+        link = &block->next_free;
+    }
+}
+
+/* Coalesce only physically adjacent free blocks.  No live block is ever
+ * merged, and all size arithmetic remains inside the explicit arena. */
+static void table_arena_coalesce_locked(void) {
+    int changed = 1;
+    while (changed) {
+        uint64_t haddr;
+        changed = 0;
+        haddr = table_arena_free_head;
+        while (haddr && !changed) {
+            TableArenaBlock *h = (TableArenaBlock *)(uintptr_t)haddr;
+            uint64_t other;
+            if (!table_arena_block_valid(haddr, h) || h->magic != TABLE_BLOCK_FREE) {
+                haddr = h->next_free;
+                continue;
+            }
+            other = table_arena_free_head;
+            while (other) {
+                TableArenaBlock *n = (TableArenaBlock *)(uintptr_t)other;
+                if (other != haddr && table_arena_block_valid(other, n) &&
+                    n->magic == TABLE_BLOCK_FREE) {
+                    if (haddr + h->size == other) {
+                        h->size += n->size;
+                        table_arena_remove_free(other);
+                        changed = 1;
+                        break;
+                    }
+                    if (other + n->size == haddr) {
+                        n->size += h->size;
+                        table_arena_remove_free(haddr);
+                        changed = 1;
+                        break;
+                    }
+                }
+                other = n->next_free;
+            }
+            if (!changed) haddr = h->next_free;
+        }
+    }
+}
+
+uint64_t table_arena_alloc(uint64_t bytes, uint64_t align) {
+    uint64_t address = 0;
+    uint64_t cursor;
+    uint64_t data;
+    uint64_t end;
+    TableArenaBlock *previous = 0;
+    TableArenaBlock *block;
+
+    if (!bytes) return 0;
+    if (align < 8) align = 8;
+    if (align & (align - 1)) return 0;
+
+    table_arena_acquire();
+    if (!table_arena_cursor) table_arena_cursor = TABLE_ARENA_BASE;
+
+    /* Reuse only blocks whose data address already satisfies the new alignment.
+       The header remains immediately before the data, so free remains O(1). */
+    block = (TableArenaBlock *)(uintptr_t)table_arena_free_head;
+    while (block) {
+        uint64_t h = (uint64_t)(uintptr_t)block;
+        if (table_arena_block_valid(h, block) && block->magic == TABLE_BLOCK_FREE &&
+            block->size >= TABLE_BLOCK_HEADER) {
+            data = h + TABLE_BLOCK_HEADER;
+            if ((data & (align - 1)) == 0 && bytes <= block->size - TABLE_BLOCK_HEADER) {
+                if (previous) previous->next_free = block->next_free;
+                else table_arena_free_head = block->next_free;
+                block->magic = TABLE_BLOCK_USED;
+                block->next_free = 0;
+                address = data;
+                break;
+            }
+        }
+        if (!table_arena_block_valid(h, block)) break;
+        previous = block;
+        block = (TableArenaBlock *)(uintptr_t)block->next_free;
+    }
+
+    if (!address) {
+        cursor = table_arena_cursor;
+        if (cursor > ~(uint64_t)0 - TABLE_BLOCK_HEADER ||
+            !table_arena_align_up(cursor + TABLE_BLOCK_HEADER, align, &data)) {
+            table_arena_release();
+            return 0;
+        }
+        if (data < TABLE_BLOCK_HEADER || data > ~(uint64_t)0 - bytes) {
+            table_arena_release();
+            return 0;
+        }
+        end = data + bytes;
+        cursor = data - TABLE_BLOCK_HEADER;
+        if (cursor < TABLE_ARENA_BASE || end > TABLE_ARENA_END ||
+            !table_arena_align_up(end, 8, &end) || end > TABLE_ARENA_END) {
+            table_arena_release();
+            return 0;
+        }
+        block = (TableArenaBlock *)(uintptr_t)cursor;
+        block->magic = TABLE_BLOCK_USED;
+        block->size = end - cursor;
+        block->next_free = 0;
+        block->reserved = 0;
+        table_arena_cursor = end;
+        address = data;
+    }
+
+    kmemset((void *)(uintptr_t)address, 0, (size_t)bytes);
+    table_arena_release();
+    return address;
+}
+
+static void table_arena_free_locked(uint64_t address) {
+    TableArenaBlock *block = (TableArenaBlock *)(uintptr_t)address;
+    block->magic = TABLE_BLOCK_FREE;
+    block->next_free = table_arena_free_head;
+    table_arena_free_head = address;
+}
+
+void table_arena_free(uint64_t ptr) {
+    uint64_t address;
+    TableArenaBlock *block;
+    if (!ptr || ptr < TABLE_ARENA_BASE + TABLE_BLOCK_HEADER) return;
+    address = ptr - TABLE_BLOCK_HEADER;
+    table_arena_acquire();
+    block = (TableArenaBlock *)(uintptr_t)address;
+    if (!table_arena_block_valid(address, block) || block->magic != TABLE_BLOCK_USED ||
+        address + TABLE_BLOCK_HEADER != ptr) {
+        table_arena_release();
+        return;
+    }
+    table_arena_free_locked(address);
+    table_arena_coalesce_locked();
+    table_arena_release();
+}
+
+/* ---- process-table reader tracking and deferred reclamation ---- */
+/* A reader increments the count before loading a published pointer.  A writer
+ * publishes first and only retires the old block afterwards.  Consequently a
+ * zero-count reaper can never free a block that a new reader can still obtain. */
+typedef struct TableReaderCpu {
+    uint64_t next;
+    uint64_t cpu;
+    uint64_t depth;
+} TableReaderCpu;
+
+uint64_t table_reader_count __attribute__((aligned(8)));
+static TableReaderCpu table_reader_bootstrap = { 0, 0, 0 };
+static TableReaderCpu *table_reader_cpus = &table_reader_bootstrap;
+static int table_reader_spin;
+static int table_growth_spin;
+
+int smp_cpu(void);
+
+static void table_reader_acquire(void) {
+    while (!__sync_bool_compare_and_swap(&table_reader_spin, 0, 1)) {
+        __asm__ volatile("pause");
+    }
+}
+static void table_reader_release(void) {
+    __sync_lock_release(&table_reader_spin);
+}
+static uint64_t table_reader_cpu_id(void) {
+    int cpu = smp_cpu();
+    return cpu > 0 ? (uint64_t)cpu : 0;
+}
+
+/* Called with table_reader_spin held.  Records are permanent: one small
+ * runtime-sized record per CPU, never a fixed processor ceiling. */
+static TableReaderCpu *table_reader_find(uint64_t cpu, int create) {
+    TableReaderCpu *rec = table_reader_cpus;
+    while (rec) {
+        if (rec->cpu == cpu) return rec;
+        rec = (TableReaderCpu *)(uintptr_t)rec->next;
+    }
+    if (!create) return 0;
+    rec = (TableReaderCpu *)(uintptr_t)table_arena_alloc(sizeof(*rec), 8);
+    if (!rec) return 0;
+    rec->next = (uint64_t)(uintptr_t)table_reader_cpus;
+    rec->cpu = cpu;
+    rec->depth = 0;
+    table_reader_cpus = rec;
+    return rec;
+}
+
+uint64_t table_reader_enter(void) {
+    uint64_t cpu = table_reader_cpu_id();
+    TableReaderCpu *rec;
+    table_reader_acquire();
+    rec = table_reader_find(cpu, 1);
+    if (!rec) {
+        table_reader_release();
+        return 0;
+    }
+    rec->depth++;
+    __sync_add_and_fetch(&table_reader_count, 1);
+    __sync_synchronize();
+    table_reader_release();
+    return 1;
+}
+
+void table_reader_exit(void) {
+    uint64_t cpu = table_reader_cpu_id();
+    TableReaderCpu *rec;
+    table_reader_acquire();
+    rec = table_reader_find(cpu, 0);
+    if (rec && rec->depth) {
+        rec->depth--;
+        __sync_sub_and_fetch(&table_reader_count, 1);
+    }
+    __sync_synchronize();
+    table_reader_release();
+}
+
+/* Called by C context-switch adapters immediately before a non-returning
+ * assembly transfer.  All Wave reader levels on this CPU become quiescent;
+ * assembly macros independently bracket their own short frame accesses. */
+void table_reader_quiesce(void) {
+    uint64_t cpu = table_reader_cpu_id();
+    TableReaderCpu *rec;
+    table_reader_acquire();
+    rec = table_reader_find(cpu, 0);
+    if (rec && rec->depth) {
+        uint64_t depth = rec->depth;
+        rec->depth = 0;
+        __sync_sub_and_fetch(&table_reader_count, depth);
+    }
+    __sync_synchronize();
+    table_reader_release();
+}
+
+void table_growth_lock(void) {
+    while (!__sync_bool_compare_and_swap(&table_growth_spin, 0, 1)) {
+        __asm__ volatile("pause");
+    }
+}
+void table_growth_unlock(void) {
+    __sync_lock_release(&table_growth_spin);
+}
+
+void table_arena_retire(uint64_t ptr) {
+    uint64_t address;
+    TableArenaBlock *block;
+    if (!ptr || ptr < TABLE_ARENA_BASE + TABLE_BLOCK_HEADER) return;
+    address = ptr - TABLE_BLOCK_HEADER;
+    /* Make publication and all copied bytes visible before retirement. */
+    __sync_synchronize();
+    table_arena_acquire();
+    block = (TableArenaBlock *)(uintptr_t)address;
+    if (table_arena_block_valid(address, block) && block->magic == TABLE_BLOCK_USED &&
+        address + TABLE_BLOCK_HEADER == ptr) {
+        block->magic = TABLE_BLOCK_RETIRED;
+        block->next_free = table_arena_retired_head;
+        table_arena_retired_head = address;
+    }
+    table_arena_release();
+}
+
+void table_arena_reap(void) {
+    uint64_t h;
+    uint64_t remaining = 0;
+    __sync_synchronize();
+    table_arena_acquire();
+    h = table_arena_retired_head;
+    while (h) {
+        TableArenaBlock *block = (TableArenaBlock *)(uintptr_t)h;
+        uint64_t next;
+        if (!table_arena_block_valid(h, block) || block->magic != TABLE_BLOCK_RETIRED) {
+            remaining = h;
+            break;
+        }
+        if (__sync_add_and_fetch(&table_reader_count, 0) != 0) {
+            remaining = h;
+            break;
+        }
+        next = block->next_free;
+        table_arena_free_locked(h);
+        h = next;
+    }
+    table_arena_retired_head = remaining;
+    table_arena_coalesce_locked();
+    table_arena_release();
+    __sync_synchronize();
+}
+
 static size_t kstrlen(const char *s) {
     size_t n = 0;
     while (s[n]) n++;
@@ -144,224 +521,23 @@ void wave_os_refresh(void) {
 }
 
 /* ---- Tile ---- */
-static uint64_t *tile_slot(int off) { return slot64(TILE_OFF + (uint64_t)off); }
+/* The native module owns the four-pool algorithm and the TILE slot block. */
 static uint64_t *fate_slot(int off);
-static uint64_t *tile_pool(int idx, int field) {
-    return tile_slot(0x80 + idx * 0x20 + field);
-}
-static void tile_refresh(void) {
-    uint64_t used = 0, total = 0;
-    for (int i = 0; i < 4; i++) {
-        used += *tile_pool(i, 0x18);
-        total += *tile_pool(i, 0x08);
-    }
-    *tile_slot(0x38) = used;
-    *tile_slot(0x40) = total;
-    *tile_slot(0x48) = total ? (used * 1000) / total : 0;
-}
-static uint64_t tile_pool_free(int idx) {
-    uint64_t size = *tile_pool(idx, 0x08);
-    uint64_t bump = *tile_pool(idx, 0x10);
-    if (size <= bump) return 0;
-    return size - bump;
-}
-static int tile_pool_fits(int idx, uint64_t size) {
-    size = (size + 7) & ~7ull;
-    if (size == 0) size = 8;
-    return tile_pool_free(idx) >= size;
-}
-static uint64_t tile_pool_score(int idx, uint64_t need, uint64_t hits) {
-    uint64_t free = tile_pool_free(idx);
-    uint64_t fit, mix;
-    if (need < 8) need = 8;
-    if (free < need) return 0;
-    fit = free - need;
-    if (fit > 1000000ull) fit = 1000000ull;
-    mix = *tile_slot(0x68) * (uint64_t)(idx + 1);
-    mix += *tile_slot(0x70) * (uint64_t)(idx + 2);
-    mix += *tile_slot(0x78) * (uint64_t)(idx + 4);
-    mix += *fate_slot(0x30) * (uint64_t)(idx + 3);
-    mix += hits * (uint64_t)(idx + 5);
-    mix %= 251ull;
-    return 1000ull + fit / 64ull + mix;
-}
+extern uint64_t tile_wave_abi(uint64_t op, uint64_t state, uint64_t a, uint64_t b,
+                              uint64_t c, uint64_t d, uint64_t e);
 static int tile_select_pool(uint64_t need) {
-    int best = -1, idx;
-    uint64_t bests = 0;
-    uint32_t fresh = *(volatile uint32_t *)(uintptr_t)0x121301c;
-    uint32_t chosen = *(volatile uint32_t *)(uintptr_t)0x1213018;
-    if (fresh && chosen < 4 && tile_pool_fits((int)chosen, need)) {
-        *(volatile uint32_t *)(uintptr_t)0x121301c = 0;
-        return (int)chosen;
-    }
-    *(volatile uint32_t *)(uintptr_t)0x121301c = 0;
-    for (idx = 0; idx < 4; idx++) {
-        uint64_t sc = tile_pool_score(idx, need, 0);
-        if (!sc) continue;
-        if (best < 0 || sc > bests ||
-            (sc == bests && tile_pool_free(idx) > tile_pool_free(best)) ||
-            (sc == bests && tile_pool_free(idx) == tile_pool_free(best) &&
-             idx == (int)(*fate_slot(0x30) % 4ull))) {
-            best = idx;
-            bests = sc;
-        }
-    }
-    return best;
-}
-static uint64_t tile_alloc_from(int idx, uint64_t size) {
-    size = (size + 7) & ~7ull;
-    if (size == 0) size = 8;
-    uint64_t base = *tile_pool(idx, 0x00);
-    uint64_t psize = *tile_pool(idx, 0x08);
-    uint64_t bump = *tile_pool(idx, 0x10);
-    if (bump + size > psize) return 0;
-    *tile_pool(idx, 0x10) = bump + size;
-    *tile_pool(idx, 0x18) += size;
-    tile_refresh();
-    return base + bump;
+    return (int)tile_wave_abi(1, (uint64_t)(uintptr_t)(M + TILE_OFF), need, 0, 0, 0, 0);
 }
 uint64_t wave_tile_dispatch(void) {
-    uint64_t op = *tile_slot(0x18);
-    uint64_t size = *tile_slot(0x20);
-    uint64_t addr = *tile_slot(0x28);
-    uint64_t result = 0;
-    if (op == 1) {
-        int idx = tile_select_pool(size);
-        if (idx >= 0) result = tile_alloc_from(idx, size);
-        if (!result) {
-            int again = tile_select_pool(size);
-            if (again >= 0) result = tile_alloc_from(again, size);
-        }
-        *tile_slot(0x30) = result;
-        return result;
-    }
-    if (op == 2) {
-        for (int i = 0; i < 4; i++) {
-            uint64_t base = *tile_pool(i, 0x00);
-            uint64_t psize = *tile_pool(i, 0x08);
-            uint64_t bump = *tile_pool(i, 0x10);
-            uint64_t used = *tile_pool(i, 0x18);
-            if (addr >= base && addr < base + psize) {
-                used = used >= size ? used - size : 0;
-                if (addr + ((size + 7) & ~7ull) == base + bump) bump = addr - base;
-                *tile_pool(i, 0x10) = bump;
-                *tile_pool(i, 0x18) = used;
-                break;
-            }
-        }
-        tile_refresh();
-        *tile_slot(0x30) = 0;
-        return 0;
-    }
-    if (op == 3) {
-        tile_refresh();
-        *tile_slot(0x30) = *tile_slot(0x38);
-        return *tile_slot(0x38);
-    }
-    tile_refresh();
-    *tile_slot(0x30) = *tile_slot(0x38);
-    return *tile_slot(0x38);
+    return tile_wave_abi(0, (uint64_t)(uintptr_t)(M + TILE_OFF), 0, 0, 0, 0, 0);
 }
 
 /* ---- Fate ---- */
 static uint64_t *fate_slot(int off) { return slot64(FATE_OFF + (uint64_t)off); }
-static uint64_t clamp1000(uint64_t v) { return v > 1000 ? 1000 : v; }
+extern uint64_t fate_wave_abi(uint64_t op, uint64_t state, uint64_t a, uint64_t b,
+                              uint64_t c, uint64_t d, uint64_t e);
 uint64_t wave_fate_dispatch(void) {
-    uint64_t op = *fate_slot(0x98);
-    uint64_t path = *fate_slot(0x28);
-    if (op == 3) {
-        time_refresh();
-        uint32_t display = rd32(0x1014);
-        uint32_t input = rd32(0x200C);
-        uint32_t w = rd32(0x1004);
-        uint32_t h = rd32(0x1008);
-        uint64_t pixels = (uint64_t)w * (uint64_t)h;
-        uint64_t quality = *fate_slot(0xC0);
-        uint64_t batch = *fate_slot(0xC8);
-        uint64_t i = *fate_slot(0x58);
-        uint64_t e = *fate_slot(0x60);
-        uint64_t r = *fate_slot(0x68);
-        if (!quality) quality = 1000;
-        if (!batch) batch = 1;
-        *fate_slot(0xA8) = display;
-        *fate_slot(0xB0) = input;
-        *fate_slot(0xB8) = pixels;
-        if (pixels) {
-            i = pixels * 1000 / 4000000;
-            if (i > 1000) i = 1000;
-        }
-        if (input) r = r < 500 ? 500 : r;
-        *fate_slot(0x58) = i;
-        *fate_slot(0x60) = e;
-        *fate_slot(0x68) = r;
-        *fate_slot(0xC0) = quality;
-        *fate_slot(0xC8) = batch;
-        return pixels;
-    }
-    if (op == 2) {
-        uint64_t on = *fate_slot(0x18);
-        uint64_t collapsed = *fate_slot(0x20);
-        uint64_t ticks = *fate_slot(0x30);
-        uint64_t best0 = *fate_slot(0x48);
-        uint64_t best1 = *fate_slot(0x50);
-        uint64_t gpu_used = *slot64(GPU_OFF + GPU_SLOT_USED);
-        uint64_t i = *fate_slot(0x58);
-        if (!on || collapsed) return path;
-        if (ticks < 4) path = ticks & 1;
-        else {
-            if (best0 && best1) path = best1 < best0 ? 1 : 0;
-            if (gpu_used || i > 700) path = 1;
-        }
-        *fate_slot(0x28) = path;
-        return path;
-    }
-    if (op != 1) return path;
-    uint64_t ticks = *fate_slot(0x30) + 1;
-    *fate_slot(0x30) = ticks;
-    if (!*fate_slot(0x18)) return path;
-    uint64_t dt = *fate_slot(0x38);
-    uint64_t prev_dt = *fate_slot(0x40);
-    if (path == 0) {
-        uint64_t best0 = *fate_slot(0x48);
-        if (!best0 || dt < best0) best0 = dt ? dt : 1;
-        *fate_slot(0x48) = best0;
-    } else {
-        uint64_t best1 = *fate_slot(0x50);
-        if (!best1 || dt < best1) best1 = dt ? dt : 1;
-        *fate_slot(0x50) = best1;
-    }
-    uint64_t usage = *tile_slot(0x48);
-    if (usage == 0) usage = dt / 64;
-    usage = clamp1000(usage);
-    *fate_slot(0x88) = usage;
-    uint64_t gain = 0;
-    if (prev_dt && dt < prev_dt) gain = ((prev_dt - dt) * 1000) / prev_dt;
-    *fate_slot(0x78) = gain;
-    uint64_t i = *fate_slot(0x58);
-    uint64_t e = *fate_slot(0x60);
-    uint64_t r = *fate_slot(0x68);
-    if (usage > 700) e = clamp1000(e + 100);
-    if (ticks > 1) r = clamp1000(r + 50);
-    if (*slot64(GPU_OFF + GPU_SLOT_USED)) i = 1000;
-    else if (prev_dt && dt < prev_dt) i = clamp1000(i + 10);
-    else if (prev_dt && dt > prev_dt && i > 20) i -= 5;
-    *fate_slot(0x58) = i;
-    *fate_slot(0x60) = e;
-    *fate_slot(0x68) = r;
-    uint64_t limit = *fate_slot(0x70);
-    if (limit == 0) limit = 100;
-    if (!*fate_slot(0x20) && ticks >= 4 && *fate_slot(0x48) && *fate_slot(0x50)) {
-        int64_t delta = (int64_t)gain - (int64_t)*fate_slot(0xA0);
-        if (delta < 50 || usage > limit * 10) {
-            *fate_slot(0x20) = 1;
-            *fate_slot(0x18) = 0;
-            path = (*fate_slot(0x50) && (!*fate_slot(0x48) || *fate_slot(0x50) < *fate_slot(0x48))) ? 1 : 0;
-            *fate_slot(0x28) = path;
-        }
-    }
-    *fate_slot(0xA0) = gain;
-    *fate_slot(0x40) = dt;
-    return path;
+    return fate_wave_abi(0, (uint64_t)(uintptr_t)(M + FATE_OFF), 0, 0, 0, 0, 0);
 }
 
 /* ---- GPU: PCI device owned by Val, CUDA or CPU ---- */
@@ -678,7 +854,6 @@ uint64_t wave_gpu_dispatch(void) {
 /* Sector I/O for the boot disk. VALVOL2 containers live in val/vfs.wave. */
 #define FS_BOUNCE    0xF00000ull
 #define VOL_SUPER    1
-#define FD_MAX       32
 static char cwd[PATH_MAX] = "/";
 static int g_disk_ready;
 static int g_disk_backend;
@@ -723,31 +898,36 @@ static int disk_write(uint32_t lba, uint32_t n, const uint8_t *src) {
     }
     return 0;
 }
-typedef struct {
-    int used;
-    int node;
-    uint32_t pos;
-    int dir;
-    int kind;
-    int pend;
-    uint32_t owner;
-    uint32_t perm;
-    uint32_t size;
-    char path[PATH_MAX];
-} Fd;
-static Fd fds[FD_MAX];
-#define PIPE_MAX 4
-#define PIPE_SZ 4096
-typedef struct {
-    int used;
-    int n;
-    int r;
-    int w;
-    int readers;
-    int writers;
-    uint8_t buf[PIPE_SZ];
-} Pipe;
-static Pipe pipes[PIPE_MAX];
+/* Fd and Pipe record layouts are owned by fd_core.wave; C keeps only the
+ * stable publication slots, never the records themselves. */
+static uint64_t fd_slots[2];
+
+extern uint64_t fd_wave_abi(uint64_t op, uint64_t state, uint64_t a, uint64_t b,
+                            uint64_t c, uint64_t d, uint64_t e);
+static uint64_t fd_wave_state[16];
+static int fd_wave_ready;
+static void fd_wave_init(void) {
+    uint64_t rc;
+    if (fd_wave_ready) return;
+    fd_wave_state[10] = (uint64_t)(uintptr_t)fd_slots;
+    rc = fd_wave_abi(7, (uint64_t)(uintptr_t)fd_wave_state,
+                     (uint64_t)(uintptr_t)time_refresh,
+                     (uint64_t)(uintptr_t)table_arena_alloc,
+                     TABLE_ARENA_BASE, TABLE_ARENA_END,
+                     (uint64_t)(uintptr_t)table_arena_free);
+    if (rc != 0) return;
+    fd_wave_ready = 1;
+}
+static uint64_t fd_wave_call(uint64_t op, uint64_t a, uint64_t b, uint64_t c,
+                             uint64_t d, uint64_t e) {
+    /* kmain registers the state once before cpu_init/SMP; never lazy-init here. */
+    if (!fd_wave_ready) return (uint64_t)-1;
+    return fd_wave_abi(op, (uint64_t)(uintptr_t)fd_wave_state, a, b, c, d, e);
+}
+static uint64_t fd_inspect(uint64_t fd, uint64_t field) {
+    return fd_wave_call(11, fd, field, 0, 0, 0);
+}
+
 static void disk_boot(void) {
     g_data_lba = *(uint32_t *)(uintptr_t)0x8030;
     g_data_secs = *(uint32_t *)(uintptr_t)0x8034;
@@ -772,16 +952,7 @@ static void disk_boot(void) {
     serial_write("Disk none\r\n", 11);
 }
 static int fd_alloc(int node, int dir) {
-    for (int i = 3; i < FD_MAX; i++) if (!fds[i].used) {
-        fds[i].used = 1;
-        fds[i].node = node;
-        fds[i].pos = 0;
-        fds[i].dir = dir;
-        fds[i].kind = 0;
-        fds[i].pend = 0;
-        return i;
-    }
-    return -1;
+    return (int)fd_wave_call(0, (uint64_t)node, (uint64_t)dir, 0, 0, 0);
 }
 
 int g_in_ksvc;
@@ -795,15 +966,17 @@ static uint64_t nsvc_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c);
 void smp_prepare(void);
 int smp_start(uint32_t id);
 int smp_on_ap(void);
+uint64_t smp_apic_id(void);
+int smp_enable_x2apic(void);
 int smp_core_free(int core);
 void smp_assign(int core, int slot);
 void kern_release_all(void);
 int kern_depth(void);
 int kern_held_by_ap(void);
 uint64_t mmu_user_stack_phys(int cpu);
-extern uint64_t ap_sys_regs[8][16];
+uint64_t smp_sys_regs_ptr(int core);
 void ap_enter_user(uint64_t rip, uint64_t rsp);
-void ap_resume_user(void);
+void ap_resume_user(uint64_t *regs, uint64_t rip, uint64_t rsp, uint64_t rflags);
 static int svc_pack_load(void);
 static int g_ksvc_run;
 static int g_crash_busy;
@@ -819,100 +992,29 @@ static void idle_run_bg(void);
 void idle_back(void);
 uint32_t cpu_ticks(void);
 static void fd_drop(int fd) {
-    if (fd < 0 || fd >= FD_MAX || !fds[fd].used) return;
-    if (fds[fd].kind == 1) {
-        int p = fds[fd].node;
-        if (p >= 0 && p < PIPE_MAX && pipes[p].used) {
-            if (fds[fd].pend) pipes[p].writers--;
-            else pipes[p].readers--;
-            if (pipes[p].readers <= 0 && pipes[p].writers <= 0) pipes[p].used = 0;
-        }
-    }
-    fds[fd].used = 0;
-    fds[fd].kind = 0;
+    (void)fd_wave_call(1, (uint64_t)fd, 0, 0, 0, 0);
 }
 
 static int fd_dup_to(int old, int neu) {
-    if (old < 0 || old >= FD_MAX || neu < 0 || neu >= FD_MAX) return -1;
-    if (old >= 3 && !fds[old].used) return -1;
-    if (old < 3 && !fds[old].used) return -1;
-    if (neu < 3 && fds[neu].used) fd_drop(neu);
-    else if (neu >= 3 && fds[neu].used) fd_drop(neu);
-    fds[neu] = fds[old];
-    fds[neu].used = 1;
-    if (fds[neu].kind == 1) {
-        int p = fds[neu].node;
-        if (p >= 0 && p < PIPE_MAX && pipes[p].used) {
-            if (fds[neu].pend) pipes[p].writers++;
-            else pipes[p].readers++;
-        }
-    }
-    return neu;
+    return (int)fd_wave_call(2, (uint64_t)old, (uint64_t)neu, 0, 0, 0);
 }
 
 static uint64_t pipe_read(int p, uint8_t *buf, uint64_t n) {
-    uint64_t i = 0;
-    if (p < 0 || p >= PIPE_MAX || !pipes[p].used || !buf) return (uint64_t)-1;
-    while (i < n) {
-        while (pipes[p].n == 0) {
-            if (pipes[p].writers <= 0) return i;
-            time_refresh();
-            __asm__ volatile("sti; hlt");
-        }
-        buf[i++] = pipes[p].buf[pipes[p].r];
-        pipes[p].r = (pipes[p].r + 1) % PIPE_SZ;
-        pipes[p].n--;
-    }
-    return i;
+    return fd_wave_call(3, (uint64_t)p, (uint64_t)(uintptr_t)buf, n, 0, 0);
 }
 
 static uint64_t pipe_write(int p, const uint8_t *buf, uint64_t n) {
-    uint64_t i = 0;
-    if (p < 0 || p >= PIPE_MAX || !pipes[p].used || !buf) return (uint64_t)-1;
-    while (i < n) {
-        while (pipes[p].n >= PIPE_SZ) {
-            if (pipes[p].readers <= 0) return i ? i : (uint64_t)-1;
-            time_refresh();
-            __asm__ volatile("sti; hlt");
-        }
-        pipes[p].buf[pipes[p].w] = buf[i++];
-        pipes[p].w = (pipes[p].w + 1) % PIPE_SZ;
-        pipes[p].n++;
-    }
-    return i;
+    return fd_wave_call(4, (uint64_t)p, (uint64_t)(uintptr_t)buf, n, 0, 0);
 }
 
 static int sys_pipe(uint64_t dstp) {
-    int p, rfd, wfd;
     uint64_t *dst = (uint64_t *)(uintptr_t)wave_ptr(dstp);
     if (!dst) return -1;
-    for (p = 0; p < PIPE_MAX; p++) if (!pipes[p].used) break;
-    if (p >= PIPE_MAX) return -1;
-    rfd = fd_alloc(-1, 0);
-    wfd = fd_alloc(-1, 0);
-    if (rfd < 0 || wfd < 0) {
-        if (rfd >= 0) fds[rfd].used = 0;
-        if (wfd >= 0) fds[wfd].used = 0;
-        return -1;
-    }
-    pipes[p].used = 1;
-    pipes[p].n = pipes[p].r = pipes[p].w = 0;
-    pipes[p].readers = 1;
-    pipes[p].writers = 1;
-    fds[rfd].kind = 1;
-    fds[rfd].node = p;
-    fds[rfd].pend = 0;
-    fds[wfd].kind = 1;
-    fds[wfd].node = p;
-    fds[wfd].pend = 1;
-    dst[0] = (uint64_t)rfd;
-    dst[1] = (uint64_t)wfd;
-    return 0;
+    return (int)fd_wave_call(5, (uint64_t)(uintptr_t)dst, 0, 0, 0, 0);
 }
 
 static void stdio_restore(void) {
-    if (fds[0].used) fd_drop(0);
-    if (fds[1].used) fd_drop(1);
+    (void)fd_wave_call(6, 0, 0, 0, 0, 0);
 }
 
 /* ---- input ---- */
@@ -1132,73 +1234,6 @@ uint64_t wave_lang_dispatch(void) {
 }
 
 /* ---- syscalls ---- */
-static uint64_t sys_open(const char *path, uint64_t flags) {
-    if (!path) return (uint64_t)-1;
-    if (vfs_ready) {
-        char pbuf[PATH_MAX];
-        uint64_t node;
-        int fd, dir;
-        copy_user_str(pbuf, (uint64_t)(uintptr_t)path, sizeof(pbuf));
-        node = vfs_ask(2, 0, flags, 0, pbuf, cwd);
-        if ((int64_t)node < 0) return (uint64_t)-1;
-        dir = vfs_type_out == 2;
-        fd = fd_alloc((int)node, dir);
-        if (fd < 0) return (uint64_t)-1;
-        fds[fd].owner = (uint32_t)vfs_owner_out;
-        fds[fd].perm = (uint32_t)vfs_perm_out;
-        fds[fd].size = (uint32_t)vfs_size_out;
-        kstrcpy(fds[fd].path, vfs_path_out);
-        return (uint64_t)fd;
-    }
-    return (uint64_t)-1;
-}
-
-static uint64_t sys_read(uint64_t fd, uint8_t *buf, uint64_t n) {
-    if (fd == 0 && !fds[0].used) {
-        uint64_t i = 0;
-        while (i < n) {
-            buf[i++] = (uint8_t)read_byte();
-            if (buf[i - 1] == '\n' || buf[i - 1] == '\r') break;
-        }
-        return i;
-    }
-    if (fd >= FD_MAX || !fds[fd].used || fds[fd].dir) return (uint64_t)-1;
-    if (fds[fd].kind == 1) return pipe_read(fds[fd].node, buf, n);
-    if (vfs_ready) {
-        uint64_t got;
-        if (n > 4096) n = 4096;
-        vfs_count = n;
-        got = vfs_ask(0, 0, (uint64_t)fds[fd].node, fds[fd].pos, fds[fd].path, cwd);
-        if ((int64_t)got < 0) return (uint64_t)-1;
-        if (got > n) got = n;
-        kmemcpy(buf, vfs_io, (size_t)got);
-        fds[fd].pos += (uint32_t)got;
-        return got;
-    }
-    return (uint64_t)-1;
-}
-
-static uint64_t sys_write(uint64_t fd, const uint8_t *buf, uint64_t n) {
-    if ((fd == 1 || fd == 2) && !fds[fd].used) {
-        serial_write((const char *)buf, (size_t)n);
-        return n;
-    }
-    if (fd >= FD_MAX || !fds[fd].used || fds[fd].dir) return (uint64_t)-1;
-    if (fds[fd].kind == 1) return pipe_write(fds[fd].node, buf, n);
-    if (vfs_ready) {
-        uint64_t wrote;
-        if (n > 4096) n = 4096;
-        vfs_count = n;
-        kmemcpy(vfs_io, buf, (size_t)n);
-        wrote = vfs_ask(1, 0, (uint64_t)fds[fd].node, fds[fd].pos, fds[fd].path, cwd);
-        if ((int64_t)wrote < 0) return (uint64_t)-1;
-        fds[fd].pos += (uint32_t)wrote;
-        if (fds[fd].pos > fds[fd].size) fds[fd].size = fds[fd].pos;
-        return wrote;
-    }
-    return (uint64_t)-1;
-}
-
 static void os_boot(void);
 #define SAVE_CODE 0x1000000ull
 #define SAVE_MEM  0x1100000ull
@@ -1211,30 +1246,20 @@ static uint32_t g_save_bytes;
 static uint64_t g_exit_status;
 uint64_t g_child_rc;
 int g_resume_parent;
-uint64_t cur_regs[16];
-uint64_t child_sys_regs[16];
-uint64_t parent_regs[16];
+static uint64_t bootstrap_cur_regs[16];
+static uint64_t bootstrap_child_sys_regs[16];
+static uint64_t bootstrap_parent_regs[16];
+uint64_t *cur_regs = bootstrap_cur_regs;
+uint64_t *child_sys_regs = bootstrap_child_sys_regs;
+uint64_t *parent_regs = bootstrap_parent_regs;
 static char exec_a0[PATH_MAX], exec_a1[PATH_MAX], exec_a2[PATH_MAX], exec_a3[PATH_MAX];
-static Fd saved_fds[FD_MAX];
-static char saved_cwd[PATH_MAX];
+/* Stable slots for every dynamically owned process/snapshot array. */
+static uint64_t proc_slots[91];
 
 static void copy_user_str(char *dst, uint64_t ptr, size_t cap) {
-    const char *s;
-    size_t i = 0;
-    dst[0] = 0;
-    if (!ptr || !cap) return;
-    if (user_from_ring()) {
-        ptr = user_addr(ptr, 1, 0);
-        if (!ptr) return;
-    }
-    s = (const char *)(uintptr_t)ptr;
-    while (i + 1 < cap) {
-        if (user_from_ring() && !user_span_ok(ptr + i, 1, 0)) { dst[0] = 0; return; }
-        if (!s[i]) break;
-        dst[i] = s[i];
-        i++;
-    }
-    dst[i] = 0;
+    if (!sys_wave_ready) sys_wave_init();
+    (void)sys_wave_abi(2, (uint64_t)(uintptr_t)sys_wave_state,
+                        (uint64_t)(uintptr_t)dst, ptr, (uint64_t)cap, 0, 0);
 }
 static int ends_wave(const char *s) {
     size_t n = kstrlen(s);
@@ -1247,6 +1272,8 @@ static int has_wave0(const char *s) {
 static void publish_dispatch(void) {
     *slot64(GPU_OFF + GPU_SLOT_DISPATCH) = (uint64_t)(uintptr_t)wave_gpu_dispatch;
     *slot64(GPU_OFF + GPU_SLOT_READY) = 1;
+    (void)fate_wave_abi(1, (uint64_t)(uintptr_t)(M + FATE_OFF),
+                        (uint64_t)(uintptr_t)time_refresh, 0, 0, 0, 0);
     *slot64(FATE_OFF + 0x08) = (uint64_t)(uintptr_t)wave_fate_dispatch;
     *slot64(FATE_OFF + 0x10) = 1;
     *slot64(TILE_OFF + 0x08) = (uint64_t)(uintptr_t)wave_tile_dispatch;
@@ -1254,52 +1281,6 @@ static void publish_dispatch(void) {
     *slot64(LANG_OFF + 0x08) = (uint64_t)(uintptr_t)wave_lang_dispatch;
     *slot64(LANG_OFF + 0x10) = 1;
 }
-static int load_wave_file(const char *path, uint32_t *entry_out) {
-    if (!vfs_ready) return -1;
-    {
-        uint64_t node, size, off = 0;
-        uint8_t hdr[16];
-        uint16_t entry;
-        uint32_t payload;
-        node = vfs_ask(2, 0, 0, 0, path, cwd);
-        if ((int64_t)node < 0) return -1;
-        size = vfs_size_out;
-        if (size < 16 || size > SAVE_CODE_N + 16) return -1;
-        vfs_count = size < 4096 ? size : 4096;
-        if (vfs_ask(0, 0, node, 0, path, cwd) == (uint64_t)-1) return -1;
-        /* First chunk carries the Wave header. */
-        {
-            uint64_t got = vfs_result;
-            if (got < 16) return -1;
-            kmemcpy(hdr, vfs_io, 16);
-            if (hdr[0] != 'W' || hdr[1] != 'A' || hdr[2] != 'V' || hdr[3] != 'E') return -1;
-            entry = (uint16_t)hdr[6] | ((uint16_t)hdr[7] << 8);
-            if (entry < 16 || entry > size) return -1;
-            payload = (uint32_t)size - 16;
-            if (got > 16) {
-                uint64_t n = got - 16;
-                if (n > payload) n = payload;
-                kmemcpy((void *)(uintptr_t)CODE_BASE, vfs_io + 16, (size_t)n);
-                off = n;
-            }
-        }
-        while (off < payload) {
-            uint64_t chunk = payload - off;
-            if (chunk > 4096) chunk = 4096;
-            vfs_count = chunk;
-            if (vfs_ask(0, 0, node, 16 + off, path, cwd) == (uint64_t)-1) return -1;
-            if (vfs_result == 0 || vfs_result > chunk) return -1;
-            kmemcpy((void *)(uintptr_t)(CODE_BASE + off), vfs_io, (size_t)vfs_result);
-            off += vfs_result;
-        }
-        g_code_bytes = payload;
-        *entry_out = (uint32_t)(entry - 16);
-        return 0;
-    }
-}
-
-#define PROC_MAX 32
-#define PROC_BASE 0x4000000ull
 #define CAP_HW 1u
 #define CAP_ADMIN 2u
 #define PST_FREE 0
@@ -1321,12 +1302,69 @@ typedef struct {
     uint32_t core;
 } Proc;
 
-static Proc procs[PROC_MAX];
+/* proc_core publishes these slots after each atomic table-block replacement. */
+#define PROC_WAVE_STATE_QWORDS 270
+static uint64_t proc_wave_state[PROC_WAVE_STATE_QWORDS];
+static uint64_t proc_wave_table[107];
+static int proc_wave_ready;
+static char proc_wave_name[PATH_MAX] = "/wavec.wave";
+#define SYS_WAVE_TABLE_QWORDS 41
+static uint64_t sys_wave_table[SYS_WAVE_TABLE_QWORDS];
+static uint64_t sys_wave_request[6];
+static char sys_wave_path0[PATH_MAX];
+static char sys_wave_path1[PATH_MAX];
 static int g_proc_lim = 2;
 static int g_cur;
 static uint32_t g_next_pid = 2;
 static int g_session;
 int g_ring3;
+
+static uint64_t proc_call(uint64_t op, uint64_t a, uint64_t b, uint64_t c,
+                          uint64_t d, uint64_t e) {
+    if (!proc_wave_ready) proc_wave_init();
+    return proc_wave_abi(op, (uint64_t)(uintptr_t)proc_wave_state,
+                         a, b, c, d, e);
+}
+static uint32_t proc_get32(int slot, uint32_t off) {
+    return (uint32_t)proc_call(23, (uint64_t)slot, off, 0, 0, 0);
+}
+static void proc_set32(int slot, uint32_t off, uint32_t value) {
+    (void)proc_call(24, (uint64_t)slot, off, value, 0, 0);
+}
+static uint64_t proc_get64(int slot, uint32_t off) {
+    return proc_call(25, (uint64_t)slot, off, 0, 0, 0);
+}
+static void proc_set64(int slot, uint32_t off, uint64_t value) {
+    (void)proc_call(26, (uint64_t)slot, off, value, 0, 0);
+}
+static int proc_limit(void) {
+    /* g_proc_lim is the scalar mirror published by proc_core on every grow. */
+    return g_proc_lim;
+}
+static int proc_child_get(int slot) {
+    return (int)proc_call(28, (uint64_t)slot, 0, 0, 0, 0);
+}
+static void proc_child_set(int slot, int value) {
+    (void)proc_call(29, (uint64_t)slot, (uint64_t)value, 0, 0, 0);
+}
+static int proc_adapter_path(int slot) {
+    return (int)proc_call(30, (uint64_t)slot, 0, 0, 0, 0);
+}
+static int proc_ipc_send(int dst, uint32_t from, const void *src, uint32_t n) {
+    return (int)proc_call(31, (uint64_t)dst, from, (uint64_t)(uintptr_t)src, n, 0);
+}
+static uint32_t proc_ipc_size(int slot) {
+    return (uint32_t)proc_call(32, (uint64_t)slot, 0, 0, 0, 0);
+}
+static int proc_ipc_recv(int slot, void *dst, uint32_t n) {
+    return (int)proc_call(33, (uint64_t)slot, (uint64_t)(uintptr_t)dst, n, 0, 0);
+}
+static int proc_find_pid(uint32_t pid) {
+    return (int)proc_call(34, pid, 0, 0, 0, 0);
+}
+static int proc_active_count(void) {
+    return (int)proc_call(35, 0, 0, 0, 0, 0);
+}
 
 static int user_from_ring(void) {
     return g_ring3 && !g_in_vfs && !g_in_nsvc && !g_in_psvc;
@@ -1371,7 +1409,7 @@ void mmu_map_proc(uint64_t code_phys, uint64_t mem_phys);
 
 static void ksvc_map_caller(void) {
     if (ksvc_saved_nest && ksvc_saved_cur > 0)
-        mmu_map_proc(procs[ksvc_saved_cur].code_phys, procs[ksvc_saved_cur].mem_phys);
+        mmu_map_proc(proc_get64(ksvc_saved_cur, 24), proc_get64(ksvc_saved_cur, 32));
     else
         mmu_map_os();
 }
@@ -1390,37 +1428,7 @@ static void ksvc_boot_mem(void) {
     publish_dispatch();
 }
 
-__attribute__((naked)) void ksvc_enter(void) {
-    __asm__ volatile(
-        "movq %%rbx, ksvc_saved_regs+0(%%rip)\n"
-        "movq %%rbp, ksvc_saved_regs+8(%%rip)\n"
-        "movq %%r12, ksvc_saved_regs+16(%%rip)\n"
-        "movq %%r13, ksvc_saved_regs+24(%%rip)\n"
-        "movq %%r14, ksvc_saved_regs+32(%%rip)\n"
-        "movq %%r15, ksvc_saved_regs+40(%%rip)\n"
-        "movq %%rsp, ksvc_ret_rsp(%%rip)\n"
-        "leaq ksvc_wave_stack+16384(%%rip), %%rsp\n"
-        "movq $1, (%%rsp)\n"
-        "movq $0x600000, 8(%%rsp)\n"
-        "movq $0, 16(%%rsp)\n"
-        "mov ksvc_entry(%%rip), %%eax\n"
-        "add $0x401000, %%rax\n"
-        "jmp *%%rax\n"
-        : : : "memory");
-}
 
-__attribute__((naked)) void ksvc_leave(void) {
-    __asm__ volatile(
-        "movq ksvc_saved_regs+0(%%rip), %%rbx\n"
-        "movq ksvc_saved_regs+8(%%rip), %%rbp\n"
-        "movq ksvc_saved_regs+16(%%rip), %%r12\n"
-        "movq ksvc_saved_regs+24(%%rip), %%r13\n"
-        "movq ksvc_saved_regs+32(%%rip), %%r14\n"
-        "movq ksvc_saved_regs+40(%%rip), %%r15\n"
-        "movq ksvc_ret_rsp(%%rip), %%rsp\n"
-        "ret\n"
-        : : : "memory");
-}
 
 static uint64_t ksvc_decide(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     uint8_t *km;
@@ -1428,7 +1436,7 @@ static uint64_t ksvc_decide(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     ksvc_saved_ring = g_ring3;
     ksvc_saved_cur = g_cur;
     ksvc_saved_nest = g_nest;
-    kmemcpy(ksvc_caller_regs, g_ring3 ? child_sys_regs : cur_regs, sizeof(cur_regs));
+    kmemcpy(ksvc_caller_regs, g_ring3 ? child_sys_regs : cur_regs, 128);
     ksvc_p0[0] = ksvc_p1[0] = 0;
     ksvc_fd_owner = ksvc_fd_perm = ksvc_fd_kind = ksvc_fd_used = 0;
     if (nr == 2 || nr == 4 || nr == 80 || nr == 82 || nr == 83 || nr == 84 || nr == 87 || nr == 92) {
@@ -1452,12 +1460,12 @@ static uint64_t ksvc_decide(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
         if (!ksvc_p0[0]) return (uint64_t)-1;
     }
     if (nr == 1) {
-        if (a < FD_MAX && fds[a].used) {
+        if (fd_inspect(a, 0) != 0) {
             ksvc_fd_used = 1;
-            ksvc_fd_kind = (uint64_t)fds[a].kind;
-            if (fds[a].kind == 0) {
-                ksvc_fd_owner = fds[a].owner;
-                ksvc_fd_perm = fds[a].perm;
+            ksvc_fd_kind = fd_inspect(a, 1);
+            if (ksvc_fd_kind == 0) {
+                ksvc_fd_owner = fd_inspect(a, 2);
+                ksvc_fd_perm = fd_inspect(a, 3);
             }
         }
     }
@@ -1486,7 +1494,7 @@ static uint64_t ksvc_decide(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     ksvc_map_caller();
     /* Ring 3 cannot call kernel helpers. Leave the child dispatch slots empty. */
     if (!ksvc_saved_ring) publish_dispatch();
-    kmemcpy(ksvc_saved_ring ? child_sys_regs : cur_regs, ksvc_caller_regs, sizeof(cur_regs));
+    kmemcpy(ksvc_saved_ring ? child_sys_regs : cur_regs, ksvc_caller_regs, 128);
     return ksvc_result;
 }
 
@@ -1496,7 +1504,7 @@ static void vfs_map_caller(void) {
     if (g_ksvc_run)
         mmu_map_proc(KSVC_CODE, KSVC_MEM);
     else if (vfs_saved_cur > 0)
-        mmu_map_proc(procs[vfs_saved_cur].code_phys, procs[vfs_saved_cur].mem_phys);
+        mmu_map_proc(proc_get64(vfs_saved_cur, 24), proc_get64(vfs_saved_cur, 32));
     else
         mmu_map_os();
 }
@@ -1518,44 +1526,14 @@ static void vfs_boot_mem(void) {
     publish_dispatch();
 }
 
-__attribute__((naked)) void vfs_enter(void) {
-    __asm__ volatile(
-        "movq %%rbx, vfs_saved_regs+0(%%rip)\n"
-        "movq %%rbp, vfs_saved_regs+8(%%rip)\n"
-        "movq %%r12, vfs_saved_regs+16(%%rip)\n"
-        "movq %%r13, vfs_saved_regs+24(%%rip)\n"
-        "movq %%r14, vfs_saved_regs+32(%%rip)\n"
-        "movq %%r15, vfs_saved_regs+40(%%rip)\n"
-        "movq %%rsp, vfs_ret_rsp(%%rip)\n"
-        "leaq vfs_wave_stack+16384(%%rip), %%rsp\n"
-        "movq $1, (%%rsp)\n"
-        "movq $0x600000, 8(%%rsp)\n"
-        "movq $0, 16(%%rsp)\n"
-        "mov vfs_entry(%%rip), %%eax\n"
-        "add $0x401000, %%rax\n"
-        "jmp *%%rax\n"
-        : : : "memory");
-}
 
-__attribute__((naked)) void vfs_leave(void) {
-    __asm__ volatile(
-        "movq vfs_saved_regs+0(%%rip), %%rbx\n"
-        "movq vfs_saved_regs+8(%%rip), %%rbp\n"
-        "movq vfs_saved_regs+16(%%rip), %%r12\n"
-        "movq vfs_saved_regs+24(%%rip), %%r13\n"
-        "movq vfs_saved_regs+32(%%rip), %%r14\n"
-        "movq vfs_saved_regs+40(%%rip), %%r15\n"
-        "movq vfs_ret_rsp(%%rip), %%rsp\n"
-        "ret\n"
-        : : : "memory");
-}
 
 static uint64_t vfs_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, const char *p0, const char *p1) {
     uint8_t *vm;
     if (!vfs_ready || g_in_vfs) return (uint64_t)-1;
     vfs_saved_ring = g_ring3;
     vfs_saved_cur = g_cur;
-    kmemcpy(vfs_caller_regs, g_ring3 ? child_sys_regs : cur_regs, sizeof(cur_regs));
+    kmemcpy(vfs_caller_regs, g_ring3 ? child_sys_regs : cur_regs, 128);
     mmu_map_proc(VFS_CODE, VFS_MEM);
     vfs_boot_mem();
     vm = (uint8_t *)(uintptr_t)MEM_BASE;
@@ -1592,7 +1570,7 @@ static uint64_t vfs_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c, const c
             *(uint64_t *)(M + 0x3020) = (uint64_t)(uintptr_t)wave_os_refresh;
         publish_dispatch();
     }
-    kmemcpy(vfs_saved_ring ? child_sys_regs : cur_regs, vfs_caller_regs, sizeof(cur_regs));
+    kmemcpy(vfs_saved_ring ? child_sys_regs : cur_regs, vfs_caller_regs, 128);
     return vfs_result;
 }
 
@@ -1687,66 +1665,6 @@ static void svc_boot_mem(uint64_t mem, int keep) {
     *(uint64_t *)(sm + 0x3020) = 0;
 }
 
-__attribute__((naked)) void nsvc_enter(void) {
-    __asm__ volatile(
-        "movq %%rbx, nsvc_saved_regs+0(%%rip)\n"
-        "movq %%rbp, nsvc_saved_regs+8(%%rip)\n"
-        "movq %%r12, nsvc_saved_regs+16(%%rip)\n"
-        "movq %%r13, nsvc_saved_regs+24(%%rip)\n"
-        "movq %%r14, nsvc_saved_regs+32(%%rip)\n"
-        "movq %%r15, nsvc_saved_regs+40(%%rip)\n"
-        "movq %%rsp, nsvc_ret_rsp(%%rip)\n"
-        "leaq nsvc_wave_stack+16384(%%rip), %%rsp\n"
-        "movq $1, (%%rsp)\n"
-        "movq $0x600000, 8(%%rsp)\n"
-        "movq $0, 16(%%rsp)\n"
-        "mov nsvc_entry(%%rip), %%eax\n"
-        "add $0x401000, %%rax\n"
-        "jmp *%%rax\n"
-        : : : "memory");
-}
-__attribute__((naked)) void nsvc_leave(void) {
-    __asm__ volatile(
-        "movq nsvc_saved_regs+0(%%rip), %%rbx\n"
-        "movq nsvc_saved_regs+8(%%rip), %%rbp\n"
-        "movq nsvc_saved_regs+16(%%rip), %%r12\n"
-        "movq nsvc_saved_regs+24(%%rip), %%r13\n"
-        "movq nsvc_saved_regs+32(%%rip), %%r14\n"
-        "movq nsvc_saved_regs+40(%%rip), %%r15\n"
-        "movq nsvc_ret_rsp(%%rip), %%rsp\n"
-        "ret\n"
-        : : : "memory");
-}
-__attribute__((naked)) void psvc_enter(void) {
-    __asm__ volatile(
-        "movq %%rbx, psvc_saved_regs+0(%%rip)\n"
-        "movq %%rbp, psvc_saved_regs+8(%%rip)\n"
-        "movq %%r12, psvc_saved_regs+16(%%rip)\n"
-        "movq %%r13, psvc_saved_regs+24(%%rip)\n"
-        "movq %%r14, psvc_saved_regs+32(%%rip)\n"
-        "movq %%r15, psvc_saved_regs+40(%%rip)\n"
-        "movq %%rsp, psvc_ret_rsp(%%rip)\n"
-        "leaq psvc_wave_stack+16384(%%rip), %%rsp\n"
-        "movq $1, (%%rsp)\n"
-        "movq $0x600000, 8(%%rsp)\n"
-        "movq $0, 16(%%rsp)\n"
-        "mov psvc_entry(%%rip), %%eax\n"
-        "add $0x401000, %%rax\n"
-        "jmp *%%rax\n"
-        : : : "memory");
-}
-__attribute__((naked)) void psvc_leave(void) {
-    __asm__ volatile(
-        "movq psvc_saved_regs+0(%%rip), %%rbx\n"
-        "movq psvc_saved_regs+8(%%rip), %%rbp\n"
-        "movq psvc_saved_regs+16(%%rip), %%r12\n"
-        "movq psvc_saved_regs+24(%%rip), %%r13\n"
-        "movq psvc_saved_regs+32(%%rip), %%r14\n"
-        "movq psvc_saved_regs+40(%%rip), %%r15\n"
-        "movq psvc_ret_rsp(%%rip), %%rsp\n"
-        "ret\n"
-        : : : "memory");
-}
 
 static uint64_t nsvc_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     uint8_t *sm;
@@ -1755,7 +1673,7 @@ static uint64_t nsvc_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     if (!nsvc_ready || g_in_nsvc || g_in_vfs || g_in_ksvc) return (uint64_t)-1;
     nsvc_saved_ring = g_ring3;
     nsvc_saved_cur = g_cur;
-    kmemcpy(nsvc_caller_regs, g_ring3 ? child_sys_regs : cur_regs, sizeof(cur_regs));
+    kmemcpy(nsvc_caller_regs, g_ring3 ? child_sys_regs : cur_regs, 128);
     /* Copy caller bytes before the service mapping replaces 0x600000. */
     if (nr == 54) {
         uint64_t name = wave_ptr(a);
@@ -1821,7 +1739,7 @@ static uint64_t nsvc_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     g_in_nsvc = 0;
     g_ring3 = nsvc_saved_ring;
     g_cur = nsvc_saved_cur;
-    if (nsvc_saved_cur > 0) mmu_map_proc(procs[nsvc_saved_cur].code_phys, procs[nsvc_saved_cur].mem_phys);
+    if (nsvc_saved_cur > 0) mmu_map_proc(proc_get64(nsvc_saved_cur, 24), proc_get64(nsvc_saved_cur, 32));
     else mmu_map_os();
     if ((nr == 58 || nr == 63) && (int64_t)nsvc_result > 0) {
         n = nsvc_result;
@@ -1829,7 +1747,7 @@ static uint64_t nsvc_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
         kmemcpy((void *)(uintptr_t)wave_ptr(262144), nsvc_bounce, (size_t)n);
     }
     if (!nsvc_saved_ring) publish_dispatch();
-    kmemcpy(nsvc_saved_ring ? child_sys_regs : cur_regs, nsvc_caller_regs, sizeof(cur_regs));
+    kmemcpy(nsvc_saved_ring ? child_sys_regs : cur_regs, nsvc_caller_regs, 128);
     return nsvc_result;
 }
 
@@ -1839,7 +1757,7 @@ static uint64_t psvc_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     if (!psvc_ready || g_in_psvc || g_in_nsvc || g_in_vfs || g_in_ksvc) return (uint64_t)-1;
     psvc_saved_ring = g_ring3;
     psvc_saved_cur = g_cur;
-    kmemcpy(psvc_caller_regs, g_ring3 ? child_sys_regs : cur_regs, sizeof(cur_regs));
+    kmemcpy(psvc_caller_regs, g_ring3 ? child_sys_regs : cur_regs, 128);
     mmu_map_proc(PSVC_CODE, PSVC_MEM);
     svc_boot_mem(PSVC_MEM, 0);
     publish_dispatch();
@@ -1861,38 +1779,25 @@ static uint64_t psvc_ask(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     g_in_psvc = 0;
     g_ring3 = psvc_saved_ring;
     g_cur = psvc_saved_cur;
-    if (psvc_saved_cur > 0) mmu_map_proc(procs[psvc_saved_cur].code_phys, procs[psvc_saved_cur].mem_phys);
+    if (psvc_saved_cur > 0) mmu_map_proc(proc_get64(psvc_saved_cur, 24), proc_get64(psvc_saved_cur, 32));
     else mmu_map_os();
     if (!psvc_saved_ring) publish_dispatch();
-    kmemcpy(psvc_saved_ring ? child_sys_regs : cur_regs, psvc_caller_regs, sizeof(cur_regs));
+    kmemcpy(psvc_saved_ring ? child_sys_regs : cur_regs, psvc_caller_regs, 128);
     return psvc_result;
 }
 
-static uint8_t ipc_from[PROC_MAX];
-static uint8_t ipc_n[PROC_MAX];
-static uint8_t ipc_data[PROC_MAX][256];
-static uint64_t child_regs[PROC_MAX][16];
-static uint64_t child_rip[PROC_MAX];
-static uint64_t child_rsp[PROC_MAX];
-static uint64_t child_rflags[PROC_MAX];
-static Fd child_fds[PROC_MAX][FD_MAX];
-static char child_cwd[PROC_MAX][PATH_MAX];
-static int child_live[PROC_MAX];
-static char proc_path[PROC_MAX][PATH_MAX];
 static int g_want_bg;
 static int g_bg;
 static uint32_t g_slice;
 static uint32_t g_slice_lim = 40;
-static uint32_t proc_slice(void);
-static void proc_slice_refresh(void);
 uint64_t g_child_rip;
 uint64_t g_child_rsp;
 uint64_t g_child_rflags;
-static int g_ap_fresh[8];
+/* g_ap_fresh moved to smp_core state */
 static int g_ap_exited;
 static int ap_saved_cur, ap_saved_ring, ap_saved_nest, ap_saved_bg;
-static Fd ap_saved_fds[FD_MAX];
-static char ap_saved_cwd[PATH_MAX];
+int smp_fresh(int core);
+void smp_fresh_set(int core, int value);
 
 void mmu_map_os(void);
 void mmu_map_proc(uint64_t code_phys, uint64_t mem_phys);
@@ -1900,383 +1805,116 @@ void cpu_halt(void);
 void cpu_reboot(void);
 void resume_parent_now(void);
 
-static int fate_pool_for(uint32_t caps) {
-    int pool;
-    (void)caps;
-    pool = tile_select_pool(64);
-    if (pool < 0) pool = 0;
-    return pool;
+/* Non-returning context switches must drop Wave reader sections before the
+ * assembly transfer.  The assembly frame macros independently protect their
+ * short accesses after this quiescent point. */
+static void proc_idle_back_adapter(void) {
+    table_reader_quiesce();
+    idle_back();
 }
-static uint32_t proc_slice(void) {
-    if (g_slice_lim < 8) return 40;
-    return g_slice_lim;
+static void proc_resume_parent_adapter(void) {
+    table_reader_quiesce();
+    resume_parent_now();
 }
-static void proc_slice_refresh(void) {
-    uint64_t fi = *fate_slot(0x58);
-    uint64_t fe = *fate_slot(0x60);
-    uint64_t got;
-    g_slice_lim = 40;
-    if (!psvc_ready || g_ring3 || g_cur) return;
-    got = psvc_ask(1, fi, fe, 0);
-    if (got >= 8 && got <= 200) g_slice_lim = (uint32_t)got;
+static void proc_restore_child_adapter(void) {
+    table_reader_quiesce();
+    restore_child_now();
 }
-static uint8_t cmos_read(uint8_t reg) {
-    outb(0x70, reg);
-    return inb(0x71);
+static void proc_enter_user_adapter(uint64_t rip, uint64_t rsp) {
+    table_reader_quiesce();
+    enter_user(rip, rsp);
 }
-static uint32_t ram_bytes(void) {
-    uint32_t kb = (uint32_t)cmos_read(0x30) | ((uint32_t)cmos_read(0x31) << 8);
-    uint32_t blk = (uint32_t)cmos_read(0x34) | ((uint32_t)cmos_read(0x35) << 8);
-    uint32_t bytes = 0x100000u + kb * 1024u + blk * 65536u;
-    if (bytes < PROC_BASE + 0x400000ull) bytes = (uint32_t)(PROC_BASE + 0x400000ull);
-    return bytes;
+static void proc_ap_enter_user_adapter(uint64_t rip, uint64_t rsp) {
+    table_reader_quiesce();
+    ap_enter_user(rip, rsp);
 }
+static void proc_ap_resume_user_adapter(uint64_t *regs, uint64_t rip,
+                                        uint64_t rsp, uint64_t rflags) {
+    table_reader_quiesce();
+    ap_resume_user(regs, rip, rsp, rflags);
+}
+
 static void proc_boot_table(void) {
-    uint32_t ram = ram_bytes();
-    uint32_t room;
-    kmemset(procs, 0, sizeof(procs));
-    room = ram > (uint32_t)PROC_BASE ? (ram - (uint32_t)PROC_BASE) / 0x400000u : 0;
-    g_proc_lim = 1 + (int)room;
-    if (g_proc_lim < 2) g_proc_lim = 2;
-    if (g_proc_lim > PROC_MAX) g_proc_lim = PROC_MAX;
-    wr32(0x30D8, (uint32_t)g_proc_lim);
-    procs[0].pid = 1;
-    procs[0].uid = g_user;
-    procs[0].caps = CAP_HW | CAP_ADMIN;
-    procs[0].state = PST_RUN;
-    procs[0].pool = (uint32_t)fate_pool_for(procs[0].caps);
-    procs[0].core = 0;
-    procs[0].code_phys = 0x400000ull;
-    procs[0].mem_phys = 0x600000ull;
-    g_cur = 0;
-    g_ring3 = 0;
-}
-static uint32_t proc_pick_core(void) {
-    uint64_t fi = *fate_slot(0x58);
-    uint64_t got;
-    int n = (int)rd32(0x30D4);
-    if (n < 1) n = 1;
-    if (!psvc_ready || g_ring3 || g_cur) return 0;
-    {
-        int c;
-        for (c = 0; c < 8; c++) wr32(0x30DC + (uint32_t)c * 4, smp_core_free(c) ? 0 : 1);
-    }
-    got = psvc_ask(4, (uint64_t)n, fi, 0);
-    if (got < (uint64_t)n) return (uint32_t)got;
-    return 0;
-}
-static int proc_alloc(void) {
-    int i;
-    for (i = 1; i < g_proc_lim; i++) if (procs[i].state == PST_FREE || procs[i].state == PST_ZOMBIE) {
-        uint64_t pool;
-        kmemset(&procs[i], 0, sizeof(procs[i]));
-        procs[i].pid = g_next_pid++;
-        procs[i].ppid = procs[g_cur].pid;
-        procs[i].uid = g_user;
-        procs[i].caps = 0;
-        procs[i].state = PST_RUN;
-        pool = psvc_ask(5, 0, 0, 0);
-        if (pool > 3) pool = psvc_ask(5, 0, 0, 0);
-        if (pool > 3) pool = (uint64_t)fate_pool_for(0);
-        procs[i].pool = (uint32_t)pool;
-        procs[i].core = proc_pick_core();
-        procs[i].code_phys = PROC_BASE + (uint64_t)(i - 1) * 0x400000ull;
-        procs[i].mem_phys = procs[i].code_phys + 0x200000ull;
-        ipc_n[i] = 0;
-        return i;
-    }
-    return -1;
+    if (!proc_wave_ready) proc_wave_init();
+    fd_wave_init();
+    (void)proc_wave_abi(0, (uint64_t)(uintptr_t)proc_wave_state, 0, 0, 0, 0, 0);
 }
 static void nest_restore(void) {
-    if (smp_on_ap()) {
-        mmu_map_os();
-        if (g_cur > 0) {
-            procs[g_cur].state = PST_ZOMBIE;
-            child_live[g_cur] = 0;
-        }
-        g_cur = 0;
-        g_nest = 0;
-        g_ring3 = 0;
-        g_bg = 0;
-        g_ap_exited = 1;
-        return;
-    }
-    mmu_map_os();
-    kmemcpy(fds, saved_fds, sizeof(fds));
-    kstrcpy(cwd, saved_cwd);
-    publish_dispatch();
-    if (g_cur > 0) {
-        procs[g_cur].state = PST_ZOMBIE;
-        child_live[g_cur] = 0;
-    }
-    procs[0].state = PST_RUN;
-    g_cur = 0;
-    g_nest = 0;
-    g_ring3 = 0;
-    g_bg = 0;
-    /* Child execution reused the resume snapshot. The blocked parent syscall still returns through cur_regs. */
-    kmemcpy(cur_regs, parent_regs, sizeof(cur_regs));
-    if (g_idle) idle_back();
-    else g_resume_parent = 1;
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(7, (uint64_t)(uintptr_t)proc_wave_state, 0, 0, 0, 0, 0);
 }
 
-static void proc_preempt_to_parent(void) {
-    int slot = g_cur;
-    mmu_map_os();
-    kmemcpy(child_fds[slot], fds, sizeof(fds));
-    kstrcpy(child_cwd[slot], cwd);
-    kmemcpy(fds, saved_fds, sizeof(fds));
-    kstrcpy(cwd, saved_cwd);
-    publish_dispatch();
-    procs[slot].state = PST_WAIT;
-    child_live[slot] = 1;
-    procs[0].state = PST_RUN;
-    g_child_rc = procs[slot].pid;
-    g_cur = 0;
-    g_nest = 0;
-    g_ring3 = 0;
-    g_bg = 0;
-    kmemcpy(cur_regs, parent_regs, sizeof(cur_regs));
-}
 
 void proc_on_tick(uint64_t *frame) {
-    int slot;
-    if (kern_held_by_ap()) return;
-    if (!g_bg || !g_nest || !g_ring3 || g_cur <= 0 || !frame) return;
-    if (frame[18] != 0x3B) return;
-    g_slice++;
-    if (g_slice < proc_slice()) return;
-    slot = g_cur;
-    child_regs[slot][0] = frame[14];
-    child_regs[slot][1] = frame[13];
-    child_regs[slot][2] = frame[12];
-    child_regs[slot][3] = frame[11];
-    child_regs[slot][4] = frame[10];
-    child_regs[slot][5] = frame[9];
-    child_regs[slot][6] = frame[8];
-    child_regs[slot][7] = frame[20];
-    child_regs[slot][8] = frame[7];
-    child_regs[slot][9] = frame[6];
-    child_regs[slot][10] = frame[5];
-    child_regs[slot][11] = frame[4];
-    child_regs[slot][12] = frame[3];
-    child_regs[slot][13] = frame[2];
-    child_regs[slot][14] = frame[1];
-    child_regs[slot][15] = frame[0];
-    child_rip[slot] = frame[17];
-    child_rsp[slot] = frame[20];
-    child_rflags[slot] = frame[19] | 0x200ull;
-    proc_preempt_to_parent();
-    if (g_idle) idle_back();
-    else {
-        g_resume_parent = 1;
-        resume_parent_now();
-    }
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(1, (uint64_t)(uintptr_t)proc_wave_state,
+                        (uint64_t)(uintptr_t)frame, 0, 0, 0, 0);
 }
 
-__attribute__((naked)) void restore_child_now(void) {
-    __asm__ volatile(
-        "movw $0x43, %%ax\n"
-        "movw %%ax, %%ds\n"
-        "movw %%ax, %%es\n"
-        "movq cur_regs+8(%%rip), %%rbx\n"
-        "movq cur_regs+24(%%rip), %%rdx\n"
-        "movq cur_regs+32(%%rip), %%rsi\n"
-        "movq cur_regs+40(%%rip), %%rdi\n"
-        "movq cur_regs+48(%%rip), %%rbp\n"
-        "movq cur_regs+64(%%rip), %%r8\n"
-        "movq cur_regs+72(%%rip), %%r9\n"
-        "movq cur_regs+80(%%rip), %%r10\n"
-        "movq cur_regs+96(%%rip), %%r12\n"
-        "movq cur_regs+104(%%rip), %%r13\n"
-        "movq cur_regs+112(%%rip), %%r14\n"
-        "movq cur_regs+120(%%rip), %%r15\n"
-        "movq cur_regs+0(%%rip), %%rax\n"
-        "pushq $0x43\n"
-        "pushq g_child_rsp(%%rip)\n"
-        "pushq g_child_rflags(%%rip)\n"
-        "pushq $0x3B\n"
-        "pushq g_child_rip(%%rip)\n"
-        "movq cur_regs+16(%%rip), %%rcx\n"
-        "movq cur_regs+88(%%rip), %%r11\n"
-        "iretq\n"
-        : : : "memory");
-}
 
 static void proc_resume_slot(int slot) {
-    if (slot <= 0 || slot >= PROC_MAX || !child_live[slot]) return;
-    proc_slice_refresh();
-    kmemcpy(parent_regs, cur_regs, sizeof(parent_regs));
-    kmemcpy(saved_fds, fds, sizeof(fds));
-    kstrcpy(saved_cwd, cwd);
-    mmu_map_proc(procs[slot].code_phys, procs[slot].mem_phys);
-    kmemcpy(fds, child_fds[slot], sizeof(fds));
-    kstrcpy(cwd, child_cwd[slot]);
-    *(uint64_t *)(M + 0x3020) = 0;
-    kmemcpy(cur_regs, child_regs[slot], sizeof(cur_regs));
-    g_child_rip = child_rip[slot];
-    g_child_rsp = child_rsp[slot];
-    g_child_rflags = child_rflags[slot];
-    g_cur = slot;
-    procs[slot].state = PST_RUN;
-    procs[0].state = PST_WAIT;
-    g_nest = 1;
-    g_ring3 = 1;
-    g_bg = g_idle ? 1 : 0;
-    g_slice = 0;
-    restore_child_now();
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(8, (uint64_t)(uintptr_t)proc_wave_state,
+                        (uint64_t)slot, 0, 0, 0, 0);
 }
 
 static int proc_slot_by_pid(uint32_t pid) {
-    int i;
-    for (i = 1; i < PROC_MAX; i++) if (procs[i].pid == pid && procs[i].state != PST_FREE) return i;
-    return -1;
+    if (!proc_wave_ready) proc_wave_init();
+    return (int)proc_wave_abi(9, (uint64_t)(uintptr_t)proc_wave_state,
+                              (uint64_t)pid, 0, 0, 0, 0);
 }
 
-__attribute__((naked)) int idle_save(void) {
-    __asm__ volatile(
-        "movq %%rbx, idle_saved+0(%%rip)\n"
-        "movq %%rbp, idle_saved+8(%%rip)\n"
-        "movq %%r12, idle_saved+16(%%rip)\n"
-        "movq %%r13, idle_saved+24(%%rip)\n"
-        "movq %%r14, idle_saved+32(%%rip)\n"
-        "movq %%r15, idle_saved+40(%%rip)\n"
-        "movq %%rsp, idle_saved+48(%%rip)\n"
-        "xorl %%eax, %%eax\n"
-        "ret\n"
-        : : : "memory");
-}
 
-__attribute__((naked)) void idle_back(void) {
-    __asm__ volatile(
-        "movq idle_saved+0(%%rip), %%rbx\n"
-        "movq idle_saved+8(%%rip), %%rbp\n"
-        "movq idle_saved+16(%%rip), %%r12\n"
-        "movq idle_saved+24(%%rip), %%r13\n"
-        "movq idle_saved+32(%%rip), %%r14\n"
-        "movq idle_saved+40(%%rip), %%r15\n"
-        "movq idle_saved+48(%%rip), %%rsp\n"
-        "movl $1, %%eax\n"
-        "ret\n"
-        : : : "memory");
-}
 
 static void idle_run_bg(void) {
-    int i;
+    int slot;
     if (g_idle || g_nest || g_in_ksvc) return;
-    for (i = 1; i < PROC_MAX; i++) {
-        if (procs[i].core != 0) continue;
-        if (procs[i].state == PST_WAIT && child_live[i]) {
-            if (idle_save() == 0) {
-                g_idle = 1;
-                proc_resume_slot(i);
-            }
-            g_idle = 0;
-            return;
+    if (!proc_wave_ready) proc_wave_init();
+    if (idle_save() == 0) {
+        slot = (int)proc_wave_abi(6, (uint64_t)(uintptr_t)proc_wave_state,
+                                  0, 0, 0, 0, 0);
+        if (slot > 0) {
+            g_idle = 1;
+            proc_resume_slot(slot);
         }
     }
+    g_idle = 0;
 }
 
 void watch_kick(void) {
-    g_watch_tick = cpu_ticks();
-    g_watch_hit = 0;
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(5, (uint64_t)(uintptr_t)proc_wave_state, 0, 0, 0, 0, 0);
 }
 
 void watch_tick(void) {
-    if (g_input_wait || g_in_ksvc) {
-        g_watch_tick = cpu_ticks();
-        return;
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(4, (uint64_t)(uintptr_t)proc_wave_state, 0, 0, 0, 0, 0);
+}
+
+static void crash_flush(const char *line, size_t n) {
+    uint64_t node;
+    if (!vfs_ready || g_in_vfs || g_crash_busy) return;
+    g_crash_busy = 1;
+    mmu_map_os();
+    vfs_ask(83, 0, 0, 0, "/var", "/");
+    node = vfs_ask(2, 0, 577, 0, "/var/crash", "/");
+    if ((int64_t)node >= 0) {
+        vfs_count = (uint64_t)n;
+        kmemcpy(vfs_io, line, n);
+        vfs_ask(1, 0, node, 0, "/var/crash", "/");
     }
-    if (g_watch_tick && cpu_ticks() - g_watch_tick > 60000 && !g_watch_hit) {
-        g_watch_hit = 1;
-        serial_write("WATCHDOG\r\n", 10);
-    }
+    g_crash_busy = 0;
 }
 
 void crash_note(uint64_t vec, uint64_t err, uint64_t rip) {
-    char line[96];
-    int n = 0;
-    const char *hex = "0123456789abcdef";
-    const char *p = "crash ";
-    (void)err;
-    while (*p && n < 90) line[n++] = *p++;
-    line[n++] = hex[(vec >> 4) & 15];
-    line[n++] = hex[vec & 15];
-    line[n++] = ' ';
-    line[n++] = hex[(rip >> 12) & 15];
-    line[n++] = hex[(rip >> 8) & 15];
-    line[n++] = hex[(rip >> 4) & 15];
-    line[n++] = hex[rip & 15];
-    line[n++] = '\n';
-    line[n] = 0;
-    serial_write(line, (size_t)n);
-    if (vfs_ready) {
-        uint64_t node;
-        if (g_in_vfs || g_crash_busy) return;
-        g_crash_busy = 1;
-        mmu_map_os();
-        vfs_ask(83, 0, 0, 0, "/var", "/");
-        node = vfs_ask(2, 0, 577, 0, "/var/crash", "/");
-        if ((int64_t)node >= 0) {
-            vfs_count = (uint64_t)n;
-            kmemcpy(vfs_io, line, (size_t)n);
-            vfs_ask(1, 0, node, 0, "/var/crash", "/");
-        }
-        g_crash_busy = 0;
-        return;
-    }
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(3, (uint64_t)(uintptr_t)proc_wave_state,
+                        vec, err, rip, 0, 0);
 }
 int proc_on_fault(uint64_t vec, uint64_t err, uint64_t cr2) {
-    (void)vec; (void)err; (void)cr2;
-    if (smp_on_ap()) return 1;
-    if (!g_ring3 || !g_nest) return 0;
-    serial_write("PROC fault\n", 11);
-    g_exit_status = 139;
-    g_child_rc = (uint64_t)-1;
-    nest_restore();
-    return 1;
-}
-__attribute__((naked)) void resume_parent_now(void) {
-    __asm__ volatile(
-        "movl $0, g_resume_parent(%%rip)\n"
-        "movq g_child_rc(%%rip), %%rax\n"
-        "movq %%rax, parent_regs+0(%%rip)\n"
-        "movq parent_regs+8(%%rip), %%rbx\n"
-        "movq parent_regs+24(%%rip), %%rdx\n"
-        "movq parent_regs+32(%%rip), %%rsi\n"
-        "movq parent_regs+40(%%rip), %%rdi\n"
-        "movq parent_regs+48(%%rip), %%rbp\n"
-        "movq parent_regs+64(%%rip), %%r8\n"
-        "movq parent_regs+72(%%rip), %%r9\n"
-        "movq parent_regs+80(%%rip), %%r10\n"
-        "movq parent_regs+96(%%rip), %%r12\n"
-        "movq parent_regs+104(%%rip), %%r13\n"
-        "movq parent_regs+112(%%rip), %%r14\n"
-        "movq parent_regs+120(%%rip), %%r15\n"
-        "movq parent_regs+0(%%rip), %%rax\n"
-        "movq parent_regs+56(%%rip), %%rsp\n"
-        "movq parent_regs+88(%%rip), %%r11\n"
-        "movq parent_regs+16(%%rip), %%rcx\n"
-        "pushq %%r11\n"
-        "popfq\n"
-        "jmp *%%rcx\n"
-        : : : "memory");
-}
-__attribute__((naked)) void enter_user(uint64_t rip, uint64_t rsp) {
-    __asm__ volatile(
-        "movw $0x43, %%ax\n"
-        "movw %%ax, %%ds\n"
-        "movw %%ax, %%es\n"
-        "pushq $0x43\n"
-        "pushq %%rsi\n"
-        "pushfq\n"
-        "popq %%rax\n"
-        "orq $0x200, %%rax\n"
-        "pushq %%rax\n"
-        "pushq $0x3B\n"
-        "pushq %%rdi\n"
-        "iretq\n"
-        : : : "memory");
+    if (!proc_wave_ready) proc_wave_init();
+    return (int)proc_wave_abi(2, (uint64_t)(uintptr_t)proc_wave_state,
+                              vec, err, cr2, 0, 0);
 }
 static void copy_args_user(int argc) {
     char *srcs[4];
@@ -2294,241 +1932,50 @@ static uint64_t user_arg(int i) {
 }
 int proc_ap_slot(int core);
 int proc_ap_state(int core) {
-    int slot = proc_ap_slot(core);
-    if (slot <= 0) return 0;
-    return (int)procs[slot].state;
+    if (!proc_wave_ready) proc_wave_init();
+    return (int)proc_wave_abi(11, (uint64_t)(uintptr_t)proc_wave_state,
+                              (uint64_t)core, 0, 0, 0, 0);
 }
 
 void proc_ap_save_frame(int core, uint64_t *frame) {
-    int slot = proc_ap_slot(core);
-    if (slot <= 0 || !frame) return;
-    child_regs[slot][0] = frame[14];
-    child_regs[slot][1] = frame[13];
-    child_regs[slot][2] = frame[12];
-    child_regs[slot][3] = frame[11];
-    child_regs[slot][4] = frame[10];
-    child_regs[slot][5] = frame[9];
-    child_regs[slot][6] = frame[8];
-    child_regs[slot][7] = frame[20];
-    child_regs[slot][8] = frame[7];
-    child_regs[slot][9] = frame[6];
-    child_regs[slot][10] = frame[5];
-    child_regs[slot][11] = frame[4];
-    child_regs[slot][12] = frame[3];
-    child_regs[slot][13] = frame[2];
-    child_regs[slot][14] = frame[1];
-    child_regs[slot][15] = frame[0];
-    child_rip[slot] = frame[17];
-    child_rsp[slot] = frame[20];
-    child_rflags[slot] = frame[19] | 0x200ull;
-    g_ap_fresh[core] = 0;
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(12, (uint64_t)(uintptr_t)proc_wave_state,
+                        (uint64_t)core, (uint64_t)(uintptr_t)frame, 0, 0, 0);
 }
 
 void proc_ap_fault_done(int core) {
-    int slot = proc_ap_slot(core);
-    if (slot <= 0) return;
-    procs[slot].state = PST_ZOMBIE;
-    child_live[slot] = 0;
-    g_exit_status = 139;
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(13, (uint64_t)(uintptr_t)proc_wave_state,
+                        (uint64_t)core, 0, 0, 0, 0);
 }
 
 void proc_ap_syscall_enter(int core) {
-    int slot = proc_ap_slot(core);
-    ap_saved_cur = g_cur;
-    ap_saved_ring = g_ring3;
-    ap_saved_nest = g_nest;
-    ap_saved_bg = g_bg;
-    kmemcpy(ap_saved_fds, fds, sizeof(fds));
-    kstrcpy(ap_saved_cwd, cwd);
-    g_ap_exited = 0;
-    if (slot <= 0) return;
-    g_cur = slot;
-    g_ring3 = 1;
-    g_nest = 1;
-    g_bg = 1;
-    kmemcpy(fds, child_fds[slot], sizeof(fds));
-    kstrcpy(cwd, child_cwd[slot]);
-    mmu_map_proc(procs[slot].code_phys, procs[slot].mem_phys);
-    kmemcpy(child_sys_regs, ap_sys_regs[core], sizeof(child_sys_regs));
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(14, (uint64_t)(uintptr_t)proc_wave_state,
+                        (uint64_t)core, 0, 0, 0, 0);
 }
 
 void proc_ap_syscall_leave(int core) {
-    int slot = proc_ap_slot(core);
-    (void)core;
-    if (slot > 0 && !g_ap_exited) {
-        kmemcpy(child_fds[slot], fds, sizeof(fds));
-        kstrcpy(child_cwd[slot], cwd);
-    }
-    kmemcpy(fds, ap_saved_fds, sizeof(fds));
-    kstrcpy(cwd, ap_saved_cwd);
-    g_cur = ap_saved_cur;
-    g_ring3 = ap_saved_ring;
-    g_nest = ap_saved_nest;
-    g_bg = ap_saved_bg;
-    if (slot > 0 && !g_ap_exited)
-        mmu_map_proc(procs[slot].code_phys, procs[slot].mem_phys);
-    else
-        mmu_map_os();
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(15, (uint64_t)(uintptr_t)proc_wave_state,
+                        (uint64_t)core, 0, 0, 0, 0);
 }
 
-int proc_ap_exited(void) { return g_ap_exited; }
+int proc_ap_exited(void) {
+    if (!proc_wave_ready) proc_wave_init();
+    return (int)proc_wave_abi(16, (uint64_t)(uintptr_t)proc_wave_state, 0, 0, 0, 0, 0);
+}
 
 void proc_ap_run(int core) {
-    int slot = proc_ap_slot(core);
-    if (slot <= 0) return;
-    if (procs[slot].state == PST_STOP || procs[slot].state == PST_ZOMBIE) return;
-    procs[slot].state = PST_RUN;
-    mmu_map_proc(procs[slot].code_phys, procs[slot].mem_phys);
-    *(uint64_t *)(M + 0x3020) = 0;
-    if (g_ap_fresh[core]) {
-        ap_enter_user(child_rip[slot], child_rsp[slot]);
-        return;
-    }
-    kmemcpy(child_sys_regs, child_regs[slot], sizeof(child_sys_regs));
-    g_child_rip = child_rip[slot];
-    g_child_rsp = child_rsp[slot];
-    g_child_rflags = child_rflags[slot];
-    ap_resume_user();
+    if (!proc_wave_ready) proc_wave_init();
+    (void)proc_wave_abi(17, (uint64_t)(uintptr_t)proc_wave_state,
+                        (uint64_t)core, 0, 0, 0, 0);
 }
 
-static uint64_t sys_exec(uint64_t pathp, uint64_t argvp) {
-    uint64_t *argv = (uint64_t *)(uintptr_t)argvp;
-    uint32_t entry = 0;
-    int argc = 1;
-    char *load = exec_a0;
-    copy_user_str(exec_a0, pathp, sizeof(exec_a0));
-    exec_a1[0] = exec_a2[0] = exec_a3[0] = 0;
-    if (argv) {
-        if (argv[1]) {
-            copy_user_str(exec_a1, argv[1], sizeof(exec_a1));
-            argc = 2;
-            if (argv[2]) {
-                copy_user_str(exec_a2, argv[2], sizeof(exec_a2));
-                argc = 3;
-                if (argv[3]) {
-                    copy_user_str(exec_a3, argv[3], sizeof(exec_a3));
-                    argc = 4;
-                }
-            }
-        }
-    }
-    if (has_wave0(exec_a0)) {
-        load = "/wavec.wave";
-        exec_a0[0] = 'w'; exec_a0[1] = 'a'; exec_a0[2] = 'v'; exec_a0[3] = 'e'; exec_a0[4] = 'c'; exec_a0[5] = 0;
-        if (exec_a2[0] == '-' && exec_a2[1] == 'o') {
-            kstrcpy(exec_a2, exec_a3);
-            argc = 3;
-        }
-    } else if (ends_wave(exec_a0)) {
-        load = exec_a0;
-    } else if (ends_wave(exec_a1)) {
-        load = exec_a1;
-    }
-    if (g_ring3 || g_nest) return (uint64_t)-1;
-    if (ksvc_ready && ksvc_decide(2, (uint64_t)(uintptr_t)load, 0, 0) != 0) return (uint64_t)-1;
-    {
-        int slot;
-        proc_slice_refresh();
-        kmemcpy(parent_regs, cur_regs, sizeof(parent_regs));
-        kmemcpy(saved_fds, fds, sizeof(fds));
-        kstrcpy(saved_cwd, cwd);
-        slot = proc_alloc();
-        if (slot < 0) return (uint64_t)-1;
-        kstrcpy(proc_path[slot], load);
-        procs[0].state = PST_WAIT;
-        g_cur = slot;
-        child_live[slot] = 0;
-        mmu_map_proc(procs[slot].code_phys, procs[slot].mem_phys);
-        g_in_ksvc = ksvc_ready ? 1 : 0;
-        if (load_wave_file(load, &entry) != 0) {
-            g_in_ksvc = 0;
-            mmu_map_os();
-            procs[slot].state = PST_FREE;
-            procs[0].state = PST_RUN;
-            g_cur = 0;
-            g_want_bg = 0;
-            g_bg = 0;
-            return (uint64_t)-1;
-        }
-        g_in_ksvc = 0;
-        os_boot();
-        /* Ring 3 cannot call kernel helpers. Syscalls stay the user boundary. */
-        *(uint64_t *)(M + 0x3020) = 0;
-        *slot64(GPU_OFF + GPU_SLOT_READY) = GPU_DISPATCH_SYSCALL;
-        copy_args_user(argc);
-        {
-            int core = (int)procs[slot].core;
-            uint64_t stack_at = 0x8E0000ull;
-            uint64_t *stack;
-            if (core > 0 && core < 8 && smp_core_free(core)) stack_at = mmu_user_stack_phys(core);
-            else if (core > 0) {
-                int c;
-                uint64_t again;
-                for (c = 0; c < 8; c++) wr32(0x30DC + (uint32_t)c * 4, smp_core_free(c) ? 0 : 1);
-                again = psvc_ask(4, (uint64_t)rd32(0x30D4), *fate_slot(0x58), 0);
-                if (again > 0 && again < 8 && smp_core_free((int)again)) {
-                    procs[slot].core = (uint32_t)again;
-                    core = (int)again;
-                    stack_at = mmu_user_stack_phys(core);
-                } else {
-                    procs[slot].core = 0;
-                    core = 0;
-                }
-            } else {
-                procs[slot].core = 0;
-                core = 0;
-            }
-            stack = (uint64_t *)(uintptr_t)stack_at;
-            stack[0] = (uint64_t)argc;
-            stack[1] = user_arg(0);
-            stack[2] = argc > 1 ? user_arg(1) : 0;
-            stack[3] = argc > 2 ? user_arg(2) : 0;
-            stack[4] = argc > 3 ? user_arg(3) : 0;
-            stack[5] = 0;
-            stack[6] = 0;
-            if (core > 0) {
-                uint32_t pid = procs[slot].pid;
-                int bg = g_want_bg;
-                kmemcpy(child_fds[slot], fds, sizeof(fds));
-                kstrcpy(child_cwd[slot], cwd);
-                child_rip[slot] = CODE_BASE + entry;
-                child_rsp[slot] = 0x8E0000;
-                child_rflags[slot] = 0x202;
-                child_live[slot] = 1;
-                g_ap_fresh[core] = 1;
-                kmemcpy(fds, saved_fds, sizeof(fds));
-                kstrcpy(cwd, saved_cwd);
-                mmu_map_os();
-                procs[0].state = PST_RUN;
-                g_cur = 0;
-                g_nest = 0;
-                g_ring3 = 0;
-                g_want_bg = 0;
-                g_bg = 0;
-                publish_dispatch();
-                smp_assign(core, slot);
-                if (bg) {
-                    kern_release_all();
-                    return pid;
-                }
-                for (;;) {
-                    if (procs[slot].state == PST_ZOMBIE) return pid;
-                    if (procs[slot].state == PST_STOP) return pid;
-                    kern_release_all();
-                    __asm__ volatile("sti; hlt");
-                    kern_lock();
-                }
-            }
-            g_nest = 1;
-            g_ring3 = 1;
-            g_bg = g_want_bg;
-            g_want_bg = 0;
-            g_slice = 0;
-            g_child_rc = 0;
-            enter_user(CODE_BASE + entry, 0x8E0000);
-        }
-    }
-    return (uint64_t)-1;
+static uint64_t sys_exec(uint64_t pathp, uint64_t argvp, uint64_t bg) {
+    if (!proc_wave_ready) proc_wave_init();
+    return proc_wave_abi(10, (uint64_t)(uintptr_t)proc_wave_state,
+                         pathp, argvp, bg, 0, 0);
 }
 
 uint64_t syscall_dispatch(uint64_t nr, uint64_t a, uint64_t b, uint64_t c);
@@ -2545,197 +1992,91 @@ static uint64_t syscall_gpu(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     return gpu_dispatch_job();
 }
 
+static uint64_t syscall_vfs_wave(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
+    if (!sys_wave_ready) sys_wave_init();
+    return sys_wave_abi(1, (uint64_t)(uintptr_t)sys_wave_state, nr, a, b, c, 0);
+}
+
 static uint64_t syscall_read(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    uint64_t buf = user_from_ring() ? user_addr(b, c ? c : 1, 1) : b;
-    if (user_from_ring() && !buf) return (uint64_t)-1;
-    return sys_read(a, (uint8_t *)(uintptr_t)buf, c);
+    return syscall_vfs_wave(0, a, b, c);
 }
 
 static uint64_t syscall_write(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    uint64_t buf = user_from_ring() ? user_addr(b, c ? c : 1, 0) : b;
-    if (user_from_ring() && !buf) return (uint64_t)-1;
-    return sys_write(a, (const uint8_t *)(uintptr_t)buf, c);
+    return syscall_vfs_wave(1, a, b, c);
 }
 
 static uint64_t syscall_open(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    uint64_t path = user_from_ring() ? user_addr(a, 1, 0) : a;
-    if (user_from_ring() && !path) return (uint64_t)-1;
-    return sys_open((const char *)(uintptr_t)path, b);
+    return syscall_vfs_wave(2, a, b, 0);
 }
 
 static uint64_t syscall_close(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (a < FD_MAX) fd_drop((int)a);
-    return 0;
+    return syscall_vfs_wave(3, a, 0, 0);
 }
 
 static uint64_t syscall_stat(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) {
-        char pbuf[PATH_MAX];
-        uint64_t stp = user_from_ring() ? user_addr(b, 144, 1) : b;
-        uint8_t *st = (uint8_t *)(uintptr_t)stp;
-        copy_user_str(pbuf, a, sizeof(pbuf));
-        if (!st || !pbuf[0]) return (uint64_t)-1;
-        if (vfs_ask(4, 0, 0, 0, pbuf, cwd) != 0) return (uint64_t)-1;
-        kmemcpy(st, vfs_io, 144);
-        return 0;
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_seek(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (a >= 3 && a < FD_MAX && fds[a].used && fds[a].kind == 0) {
-        int64_t pos = (int64_t)(int32_t)b;
-        uint32_t size = fds[a].size;
-        if (c == 1) pos += (int64_t)fds[a].pos;
-        else if (c == 2) pos += (int64_t)size;
-        else if (c != 0) return (uint64_t)-1;
-        if (pos < 0) return (uint64_t)-1;
-        fds[a].pos = (uint32_t)pos;
-        return (uint64_t)pos;
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(8, a, b, c);
 }
 
 static uint64_t syscall_pid(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    return procs[g_cur].pid ? procs[g_cur].pid : 1;
+    if (!proc_wave_ready) proc_wave_init();
+    return proc_wave_abi(18, (uint64_t)(uintptr_t)proc_wave_state, 0, 0, 0, 0, 0);
 }
 
 static uint64_t syscall_exec(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    return sys_exec(a, b);
+    return sys_exec(a, b, 0);
 }
 
 static uint64_t syscall_exit(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (g_nest) {
-        g_exit_status = a;
-        g_child_rc = procs[g_cur].pid;
-        nest_restore();
-        return a;
-    }
-    cpu_halt();
-    return a;
+    if (!proc_wave_ready) proc_wave_init();
+    return proc_wave_abi(19, (uint64_t)(uintptr_t)proc_wave_state, 0, a, 0, 0, 0);
 }
 
 static uint64_t syscall_wait(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    uint64_t stp = b;
-    uint32_t *st;
-    int i;
-    if (user_from_ring() && b) {
-        stp = user_addr(b, 4, 1);
-        if (!stp) return (uint64_t)-1;
-    }
-    st = (uint32_t *)(uintptr_t)stp;
-    if (st) *st = (uint32_t)((g_exit_status & 255u) << 8);
-    for (i = 1; i < PROC_MAX; i++) if (procs[i].state == PST_ZOMBIE) {
-        uint32_t pid = procs[i].pid;
-        procs[i].state = PST_FREE;
-        return pid;
-    }
-    return (uint64_t)-1;
+    if (!proc_wave_ready) proc_wave_init();
+    return proc_wave_abi(21, (uint64_t)(uintptr_t)proc_wave_state, 0, 0, b, 0, 0);
 }
 
 static uint64_t syscall_cwd(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    uint64_t dstp = user_addr(a, b, 1);
-    char *dst = (char *)(uintptr_t)dstp;
-    if (!dst || b == 0) return (uint64_t)-1;
-    if (vfs_ready) {
-        vfs_ask(79, 0, 0, 0, cwd, cwd);
-        {
-            size_t n = kstrlen((char *)vfs_io);
-            if (n + 1 > b) n = b - 1;
-            kmemcpy(dst, vfs_io, n);
-            dst[n] = 0;
-        }
-        return a;
-    }
-    size_t n = kstrlen(cwd);
-    if (n + 1 > b) n = b - 1;
-    kmemcpy(dst, cwd, n);
-    dst[n] = 0;
-    return a;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_chdir(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) {
-        char pbuf[PATH_MAX];
-        copy_user_str(pbuf, a, sizeof(pbuf));
-        if (!pbuf[0]) return (uint64_t)-1;
-        if (vfs_ask(80, 0, 0, 0, pbuf, cwd) != 0) return (uint64_t)-1;
-        kstrcpy(cwd, vfs_cwd_out);
-        return 0;
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_rename(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) {
-        char p0[PATH_MAX], p1[PATH_MAX];
-        copy_user_str(p0, a, sizeof(p0));
-        copy_user_str(p1, b, sizeof(p1));
-        if (!p0[0] || !p1[0]) return (uint64_t)-1;
-        return vfs_ask(82, 0, 0, 0, p0, p1);
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_mkdir(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) {
-        char pbuf[PATH_MAX];
-        copy_user_str(pbuf, a, sizeof(pbuf));
-        if (!pbuf[0]) return (uint64_t)-1;
-        return vfs_ask(83, 0, 0, 0, pbuf, cwd);
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_remove(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) {
-        char pbuf[PATH_MAX];
-        copy_user_str(pbuf, a, sizeof(pbuf));
-        if (!pbuf[0]) return (uint64_t)-1;
-        return vfs_ask(nr, 0, 0, 0, pbuf, cwd);
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_list(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) {
-        char query[PATH_MAX];
-        uint64_t cap = c > 4096 ? 4096 : c;
-        uint64_t bufp = user_from_ring() ? user_addr(b, cap ? cap : 1, 1) : b;
-        uint8_t *buf = (uint8_t *)(uintptr_t)bufp;
-        uint64_t got;
-        uint64_t qp = a;
-        if (!user_from_ring() && qp && qp < MEM_SIZE) qp += MEM_BASE;
-        copy_user_str(query, qp, sizeof(query));
-        if (!query[0] || !buf) return (uint64_t)-1;
-        got = vfs_ask(217, 0, 0, cap, query, cwd);
-        if ((int64_t)got < 0) return (uint64_t)-1;
-        kmemcpy(buf, vfs_io, (size_t)got);
-        return got;
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_sync(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) return vfs_ask(90, 0, 0, 0, cwd, cwd);
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_setuser(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
     if (g_session && g_user != 0) return (uint64_t)-1;
     g_user = (uint32_t)a;
-    procs[0].uid = g_user;
+    proc_set32(0, 8, g_user);
     return g_user;
 }
 
 static uint64_t syscall_preserve(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    if (vfs_ready) {
-        char pbuf[PATH_MAX];
-        copy_user_str(pbuf, a, sizeof(pbuf));
-        if (!pbuf[0]) return (uint64_t)-1;
-        return vfs_ask(92, 0, b, 0, pbuf, cwd);
-    }
-    return (uint64_t)-1;
+    return syscall_vfs_wave(nr, a, b, c);
 }
 
 static uint64_t syscall_disk(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
@@ -2757,67 +2098,62 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
     uint32_t op = (uint32_t)a;
     if (op <= 16 && !g_in_ksvc && !g_in_nsvc) {
         int adapt = 0;
-        if (g_ring3 && g_cur > 0 && g_cur < PROC_MAX && (g_user == 0 || g_user == 1)) {
-            const char *p = proc_path[g_cur];
-            if (p[0] == '/' && p[1] == 'a' && p[2] == 'd' && p[3] == 'a' && p[4] == 'p' && p[5] == 't' && p[6] == '/') adapt = 1;
+        if (g_ring3 && g_cur > 0 && g_cur < proc_limit() && (g_user == 0 || g_user == 1)) {
+            if (proc_adapter_path(g_cur)) adapt = 1;
         }
-        if (!adapt && (g_ring3 || (procs[g_cur].caps & CAP_HW) == 0)) return (uint64_t)-1;
+        if (!adapt && (g_ring3 || (proc_get32(g_cur, 12) & CAP_HW) == 0)) return (uint64_t)-1;
     }
     if (op == 20) {
-        int i, dst = -1;
+        int dst;
         uint32_t n;
         uint64_t srcp = wave_ptr(c);
         const uint8_t *src;
         if (user_from_ring() && !user_span_ok(srcp, 2, 0)) return (uint64_t)-1;
         src = (const uint8_t *)(uintptr_t)srcp;
         if (!src) return (uint64_t)-1;
-        for (i = 0; i < PROC_MAX; i++) if (procs[i].pid == (uint32_t)b && procs[i].state != PST_FREE) dst = i;
+        dst = proc_find_pid((uint32_t)b);
         if (dst < 0) return (uint64_t)-1;
         n = src[0] | ((uint32_t)src[1] << 8);
         if (user_from_ring() && !user_span_ok(srcp, 2 + n, 0)) return (uint64_t)-1;
         if (n > 252) n = 252;
-        ipc_from[dst] = (uint8_t)procs[g_cur].pid;
-        ipc_n[dst] = (uint8_t)n;
-        kmemcpy(ipc_data[dst], src + 2, n);
+        if (proc_ipc_send(dst, (uint32_t)proc_get32(g_cur, 0), src + 2, n) != 0)
+            return (uint64_t)-1;
         return n;
     }
     if (op == 21) {
         uint64_t dstp = wave_ptr(b);
         uint8_t *dst;
-        uint32_t n = ipc_n[g_cur];
+        uint32_t n = proc_ipc_size(g_cur);
         if (user_from_ring() && !user_span_ok(dstp, 2 + n, 1)) return (uint64_t)-1;
         dst = (uint8_t *)(uintptr_t)dstp;
         if (!dst || !n) return (uint64_t)-1;
-        dst[0] = (uint8_t)n;
-        dst[1] = ipc_from[g_cur];
-        kmemcpy(dst + 2, ipc_data[g_cur], n);
-        ipc_n[g_cur] = 0;
+        if (proc_ipc_recv(g_cur, dst, n) != 0) return (uint64_t)-1;
         return n;
     }
     if (op == 22) {
         uint32_t idx = (uint32_t)b;
-        if (idx >= (uint32_t)g_proc_lim || procs[idx].state == PST_FREE) return 0;
-        return (uint64_t)procs[idx].pid | ((uint64_t)procs[idx].state << 16) |
-               ((uint64_t)procs[idx].uid << 24) | ((uint64_t)procs[idx].pool << 32) |
-               ((uint64_t)procs[idx].core << 40);
+        if (idx >= (uint32_t)proc_limit() || proc_get32(idx, 16) == PST_FREE) return 0;
+        return (uint64_t)proc_get32(idx, 0) | ((uint64_t)proc_get32(idx, 16) << 16) |
+               ((uint64_t)proc_get32(idx, 8) << 24) | ((uint64_t)proc_get32(idx, 20) << 32) |
+               ((uint64_t)proc_get32(idx, 48) << 40);
     }
     if (op == 23) {
         int i;
         if (g_user != 0) return (uint64_t)-1;
-        for (i = 1; i < PROC_MAX; i++) if (procs[i].pid == (uint32_t)b && (procs[i].state == PST_RUN || procs[i].state == PST_WAIT || procs[i].state == PST_STOP)) {
+        for (i = 1; i < proc_limit(); i++) if (proc_get32(i, 0) == (uint32_t)b && (proc_get32(i, 16) == PST_RUN || proc_get32(i, 16) == PST_WAIT || proc_get32(i, 16) == PST_STOP)) {
             if (g_cur == i) {
                 g_exit_status = 143;
-                g_child_rc = procs[i].pid;
+                g_child_rc = proc_get32(i, 0);
                 nest_restore();
                 return 0;
             }
-            procs[i].state = PST_ZOMBIE;
-            child_live[i] = 0;
+            proc_set32(i, 16, PST_ZOMBIE);
+            proc_child_set(i, 0);
             return 0;
         }
         return (uint64_t)-1;
     }
-    if (op == 24) return procs[g_cur].pool;
+    if (op == 24) return proc_get32(g_cur, 20);
     if (op == 25) { if (g_ring3 || (g_session && g_user != 0)) return (uint64_t)-1; cpu_reboot(); }
     if (op == 26) { if (g_ring3 || (g_session && g_user != 0)) return (uint64_t)-1; cpu_halt(); }
     if (op == 27) return g_user;
@@ -2832,12 +2168,8 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
         }
         return (uint64_t)-1;
     }
-    if (op == 29) return procs[g_cur].caps;
-    if (op == 30) {
-        int n = 0, i;
-        for (i = 0; i < PROC_MAX; i++) if (procs[i].state == PST_RUN || procs[i].state == PST_WAIT) n++;
-        return (uint64_t)n;
-    }
+    if (op == 29) return proc_get32(g_cur, 12);
+    if (op == 30) return (uint64_t)proc_active_count();
     if (op == 31) { g_session = 1; return 1; }
     if (op == 44) {
         if (!vfs_ready) return (uint64_t)-1;
@@ -2846,14 +2178,14 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
     if (op == 43) {
         int i;
         if (g_ring3 || g_cur || g_nest) return (uint64_t)-1;
-        for (i = 1; i < PROC_MAX; i++) {
-            if (procs[i].state == PST_RUN || procs[i].state == PST_WAIT) return (uint64_t)-1;
+        for (i = 1; i < proc_limit(); i++) {
+            if (proc_get32(i, 16) == PST_RUN || proc_get32(i, 16) == PST_WAIT) return (uint64_t)-1;
         }
-        for (i = 3; i < FD_MAX; i++) if (fds[i].used) fd_drop(i);
+        (void)fd_wave_call(14, 3, 0, 0, 0, 0);
         stdio_restore();
         g_session = 0;
         g_user = 0;
-        procs[0].uid = 0;
+        proc_set32(0, 8, 0);
         kstrcpy(cwd, "/");
         return 0;
     }
@@ -2867,9 +2199,7 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
     }
     if (op == 33) return fd_dup_to((int)b, (int)c) < 0 ? (uint64_t)-1 : 0;
     if (op == 34) {
-        if (g_ring3 || g_nest) return (uint64_t)-1;
-        g_want_bg = 1;
-        return sys_exec(wave_ptr(b), 0);
+        return sys_exec(wave_ptr(b), 0, 1);
     }
     if (op == 35) {
         int slot = proc_slot_by_pid((uint32_t)b);
@@ -2877,12 +2207,12 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
         if (slot < 0) return (uint64_t)-1;
         start = cpu_ticks();
         for (;;) {
-            if (procs[slot].state == PST_STOP) return (uint64_t)-2;
-            if (procs[slot].core == 0 && procs[slot].state == PST_WAIT && child_live[slot]) proc_resume_slot(slot);
-            if (procs[slot].state == PST_ZOMBIE) {
-                uint32_t pid = procs[slot].pid;
-                procs[slot].state = PST_FREE;
-                child_live[slot] = 0;
+            if (proc_get32(slot, 16) == PST_STOP) return (uint64_t)-2;
+            if (proc_get32(slot, 48) == 0 && proc_get32(slot, 16) == PST_WAIT && proc_child_get(slot)) proc_resume_slot(slot);
+            if (proc_get32(slot, 16) == PST_ZOMBIE) {
+                uint32_t pid = proc_get32(slot, 0);
+                proc_set32(slot, 16, PST_FREE);
+                proc_child_set(slot, 0);
                 return pid;
             }
             if (cpu_ticks() - start > 8000) return (uint64_t)-1;
@@ -2934,16 +2264,16 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
         int slot = proc_slot_by_pid((uint32_t)b);
         uint32_t state;
         if (slot < 0) return (uint64_t)-1;
-        if (g_user != 0 && procs[slot].uid != g_user) return (uint64_t)-1;
-        state = procs[slot].state;
+        if (g_user != 0 && proc_get32(slot, 8) != g_user) return (uint64_t)-1;
+        state = proc_get32(slot, 16);
         if (psvc_ready) state = (uint32_t)psvc_ask(2, state, c, 0);
         else if (c == 9 || c == 15 || c == 2) state = PST_ZOMBIE;
         if (state == PST_ZOMBIE) {
-            procs[slot].state = PST_ZOMBIE;
-            child_live[slot] = 0;
+            proc_set32(slot, 16, PST_ZOMBIE);
+            proc_child_set(slot, 0);
         } else if (state == PST_RUN && c == 18) {
-            procs[slot].state = PST_WAIT;
-        } else procs[slot].state = state;
+            proc_set32(slot, 16, PST_WAIT);
+        } else proc_set32(slot, 16, state);
         return 0;
     }
     if (op >= 50 && op <= 63) {
@@ -2968,7 +2298,7 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
         psvc_leave();
         return 0;
     }
-    if (op == 67) return (uint64_t)procs[g_cur].core;
+    if (op == 67) return (uint64_t)proc_get32(g_cur, 48);
     if (op == 76) {
         uint64_t got;
         if (!vfs_ready) return (uint64_t)-1;
@@ -2993,6 +2323,9 @@ static uint64_t syscall_hardware(uint64_t nr, uint64_t a, uint64_t b, uint64_t c
         return 0;
     }
     if (op == 69) return smp_start((uint32_t)b) ? 1 : 0;
+    if (op == 70) return smp_core_free((int)b) ? 1 : 0;
+    if (op == 71) return smp_apic_id();
+    if (op == 72) return smp_enable_x2apic() ? 1 : 0;
     if (op == 64) {
         g_gid = (uint32_t)b;
         return g_gid;
@@ -3105,22 +2438,18 @@ static const SyscallHandler syscall_bindings[] = {
     [97] = syscall_hardware,
 };
 
-uint64_t syscall_dispatch(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
-    uint64_t needs_auth = 0;
-    time_refresh();
-    watch_kick();
-    SyscallHandler execute = (SyscallHandler)(uintptr_t)ksvc_wave_abi(
+/* Wave sys_core calls this three-argument adapter through bare.call. */
+static uint64_t sys_route_handler(uint64_t nr, uint64_t a, uint64_t *auth) {
+    return ksvc_wave_abi(
         KSVC_ROUTE, nr, a, (uint64_t)(uintptr_t)syscall_bindings,
         sizeof(syscall_bindings) / sizeof(syscall_bindings[0]),
-        (uint64_t)user_from_ring(), (uint64_t)(uintptr_t)&needs_auth);
-    if (!execute) return (uint64_t)-1;
-    if (g_in_ksvc || !ksvc_ready || !needs_auth) return execute(nr, a, b, c);
+        (uint64_t)user_from_ring(), (uint64_t)(uintptr_t)auth);
+}
 
-    if (ksvc_decide(nr, a, b, c) != 0) return (uint64_t)-1;
-    g_in_ksvc = 1;
-    uint64_t rc = execute(nr, a, b, c);
-    g_in_ksvc = 0;
-    return rc;
+uint64_t syscall_dispatch(uint64_t nr, uint64_t a, uint64_t b, uint64_t c) {
+    if (!sys_wave_ready) sys_wave_init();
+    return sys_wave_abi(4, (uint64_t)(uintptr_t)sys_wave_state,
+                        nr, a, b, c, 0);
 }
 
 uint8_t syscall_stack[16384] __attribute__((aligned(16)));
@@ -3134,155 +2463,9 @@ uint8_t psvc_wave_stack[16384] __attribute__((aligned(16)));
 uint8_t nsvc_sys_stack[16384] __attribute__((aligned(16)));
 uint8_t psvc_sys_stack[16384] __attribute__((aligned(16)));
 
-__attribute__((naked)) void syscall_entry(void) {
-    __asm__ volatile(
-        "cmpl $0, g_ring3(%%rip)\n"
-        "jne 6f\n"
-        "movq %%rax, cur_regs+0(%%rip)\n"
-        "movq %%rbx, cur_regs+8(%%rip)\n"
-        "movq %%rcx, cur_regs+16(%%rip)\n"
-        "movq %%rdx, cur_regs+24(%%rip)\n"
-        "movq %%rsi, cur_regs+32(%%rip)\n"
-        "movq %%rdi, cur_regs+40(%%rip)\n"
-        "movq %%rbp, cur_regs+48(%%rip)\n"
-        "movq %%rsp, cur_regs+56(%%rip)\n"
-        "movq %%r8, cur_regs+64(%%rip)\n"
-        "movq %%r9, cur_regs+72(%%rip)\n"
-        "movq %%r10, cur_regs+80(%%rip)\n"
-        "movq %%r11, cur_regs+88(%%rip)\n"
-        "movq %%r12, cur_regs+96(%%rip)\n"
-        "movq %%r13, cur_regs+104(%%rip)\n"
-        "movq %%r14, cur_regs+112(%%rip)\n"
-        "movq %%r15, cur_regs+120(%%rip)\n"
-        "jmp 5f\n"
-        "6:\n"
-        "movq %%rax, child_sys_regs+0(%%rip)\n"
-        "movq %%rbx, child_sys_regs+8(%%rip)\n"
-        "movq %%rcx, child_sys_regs+16(%%rip)\n"
-        "movq %%rdx, child_sys_regs+24(%%rip)\n"
-        "movq %%rsi, child_sys_regs+32(%%rip)\n"
-        "movq %%rdi, child_sys_regs+40(%%rip)\n"
-        "movq %%rbp, child_sys_regs+48(%%rip)\n"
-        "movq %%rsp, child_sys_regs+56(%%rip)\n"
-        "movq %%r8, child_sys_regs+64(%%rip)\n"
-        "movq %%r9, child_sys_regs+72(%%rip)\n"
-        "movq %%r10, child_sys_regs+80(%%rip)\n"
-        "movq %%r11, child_sys_regs+88(%%rip)\n"
-        "movq %%r12, child_sys_regs+96(%%rip)\n"
-        "movq %%r13, child_sys_regs+104(%%rip)\n"
-        "movq %%r14, child_sys_regs+112(%%rip)\n"
-        "movq %%r15, child_sys_regs+120(%%rip)\n"
-        "5:\n"
-        "cmpl $0, g_in_vfs(%%rip)\n"
-        "jne 4f\n"
-        "cmpl $0, g_in_ksvc(%%rip)\n"
-        "jne 8f\n"
-        "cmpl $0, g_in_nsvc(%%rip)\n"
-        "jne 10f\n"
-        "cmpl $0, g_in_psvc(%%rip)\n"
-        "jne 11f\n"
-        "cmpl $0, g_ring3(%%rip)\n"
-        "jne 7f\n"
-        "leaq syscall_stack+16384(%%rip), %%rsp\n"
-        "jmp 9f\n"
-        "7:\n"
-        "leaq proc_sys_stack+16384(%%rip), %%rsp\n"
-        "jmp 9f\n"
-        "8:\n"
-        "leaq ksvc_sys_stack+16384(%%rip), %%rsp\n"
-        "jmp 9f\n"
-        "4:\n"
-        "leaq vfs_sys_stack+16384(%%rip), %%rsp\n"
-        "jmp 9f\n"
-        "10:\n"
-        "leaq nsvc_sys_stack+16384(%%rip), %%rsp\n"
-        "jmp 9f\n"
-        "11:\n"
-        "leaq psvc_sys_stack+16384(%%rip), %%rsp\n"
-        "9:\n"
-        "movq %%rdx, %%rcx\n"
-        "movq %%rsi, %%rdx\n"
-        "movq %%rdi, %%rsi\n"
-        "movq %%rax, %%rdi\n"
-        "call syscall_gate\n"
-        "cmpl $0, g_resume_parent(%%rip)\n"
-        "jne 2f\n"
-        "cmpl $0, g_ring3(%%rip)\n"
-        "jne 3f\n"
-        "movq %%rax, cur_regs+0(%%rip)\n"
-        "movq cur_regs+8(%%rip), %%rbx\n"
-        "movq cur_regs+24(%%rip), %%rdx\n"
-        "movq cur_regs+32(%%rip), %%rsi\n"
-        "movq cur_regs+40(%%rip), %%rdi\n"
-        "movq cur_regs+48(%%rip), %%rbp\n"
-        "movq cur_regs+64(%%rip), %%r8\n"
-        "movq cur_regs+72(%%rip), %%r9\n"
-        "movq cur_regs+80(%%rip), %%r10\n"
-        "movq cur_regs+96(%%rip), %%r12\n"
-        "movq cur_regs+104(%%rip), %%r13\n"
-        "movq cur_regs+112(%%rip), %%r14\n"
-        "movq cur_regs+120(%%rip), %%r15\n"
-        "movq cur_regs+0(%%rip), %%rax\n"
-        "movq cur_regs+56(%%rip), %%rsp\n"
-        "movq cur_regs+88(%%rip), %%r11\n"
-        "movq cur_regs+16(%%rip), %%rcx\n"
-        "pushq %%r11\n"
-        "popfq\n"
-        "jmp *%%rcx\n"
-        "3:\n"
-        "movq %%rax, child_sys_regs+0(%%rip)\n"
-        "movq child_sys_regs+8(%%rip), %%rbx\n"
-        "movq child_sys_regs+24(%%rip), %%rdx\n"
-        "movq child_sys_regs+32(%%rip), %%rsi\n"
-        "movq child_sys_regs+40(%%rip), %%rdi\n"
-        "movq child_sys_regs+48(%%rip), %%rbp\n"
-        "movq child_sys_regs+64(%%rip), %%r8\n"
-        "movq child_sys_regs+72(%%rip), %%r9\n"
-        "movq child_sys_regs+80(%%rip), %%r10\n"
-        "movq child_sys_regs+96(%%rip), %%r12\n"
-        "movq child_sys_regs+104(%%rip), %%r13\n"
-        "movq child_sys_regs+112(%%rip), %%r14\n"
-        "movq child_sys_regs+120(%%rip), %%r15\n"
-        "movw $0x43, %%ax\n"
-        "movw %%ax, %%ds\n"
-        "movw %%ax, %%es\n"
-        "movq child_sys_regs+0(%%rip), %%rax\n"
-        "pushq $0x43\n"
-        "pushq child_sys_regs+56(%%rip)\n"
-        "pushq child_sys_regs+88(%%rip)\n"
-        "pushq $0x3B\n"
-        "pushq child_sys_regs+16(%%rip)\n"
-        "movq child_sys_regs+16(%%rip), %%rcx\n"
-        "movq child_sys_regs+88(%%rip), %%r11\n"
-        "iretq\n"
-        "2:\n"
-        "movl $0, g_resume_parent(%%rip)\n"
-        "movq g_child_rc(%%rip), %%rax\n"
-        "movq %%rax, parent_regs+0(%%rip)\n"
-        "movq parent_regs+8(%%rip), %%rbx\n"
-        "movq parent_regs+24(%%rip), %%rdx\n"
-        "movq parent_regs+32(%%rip), %%rsi\n"
-        "movq parent_regs+40(%%rip), %%rdi\n"
-        "movq parent_regs+48(%%rip), %%rbp\n"
-        "movq parent_regs+64(%%rip), %%r8\n"
-        "movq parent_regs+72(%%rip), %%r9\n"
-        "movq parent_regs+80(%%rip), %%r10\n"
-        "movq parent_regs+96(%%rip), %%r12\n"
-        "movq parent_regs+104(%%rip), %%r13\n"
-        "movq parent_regs+112(%%rip), %%r14\n"
-        "movq parent_regs+120(%%rip), %%r15\n"
-        "movq parent_regs+0(%%rip), %%rax\n"
-        "movq parent_regs+56(%%rip), %%rsp\n"
-        "movq parent_regs+88(%%rip), %%r11\n"
-        "movq parent_regs+16(%%rip), %%rcx\n"
-        "pushq %%r11\n"
-        "popfq\n"
-        "jmp *%%rcx\n"
-        : : : "memory");
-}
 
 static void setup_syscall(void) {
-    irq_wave_abi(2, (uintptr_t)syscall_entry, 0, 0, 0, 0, 0);
+    cpu_syscall_setup((uintptr_t)syscall_entry);
 }
 
 static void os_boot(void) {
@@ -3408,70 +2591,309 @@ static void hw_probe(void) {
 
 void cpu_init(void);
 void mmu_init(void);
-void kmain(void) {
-    uint32_t wave_bytes;
-    tsc_calibrate();
-    boot_tsc = rdtsc();
-    serial_write("Val kernel\r\n", 12);
-    serial_write("TSC ", 4);
-    serial_hex16((uint32_t)(g_tsc_hz >> 16));
-    serial_write("\r\n", 2);
-    mmu_init();
-    cpu_init();
-    /* Stage2 parks the Wave payload at 0x2000000. Copy after BSS clear. */
-    wave_bytes = *(uint32_t *)(uintptr_t)0x8020;
-    if (wave_bytes > 0 && wave_bytes < PAYLOAD_MAX) {
-        kmemcpy((void *)(uintptr_t)CODE_BASE, (const void *)(uintptr_t)PAYLOAD_PARK, wave_bytes);
-        g_code_bytes = wave_bytes;
-    }
-    setup_syscall();
+
+#define BOOT_P(x) ((uint64_t)(uintptr_t)(x))
+
+static uint64_t boot_api[49];
+static uint64_t boot_layout[16];
+static const char *boot_messages[26];
+static uint8_t boot_svc_dir[512];
+static char boot_arg0[] = "val.wave";
+
+extern uint64_t boot_wave_abi(uint64_t op, uint64_t api, uint64_t a, uint64_t b,
+                              uint64_t c, uint64_t d, uint64_t e);
+extern void boot_jump(uint64_t stack, uint64_t start);
+
+static int64_t boot_ata_io(uint64_t mode, uint64_t lba, uint64_t write, uint64_t addr) {
+    return ata_wave_abi(mode, lba, write, addr, 0, 0, 0);
+}
+
+static void boot_api_init(void) {
+    boot_messages[0] = "Val kernel\r\n";
+    boot_messages[1] = "TSC ";
+    boot_messages[2] = "GPU ";
+    boot_messages[3] = " cuda";
+    boot_messages[4] = " compute";
+    boot_messages[5] = " gl";
+    boot_messages[6] = "\r\n";
+    boot_messages[7] = "HW sata ";
+    boot_messages[8] = " nvme ";
+    boot_messages[9] = " usb ";
+    boot_messages[10] = " net ";
+    boot_messages[11] = " vbe";
+    boot_messages[12] = "SVC wave\r\n";
+    boot_messages[13] = "SVC pack missing\r\n";
+    boot_messages[14] = "VFS missing\r\n";
+    boot_messages[15] = "VFS wave\r\n";
+    boot_messages[16] = "KSVC missing\r\n";
+    boot_messages[17] = "KSVC wave\r\n";
+    boot_messages[18] = "NSVC wave\r\n";
+    boot_messages[19] = "PSVC wave\r\n";
+    boot_messages[20] = boot_arg0;
+    boot_messages[21] = "Val jump Wave\r\n";
+    boot_messages[22] = "Disk none\r\n";
+    boot_messages[23] = "Disk ata\r\n";
+    boot_messages[24] = "Disk ahci\r\n";
+    boot_messages[25] = "Disk nvme\r\n";
+
+    boot_layout[0] = BOOT_P(VFS_CODE);
+    boot_layout[1] = BOOT_P(VFS_MEM);
+    boot_layout[2] = BOOT_P(&vfs_entry);
+    boot_layout[3] = BOOT_P(&vfs_ready);
+    boot_layout[4] = BOOT_P(KSVC_CODE);
+    boot_layout[5] = BOOT_P(KSVC_MEM);
+    boot_layout[6] = BOOT_P(&ksvc_entry);
+    boot_layout[7] = BOOT_P(&ksvc_ready);
+    boot_layout[8] = BOOT_P(NSVC_CODE);
+    boot_layout[9] = BOOT_P(NSVC_MEM);
+    boot_layout[10] = BOOT_P(&nsvc_entry);
+    boot_layout[11] = BOOT_P(&nsvc_ready);
+    boot_layout[12] = BOOT_P(PSVC_CODE);
+    boot_layout[13] = BOOT_P(PSVC_MEM);
+    boot_layout[14] = BOOT_P(&psvc_entry);
+    boot_layout[15] = BOOT_P(&psvc_ready);
+
+    boot_api[0] = BOOT_P(serial_write);
+    boot_api[1] = BOOT_P(serial_putc);
+    boot_api[2] = BOOT_P(serial_hex16);
+    boot_api[3] = BOOT_P(mmu_init);
+    boot_api[4] = BOOT_P(cpu_init);
+    boot_api[5] = BOOT_P(time_refresh);
+    boot_api[6] = BOOT_P(wave_os_refresh);
+    boot_api[7] = BOOT_P(gpu_probe);
+    boot_api[8] = BOOT_P(gl_init_vbe);
+    boot_api[9] = BOOT_P(gpu_publish_iface);
+    boot_api[10] = BOOT_P(gl_fill_span);
+    boot_api[11] = BOOT_P(setup_syscall);
+    boot_api[12] = BOOT_P(fd_wave_init);
+    boot_api[13] = BOOT_P(proc_boot_table);
+    boot_api[14] = BOOT_P(blk_scan);
+    boot_api[15] = 0;
+    boot_api[16] = BOOT_P(psvc_ask);
+    boot_api[17] = BOOT_P(pci_read);
+    boot_api[18] = BOOT_P(publish_dispatch);
+    boot_api[19] = BOOT_P(&g_tsc_hz);
+    boot_api[20] = BOOT_P(&boot_tsc);
+    boot_api[21] = BOOT_P(&g_code_bytes);
+    boot_api[22] = BOOT_P(&vfs_ready);
+    boot_api[23] = BOOT_P(&ksvc_ready);
+    boot_api[24] = BOOT_P(&g_gpu_vendor);
+    boot_api[25] = BOOT_P(&g_gpu_device);
+    boot_api[26] = BOOT_P(&g_gpu_ready);
+    boot_api[27] = BOOT_P(&g_gl_ready);
+    boot_api[28] = BOOT_P(&g_disk_backend);
+    boot_api[29] = BOOT_P(&g_disk_ready);
+    boot_api[30] = BOOT_P(cwd);
+    boot_api[31] = BOOT_P(&nsvc_ready);
+    boot_api[32] = BOOT_P(CODE_BASE);
+    boot_api[33] = 0x8020ull;
+    boot_api[34] = BOOT_P(PAYLOAD_PARK);
+    boot_api[35] = BOOT_P(PAYLOAD_MAX);
+    boot_api[36] = BOOT_P(MEM_SIZE);
+    boot_api[37] = 0x8F0000ull;
+    boot_api[38] = BOOT_P(boot_messages);
+    boot_api[39] = BOOT_P(&psvc_ready);
+    boot_api[40] = BOOT_P(boot_jump);
+    boot_api[41] = BOOT_P(boot_ata_io);
+    boot_api[42] = BOOT_P(blk_rw);
+    boot_api[43] = BOOT_P(&g_data_lba);
+    boot_api[44] = BOOT_P(&g_data_secs);
+    boot_api[45] = BOOT_P(FS_BOUNCE);
+    boot_api[46] = BOOT_P(blk_probe);
+    boot_api[47] = BOOT_P(boot_svc_dir);
+    boot_api[48] = BOOT_P(boot_layout);
+}
+
+static uint64_t sys_load_wave_adapter(const char *path, uint32_t *entry_out) {
+    if (!sys_wave_ready) sys_wave_init();
+    return sys_wave_abi(3, (uint64_t)(uintptr_t)sys_wave_state,
+                        (uint64_t)(uintptr_t)path,
+                        (uint64_t)(uintptr_t)entry_out, 0, 0, 0);
+}
+
+static void proc_wave_init(void) {
+    uint64_t rc;
+    if (proc_wave_ready) return;
+
+    /* Dynamic entries point to stable slots, not to the current array base. */
+    proc_wave_table[0] = BOOT_P(&proc_slots[0]);
+    proc_wave_table[1] = BOOT_P(&proc_slots[1]);
+    proc_wave_table[2] = BOOT_P(&proc_slots[2]);
+    proc_wave_table[3] = BOOT_P(&proc_slots[3]);
+    proc_wave_table[4] = BOOT_P(&proc_slots[4]);
+    proc_wave_table[5] = BOOT_P(&proc_slots[5]);
+    proc_wave_table[6] = BOOT_P(&proc_slots[6]);
+    proc_wave_table[7] = BOOT_P(&proc_slots[7]);
+    proc_wave_table[8] = BOOT_P(&proc_slots[8]);
+    proc_wave_table[9] = BOOT_P(&proc_slots[9]);
+    proc_wave_table[10] = BOOT_P(&fd_slots[0]);
+    proc_wave_table[11] = BOOT_P(&proc_slots[11]);
+    proc_wave_table[12] = BOOT_P(&proc_slots[12]);
+    proc_wave_table[13] = BOOT_P(cwd);
+    proc_wave_table[14] = BOOT_P(&proc_slots[14]);
+    proc_wave_table[15] = BOOT_P(&proc_slots[15]);
+    proc_wave_table[16] = BOOT_P(&g_cur);
+    proc_wave_table[17] = BOOT_P(&g_ring3);
+    proc_wave_table[18] = BOOT_P(&g_nest);
+    proc_wave_table[19] = BOOT_P(&g_bg);
+    proc_wave_table[20] = BOOT_P(&g_next_pid);
+    proc_wave_table[21] = BOOT_P(&g_proc_lim);
+    proc_wave_table[22] = BOOT_P(&g_slice);
+    proc_wave_table[23] = BOOT_P(&g_slice_lim);
+    proc_wave_table[24] = BOOT_P(&g_user);
+    proc_wave_table[25] = BOOT_P(&g_idle);
+    proc_wave_table[26] = BOOT_P(&g_resume_parent);
+    proc_wave_table[27] = BOOT_P(&g_child_rc);
+    proc_wave_table[28] = BOOT_P(&g_exit_status);
+    proc_wave_table[29] = BOOT_P(&g_ap_exited);
+    proc_wave_table[30] = BOOT_P(&g_child_rip);
+    proc_wave_table[31] = BOOT_P(&g_child_rsp);
+    proc_wave_table[32] = BOOT_P(&g_child_rflags);
+    proc_wave_table[33] = BOOT_P(&parent_regs);
+    proc_wave_table[34] = BOOT_P(&cur_regs);
+    proc_wave_table[35] = BOOT_P(&child_sys_regs);
+    proc_wave_table[36] = BOOT_P(exec_a0);
+    proc_wave_table[37] = BOOT_P(exec_a1);
+    proc_wave_table[38] = BOOT_P(exec_a2);
+    proc_wave_table[39] = BOOT_P(exec_a3);
+    proc_wave_table[40] = BOOT_P(&g_want_bg);
+    proc_wave_table[41] = BOOT_P(&g_in_ksvc);
+    proc_wave_table[42] = BOOT_P(mmu_map_os);
+    proc_wave_table[43] = BOOT_P(mmu_map_proc);
+    proc_wave_table[44] = BOOT_P(publish_dispatch);
+    proc_wave_table[45] = BOOT_P(psvc_ask);
+    proc_wave_table[46] = BOOT_P(tile_select_pool);
+    proc_wave_table[47] = BOOT_P(proc_idle_back_adapter);
+    proc_wave_table[48] = BOOT_P(proc_resume_parent_adapter);
+    proc_wave_table[49] = BOOT_P(proc_restore_child_adapter);
+    proc_wave_table[50] = BOOT_P(idle_save);
+    proc_wave_table[51] = BOOT_P(proc_enter_user_adapter);
+    proc_wave_table[52] = BOOT_P(copy_user_str);
+    proc_wave_table[53] = BOOT_P(ksvc_decide);
+    proc_wave_table[54] = BOOT_P(sys_load_wave_adapter);
+    proc_wave_table[55] = BOOT_P(os_boot);
+    proc_wave_table[56] = BOOT_P(smp_on_ap);
+    proc_wave_table[57] = BOOT_P(smp_assign);
+    proc_wave_table[58] = BOOT_P(smp_fresh_set);
+    proc_wave_table[59] = BOOT_P(smp_fresh);
+    proc_wave_table[60] = BOOT_P(smp_sys_regs_ptr);
+    proc_wave_table[61] = BOOT_P(kern_lock);
+    proc_wave_table[62] = BOOT_P(kern_release_all);
+    proc_wave_table[63] = BOOT_P(proc_ap_enter_user_adapter);
+    proc_wave_table[64] = BOOT_P(proc_ap_resume_user_adapter);
+    proc_wave_table[65] = BOOT_P(&g_watch_tick);
+    proc_wave_table[66] = BOOT_P(&g_watch_hit);
+    proc_wave_table[67] = BOOT_P(cpu_ticks);
+    proc_wave_table[68] = BOOT_P(&vfs_ready);
+    proc_wave_table[69] = BOOT_P(&g_in_vfs);
+    proc_wave_table[70] = BOOT_P(&g_crash_busy);
+    proc_wave_table[71] = BOOT_P(crash_flush);
+    proc_wave_table[72] = BOOT_P(&g_input_wait);
+    proc_wave_table[73] = BOOT_P(&psvc_ready);
+    proc_wave_table[74] = BOOT_P(smp_core_free);
+    proc_wave_table[75] = BOOT_P(mmu_user_stack_phys);
+    proc_wave_table[76] = BOOT_P(proc_ap_slot);
+    proc_wave_table[77] = BOOT_P(&ap_saved_cur);
+    proc_wave_table[78] = BOOT_P(&ap_saved_ring);
+    proc_wave_table[79] = BOOT_P(&ap_saved_nest);
+    proc_wave_table[80] = BOOT_P(&ap_saved_bg);
+    proc_wave_table[81] = BOOT_P(proc_wave_name);
+    proc_wave_table[82] = BOOT_P(&ksvc_ready);
+    proc_wave_table[83] = BOOT_P(kern_held_by_ap);
+    proc_wave_table[84] = BOOT_P(serial_write);
+    proc_wave_table[85] = BOOT_P(user_from_ring);
+    proc_wave_table[86] = BOOT_P(user_addr);
+    proc_wave_table[87] = BOOT_P(cpu_halt);
+    proc_wave_table[88] = BOOT_P(&proc_slots[88]);
+    proc_wave_table[89] = BOOT_P(&proc_slots[89]);
+    proc_wave_table[90] = BOOT_P(table_arena_alloc);
+    proc_wave_table[91] = BOOT_P(table_arena_free);
+    proc_wave_table[92] = BOOT_P(fd_wave_abi);
+    proc_wave_table[93] = BOOT_P(fd_wave_state);
+    proc_wave_table[94] = TABLE_ARENA_BASE;
+    proc_wave_table[95] = TABLE_ARENA_END;
+    proc_wave_table[96] = PROCESS_AREA_BASE;
+    proc_wave_table[97] = PROCESS_REGION_STRIDE;
+    proc_wave_table[98] = PROCESS_MEM_OFFSET;
+    proc_wave_table[99] = PROCESS_MEM_BYTES;
+    proc_wave_table[100] = BOOT_P(table_reader_enter);
+    proc_wave_table[101] = BOOT_P(table_reader_exit);
+    proc_wave_table[102] = BOOT_P(table_reader_quiesce);
+    proc_wave_table[103] = BOOT_P(table_arena_reap);
+    proc_wave_table[104] = BOOT_P(table_growth_lock);
+    proc_wave_table[105] = BOOT_P(table_growth_unlock);
+    proc_wave_table[106] = BOOT_P(table_arena_retire);
+
+    /* b/c are record geometry; d is only the initial process allocation.
+       There is no packed capacity ceiling in the ABI. */
+    rc = proc_wave_abi(20, (uint64_t)(uintptr_t)proc_wave_state,
+                       (uint64_t)(uintptr_t)proc_wave_table,
+                       (uint64_t)sizeof(Proc), (uint64_t)PATH_MAX, 32, 0);
+    if (rc != 0) return;
+    proc_wave_ready = 1;
+}
+
+static uint64_t sys_vfs_request(uint64_t *req) {
+    return vfs_ask(req[0], req[1], req[2], req[3],
+                   (const char *)(uintptr_t)req[4],
+                   (const char *)(uintptr_t)req[5]);
+}
+
+static void sys_wave_init(void) {
+    if (sys_wave_ready) return;
+
+    sys_wave_table[0] = BOOT_P(time_refresh);
+    sys_wave_table[1] = BOOT_P(watch_kick);
+    sys_wave_table[2] = BOOT_P(sys_route_handler);
+    sys_wave_table[3] = BOOT_P(ksvc_decide);
+    sys_wave_table[4] = BOOT_P(&g_in_ksvc);
+    sys_wave_table[5] = BOOT_P(&ksvc_ready);
+    sys_wave_table[6] = BOOT_P(user_from_ring);
+    sys_wave_table[7] = BOOT_P(user_addr);
+    sys_wave_table[8] = BOOT_P(copy_user_str);
+    sys_wave_table[9] = BOOT_P(kmemcpy);
+    sys_wave_table[10] = BOOT_P(kstrcpy);
+    sys_wave_table[11] = 0;
+    sys_wave_table[12] = 0;
+    sys_wave_table[13] = BOOT_P(fd_alloc);
+    sys_wave_table[14] = BOOT_P(pipe_read);
+    sys_wave_table[15] = BOOT_P(pipe_write);
+    sys_wave_table[16] = BOOT_P(read_byte);
+    sys_wave_table[17] = BOOT_P(serial_write);
+    sys_wave_table[18] = BOOT_P(sys_vfs_request);
+    sys_wave_table[19] = BOOT_P(sys_wave_request);
+    sys_wave_table[20] = BOOT_P(&vfs_ready);
+    sys_wave_table[21] = BOOT_P(&vfs_count);
+    sys_wave_table[22] = BOOT_P(vfs_io);
+    sys_wave_table[23] = BOOT_P(&vfs_type_out);
+    sys_wave_table[24] = BOOT_P(&vfs_size_out);
+    sys_wave_table[25] = BOOT_P(vfs_path_out);
+    sys_wave_table[26] = BOOT_P(cwd);
+    sys_wave_table[27] = BOOT_P(&vfs_owner_out);
+    sys_wave_table[28] = BOOT_P(&vfs_perm_out);
+    sys_wave_table[29] = BOOT_P(fd_drop);
+    sys_wave_table[30] = BOOT_P(sys_wave_path0);
+    sys_wave_table[31] = BOOT_P(vfs_cwd_out);
+    sys_wave_table[32] = BOOT_P(sys_wave_path1);
+    sys_wave_table[33] = BOOT_P(user_span_ok);
+    sys_wave_table[34] = BOOT_P(&g_code_bytes);
+    sys_wave_table[35] = BOOT_P(CODE_BASE);
+    sys_wave_table[36] = BOOT_P(kern_lock);
+    sys_wave_table[37] = BOOT_P(kern_depth);
+    sys_wave_table[38] = BOOT_P(kern_unlock);
+    sys_wave_table[39] = BOOT_P(fd_wave_abi);
+    sys_wave_table[40] = BOOT_P(fd_wave_state);
+
+    sys_wave_state[0] = BOOT_P(sys_wave_table);
+    sys_wave_state[1] = 0;
+    sys_wave_ready = 1;
+}
+
+void boot_main(void) {
+    boot_api_init();
+    proc_wave_init();
+    sys_wave_init();
     g_vfs_mnt = 0;
     g_vfs_auxn = 0;
-    os_boot();
-    gpu_probe();
-    gl_init_vbe();
-    gpu_publish_iface();
-    serial_write("GPU ", 4);
-    serial_hex16(g_gpu_vendor);
-    serial_write(":", 1);
-    serial_hex16(g_gpu_device);
-    if (g_gpu_ready) serial_write(" cuda", 5);
-    else serial_write(" compute", 8);
-    if (g_gl_ready) serial_write(" gl", 3);
-    else serial_write(" vbe", 4);
-    serial_write("\r\n", 2);
-    hw_probe();
-    wr32(0x30D4, 1);
-    disk_boot();
-    proc_boot_table();
-    svc_boot();
-    kstrcpy(cwd, "/");
-    if (svc_pack_load() != 0) serial_write("SVC pack missing\r\n", 18);
-    if (!vfs_ready) serial_write("VFS missing\r\n", 13);
-    else serial_write("VFS wave\r\n", 10);
-    if (!ksvc_ready) serial_write("KSVC missing\r\n", 14);
-    else serial_write("KSVC wave\r\n", 11);
-    if (nsvc_ready) serial_write("NSVC wave\r\n", 11);
-    if (psvc_ready) {
-        psvc_ask(6, 0, 0, 0);
-        serial_write("PSVC wave\r\n", 11);
-    }
-
-    publish_dispatch();
-
-    static char arg0[] = "val.wave";
-    uint64_t *stack = (uint64_t *)(uintptr_t)0x8F0000;
-    stack[0] = 1;
-    stack[1] = (uint64_t)(uintptr_t)arg0;
-    stack[2] = 0;
-    stack[3] = 0;
-
-    serial_write("Val jump Wave\r\n", 15);
-    uint64_t start = CODE_BASE + *(uint32_t *)(uintptr_t)0x3030;
-    __asm__ volatile(
-        "mov %0, %%rsp\n"
-        "jmp *%1\n"
-        :
-        : "r"(stack), "r"(start)
-        : "memory");
+    (void)boot_wave_abi(0, BOOT_P(boot_api), 0, 0, 0, 0, 0);
 }

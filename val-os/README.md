@@ -2,7 +2,7 @@
 
 Val-OS 是自己的独立操作系统，用 Wave 编写。它不是 Linux。系统源码里的条件返回写成 `? cond -> expr`。默认产物是 QEMU 镜像：BIOS 引导后由 Wave 完成 init、登录和 shell。`exit` 回到登录，系统继续运行。默认实施路线见 [`docs/ROUTE.md`](docs/ROUTE.md)：改 Wave 系统，编译镜像，再在 QEMU 里跑 `check.ps1`。当前已经具备的功能见 [`docs/FEATURES.md`](docs/FEATURES.md)。
 
-Wave 语言与编译器在 [wave-stage0](https://github.com/Rogue-Intelligence-INC/wave-stage0)。本目录保存当前可运行的 Val OS。更早的 v5 说明留在 [`docs/README_legacy_v5.md`](docs/README_legacy_v5.md)。
+Wave 语言与编译器在 [wave-stage0](https://github.com/Rogue-Intelligence-INC/wave-stage0)；两个仓库的角色、本地相邻仓库和原生模块引用约定见 [`docs/WAVE_PROJECT.md`](docs/WAVE_PROJECT.md)。本目录保存当前可运行的 Val OS。更早的 v5 说明留在 [`docs/README_legacy_v5.md`](docs/README_legacy_v5.md)。
 
 ## 结构
 
@@ -43,11 +43,14 @@ val-os/
 │   ├── dset.wave        桌面设置
 │   └── shell.wave       命令行
 ├── bare/                BIOS 引导、stage2、机器内核、镜像打包
-│   ├── cpu.c            IDT、PIC、PIT、PS/2
+│   ├── ap_asm.S         AP 系统调用和用户态寄存器切换
+│   ├── proc_asm.S       进程现场切换（迁移接口）
+│   ├── sys_asm.S        系统调用/服务包入口（迁移接口）
 │   ├── irq.S            中断入口
 │   ├── wave_native.S   静态 Wave 与 CPU 调用约定的接口
-│   ├── smp.c            跳板安装和 INIT/SIPI
-│   └── smp_tramp.S      应用处理器启动跳板
+│   ├── smp_tramp.S      应用处理器启动跳板
+│   ├── kernel.c         过渡期机器胶水；纯 Wave 目标见 docs/PURE_WAVE.md
+│   └── mkimg.c          宿主镜像打包工具
 ├── gates/hello.wave     卷上的示例程序
 ├── wavec.wave           卷上的自举编译器
 ├── gpu.h / gpu_drv.h
@@ -66,14 +69,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1
 ```
 
-也可以手工编译：
+也可以手工编译；完整步骤以 `build.ps1` 为准：
 
 ```
 mkdir out
 ..\..\wave-stage0\wave0.exe val/val.wave -o out/val.wave
 ..\..\wave-stage0\wave0.exe gates/hello.wave -o out/hello_run.wave
 ..\..\wave-stage0\wave0.exe wavec.wave -o out/wavec_bare.wave
-foreach ($module in @("gpu_cpu", "gpu_transport", "ksvc_abi", "mmu_core", "irq_core", "ata_core", "ps2_core", "blk_core")) {
+foreach ($module in @("gpu_cpu", "gpu_transport", "ksvc_abi", "mmu_core", "cpu_core", "smp_core", "irq_core", "ata_core", "ps2_core", "blk_core")) {
     ..\..\wave-stage0\wave0.exe "val/$module.wave" --static --native-entry $module -o "out/$module.wave"
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path "out/$module.wave"))
     ".byte 0x$([BitConverter]::ToString($bytes).Replace('-', ',0x'))" |
@@ -94,7 +97,7 @@ zig cc -target x86_64-freestanding-none -nostdlib -static -no-pie "-Wl,-T,bare/b
 zig objcopy -O binary out/boot.elf out/boot.bin
 zig cc -target x86_64-freestanding-none -nostdlib -static -no-pie "-Wl,-T,bare/stage2.ld" -o out/stage2.elf bare/stage2.S
 zig objcopy -O binary out/stage2.elf out/stage2.bin
-zig cc -target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-sanitize=undefined -fno-pic -mno-red-zone -mgeneral-regs-only -nostdlib -static -no-pie "-Wl,-T,bare/kernel.ld" -o out/valkern.elf bare/start.S bare/irq.S bare/smp_tramp.S bare/wave_native.S bare/kernel.c bare/cpu.c bare/smp.c
+zig cc -target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-sanitize=undefined -fno-pic -mno-red-zone -mgeneral-regs-only -nostdlib -static -no-pie "-Wl,-T,bare/kernel.ld" -o out/valkern.elf bare/start.S bare/irq.S bare/smp_tramp.S bare/ap_asm.S bare/proc_asm.S bare/sys_asm.S bare/wave_native.S bare/kernel.c
 zig objcopy -O binary out/valkern.elf out/valkern.bin
 zig cc -std=c11 -O2 -o out/mkimg.exe bare/mkimg.c
 out/mkimg.exe out/boot.bin out/stage2.bin out/valkern.bin out/val.wave out/valos.img

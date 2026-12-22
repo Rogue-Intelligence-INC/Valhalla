@@ -1,0 +1,301 @@
+# Syscall routing retains the existing KSVC authorization and handler table.
+# State carries the runtime table and the route result under the kernel lock.
+unified {
+    i: 0.8
+}
+
+fn sys_ref table slot -> peek64(table - 0x600000 + slot * 8)
+fn sys_value table slot -> peek64(sys_ref(table, slot) - 0x600000)
+fn sys_flag table slot -> peek32(sys_ref(table, slot) - 0x600000)
+
+fn sys_mail table nr b c path other {
+    req = sys_ref(table, 19)
+    off = req - 0x600000
+    poke64(off, nr)
+    poke64(off + 8, 0)
+    poke64(off + 16, b)
+    poke64(off + 24, c)
+    poke64(off + 32, path)
+    poke64(off + 40, other)
+    -> bare.call(sys_ref(table, 18), req)
+}
+
+fn sys_map_user table p n wr -> bare.call(sys_ref(table, 7), p, n, wr)
+fn sys_copy table dst src n -> bare.call(sys_ref(table, 9), dst, src, n)
+fn sys_path table dst src {
+    bare.call(sys_ref(table, 8), dst, src, 192)
+    -> peek(dst - 0x600000) != 0
+}
+
+fn sys_fd_call table op a -> bare.call(sys_ref(table, 39), op, sys_ref(table, 40), a, 0)
+fn sys_fd_max table -> sys_fd_call(table, 9, 0)
+fn sys_descriptor table fd {
+    rec = sys_fd_call(table, 10, fd)
+    ? rec == 0 -> 0
+    -> rec - 0x600000
+}
+
+fn sys_read_file table fd ptr n {
+    ptr = sys_map_user(table, ptr, n, 1)
+    when bare.call(sys_ref(table, 6)) != 0 {
+        ? ptr == 0 -> 0 - 1
+    }
+    ? fd < 0 || fd >= sys_fd_max(table) -> 0 - 1
+    rec = sys_descriptor(table, fd)
+    used = peek32(rec)
+    when fd == 0 && used == 0 {
+        i = 0
+        loop {
+            ? i >= n -> i
+            ch = bare.call(sys_ref(table, 16))
+            poke(ptr - 0x600000 + i, ch)
+            i = i + 1
+            ? ch == 10 || ch == 13 -> i
+        }
+    }
+    ? used == 0 || peek32(rec + 12) != 0 -> 0 - 1
+    node = peek32(rec + 4)
+    when peek32(rec + 16) == 1 { -> bare.call(sys_ref(table, 14), node, ptr, n) }
+    ? sys_flag(table, 20) == 0 -> 0 - 1
+    when n > 4096 { n = 4096 }
+    poke64(sys_ref(table, 21) - 0x600000, n)
+    cwd = sys_ref(table, 26)
+    got = sys_mail(table, 0, node, peek32(rec + 8), rec + 0x600000 + 36, cwd)
+    ? got < 0 -> 0 - 1
+    when got > n { got = n }
+    sys_copy(table, ptr, sys_ref(table, 22), got)
+    poke32(rec + 8, peek32(rec + 8) + got)
+    -> got
+}
+
+fn sys_write_file table fd ptr n {
+    ptr = sys_map_user(table, ptr, n, 0)
+    when bare.call(sys_ref(table, 6)) != 0 {
+        ? ptr == 0 -> 0 - 1
+    }
+    ? fd < 0 || fd >= sys_fd_max(table) -> 0 - 1
+    rec = sys_descriptor(table, fd)
+    used = peek32(rec)
+    when (fd == 1 || fd == 2) && used == 0 {
+        bare.call(sys_ref(table, 17), ptr, n)
+        -> n
+    }
+    ? used == 0 || peek32(rec + 12) != 0 -> 0 - 1
+    node = peek32(rec + 4)
+    when peek32(rec + 16) == 1 { -> bare.call(sys_ref(table, 15), node, ptr, n) }
+    ? sys_flag(table, 20) == 0 -> 0 - 1
+    when n > 4096 { n = 4096 }
+    poke64(sys_ref(table, 21) - 0x600000, n)
+    sys_copy(table, sys_ref(table, 22), ptr, n)
+    pos = peek32(rec + 8)
+    wrote = sys_mail(table, 1, node, pos, rec + 0x600000 + 36, sys_ref(table, 26))
+    ? wrote < 0 -> 0 - 1
+    poke32(rec + 8, pos + wrote)
+    pos = peek32(rec + 8)
+    when pos > peek32(rec + 32) { poke32(rec + 32, pos) }
+    -> wrote
+}
+
+fn sys_open_file table ptr flags {
+    ptr = sys_map_user(table, ptr, 1, 0)
+    ? ptr == 0 || sys_flag(table, 20) == 0 -> 0 - 1
+    path = sys_ref(table, 30)
+    ? sys_path(table, path, ptr) == 0 -> 0 - 1
+    node = sys_mail(table, 2, flags, 0, path, sys_ref(table, 26))
+    ? node < 0 -> 0 - 1
+    fd = bare.call(sys_ref(table, 13), node, sys_value(table, 23) == 2)
+    ? fd < 0 || fd >= sys_fd_max(table) -> 0 - 1
+    rec = sys_descriptor(table, fd)
+    poke32(rec + 24, sys_value(table, 27))
+    poke32(rec + 28, sys_value(table, 28))
+    poke32(rec + 32, sys_value(table, 24))
+    bare.call(sys_ref(table, 10), rec + 0x600000 + 36, sys_ref(table, 25))
+    -> fd
+}
+
+fn sys_seek_file table fd value base {
+    ? fd < 3 || fd >= sys_fd_max(table) -> 0 - 1
+    rec = sys_descriptor(table, fd)
+    ? peek32(rec) == 0 || peek32(rec + 16) != 0 -> 0 - 1
+    pos = value % 4294967296
+    when pos < 0 { pos = pos + 4294967296 }
+    when pos >= 2147483648 { pos = pos - 4294967296 }
+    when base == 1 { pos = pos + peek32(rec + 8) }
+    otherwise {
+        when base == 2 { pos = pos + peek32(rec + 32) }
+        otherwise { ? base != 0 -> 0 - 1 }
+    }
+    ? pos < 0 -> 0 - 1
+    poke32(rec + 8, pos)
+    -> pos
+}
+
+fn sys_file_operation table nr a b c {
+    ? nr == 0 -> sys_read_file(table, a, b, c)
+    ? nr == 1 -> sys_write_file(table, a, b, c)
+    ? nr == 2 -> sys_open_file(table, a, b)
+    when nr == 3 {
+        when a >= 0 && a < sys_fd_max(table) { bare.call(sys_ref(table, 29), a) }
+        -> 0
+    }
+    ? nr == 8 -> sys_seek_file(table, a, b, c)
+    cwd = sys_ref(table, 26)
+    path = sys_ref(table, 30)
+    io = sys_ref(table, 22)
+    ready = sys_flag(table, 20)
+    when nr == 79 {
+        dest = sys_map_user(table, a, b, 1)
+        ? dest == 0 || b <= 0 -> 0 - 1
+        src = cwd
+        when ready {
+            ? sys_mail(table, 79, 0, 0, cwd, cwd) < 0 -> 0 - 1
+            src = io
+        }
+        i = 0
+        loop {
+            when i + 1 >= b { break }
+            ch = peek(src - 0x600000 + i)
+            when ch == 0 { break }
+            poke(dest - 0x600000 + i, ch)
+            i = i + 1
+        }
+        poke(dest - 0x600000 + i, 0)
+        -> a
+    }
+    ? ready == 0 -> 0 - 1
+    ? nr == 90 -> sys_mail(table, 90, 0, 0, cwd, cwd)
+    when nr == 4 {
+        dest = sys_map_user(table, b, 144, 1)
+        ? dest == 0 || sys_path(table, path, a) == 0 -> 0 - 1
+        ? sys_mail(table, 4, 0, 0, path, cwd) != 0 -> 0 - 1
+        sys_copy(table, dest, io, 144)
+        -> 0
+    }
+    when nr == 217 {
+        cap = c
+        when cap < 0 || cap > 4096 { cap = 4096 }
+        dest = sys_map_user(table, b, cap, 1)
+        when bare.call(sys_ref(table, 6)) == 0 && a > 0 && a < 0x100000 { a = a + 0x600000 }
+        ? dest == 0 || sys_path(table, path, a) == 0 -> 0 - 1
+        got = sys_mail(table, 217, 0, cap, path, cwd)
+        ? got < 0 || got > cap -> 0 - 1
+        sys_copy(table, dest, io, got)
+        -> got
+    }
+    ? sys_path(table, path, a) == 0 -> 0 - 1
+    when nr == 80 {
+        ? sys_mail(table, 80, 0, 0, path, cwd) != 0 -> 0 - 1
+        bare.call(sys_ref(table, 10), cwd, sys_ref(table, 31))
+        -> 0
+    }
+    when nr == 82 {
+        other = sys_ref(table, 32)
+        ? sys_path(table, other, b) == 0 -> 0 - 1
+        -> sys_mail(table, 82, 0, 0, path, other)
+    }
+    ? nr == 92 -> sys_mail(table, 92, b, 0, path, cwd)
+    -> sys_mail(table, nr, 0, 0, path, cwd)
+}
+
+fn sys_copy_user table dst ptr cap {
+    d = dst - 0x600000
+    poke(d, 0)
+    ? cap <= 0 -> 0
+    ? ptr == 0 -> 0
+    ring = bare.call(sys_ref(table, 6))
+    when ring {
+        ptr = sys_map_user(table, ptr, 1, 0)
+        ? ptr == 0 -> 0
+    }
+    i = 0
+    loop {
+        when i + 1 >= cap { break }
+        when ring {
+            when bare.call(sys_ref(table, 33), ptr + i, 1, 0) == 0 {
+                poke(d, 0)
+                -> 0
+            }
+        }
+        ch = peek(ptr + i - 0x600000)
+        when ch == 0 { break }
+        poke(d + i, ch)
+        i = i + 1
+    }
+    poke(d + i, 0)
+    -> 0
+}
+
+fn sys_load_wave table path entry_out {
+    ? sys_flag(table, 20) == 0 -> 0 - 1
+    cwd = sys_ref(table, 26)
+    node = sys_mail(table, 2, 0, 0, path, cwd)
+    ? node < 0 -> 0 - 1
+    size = sys_value(table, 24)
+    ? size < 16 || size > 0x100010 -> 0 - 1
+    want = size
+    when want > 4096 { want = 4096 }
+    count = sys_ref(table, 21) - 0x600000
+    poke64(count, want)
+    got = sys_mail(table, 0, node, 0, path, cwd)
+    ? got < 16 || got > want -> 0 - 1
+    io = sys_ref(table, 22)
+    header = io - 0x600000
+    ? peek32(header) != 0x45564157 -> 0 - 1
+    entry = peek(header + 6) + 256 * peek(header + 7)
+    ? entry < 16 || entry > size -> 0 - 1
+    payload = size - 16
+    off = got - 16
+    code = sys_ref(table, 35)
+    sys_copy(table, code, io + 16, off)
+    loop {
+        when off >= payload { break }
+        n = payload - off
+        when n > 4096 { n = 4096 }
+        poke64(count, n)
+        got = sys_mail(table, 0, node, 16 + off, path, cwd)
+        ? got <= 0 || got > n -> 0 - 1
+        sys_copy(table, code + off, io, got)
+        off = off + got
+    }
+    poke32(sys_ref(table, 34) - 0x600000, payload)
+    poke32(entry_out - 0x600000, entry - 16)
+    -> 0
+}
+
+fn sys_route state nr a b c {
+    table = peek64(state - 0x600000)
+    auth = state + 8
+    bare.call(sys_ref(table, 0))
+    bare.call(sys_ref(table, 1))
+    poke64(auth - 0x600000, 0)
+    selector = sys_ref(table, 2)
+    ? selector == 0 -> 0 - 1
+    handler = bare.call(selector, nr, a, auth)
+    ? handler == 0 -> 0 - 1
+    in_ksvc = sys_ref(table, 4) - 0x600000
+    ready = sys_ref(table, 5) - 0x600000
+    when peek32(in_ksvc) != 0 || peek32(ready) == 0 || peek64(auth - 0x600000) == 0 {
+        -> bare.call(handler, nr, a, b, c)
+    }
+    ? bare.call(sys_ref(table, 3), nr, a, b, c) != 0 -> 0 - 1
+    poke32(in_ksvc, 1)
+    result = bare.call(handler, nr, a, b, c)
+    poke32(in_ksvc, 0)
+    -> result
+}
+
+fn sys_core_impl state nr a b c op unused_g {
+    table = peek64(state - 0x600000)
+    ? op == 1 -> sys_file_operation(table, nr, a, b, c)
+    ? op == 2 -> sys_copy_user(table, nr, a, b)
+    ? op == 3 -> sys_load_wave(table, nr, a)
+    # Ops 1/2/3 are internal adapters; every external route uses this lock.
+    bare.call(sys_ref(table, 36))
+    rc = sys_route(state, nr, a, b, c)
+    when bare.call(sys_ref(table, 37)) > 0 { bare.call(sys_ref(table, 38)) }
+    -> rc
+}
+
+fn sys_core op state nr a b c unused_g {
+    -> sys_core_impl(state, nr, a, b, c, op, unused_g)
+}

@@ -154,7 +154,7 @@ fn place_core n {
         when core >= n { break }
         busy = 0
         when core > 0 {
-            when peek32(12508 + core * 4) != 0 { busy = 1 }
+            when syscall.hw(70, core, 0) == 0 { busy = 1 }
         }
         when busy == 0 {
             mix = fate.i() * (core + 1) + fate.e() * (core + 2) + fate.r() * (core + 4)
@@ -172,12 +172,12 @@ fn place_core n {
         core = core + 1
     }
     when best > 0 {
-        when peek32(12508 + best * 4) != 0 {
+        when syscall.hw(70, best, 0) == 0 {
             best = 0
             core = 1
             loop {
                 ? core >= n -> best
-                ? peek32(12508 + core * 4) == 0 -> core
+                ? syscall.hw(70, core, 0) != 0 -> core
                 core = core + 1
             }
         }

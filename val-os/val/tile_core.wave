@@ -1,0 +1,159 @@
+# Tile four-pool allocator dispatch for the native kernel.
+# Reads and writes the TILE slot block at offset 0xD9000 of the Wave
+# memory window, exactly as the former C implementation did.
+# Called through the wave_tile_dispatch thunk with op 0.
+
+unified {
+    i: 0.8
+}
+
+fn tl off -> peek64(888832 + off)
+fn tl_put off value {
+    poke64(888832 + off, value)
+}
+fn fa off -> peek64(884736 + off)
+fn tl_pool idx field -> tl(128 + idx * 32 + field)
+
+fn tl_refresh {
+    used = 0
+    total = 0
+    i = 0
+    loop {
+        when i >= 4 { break }
+        used = used + tl_pool(i, 24)
+        total = total + tl_pool(i, 8)
+        i = i + 1
+    }
+    tl_put(56, used)
+    tl_put(64, total)
+    ratio = 0
+    when total != 0 { ratio = used * 1000 / total }
+    tl_put(72, ratio)
+    -> 0
+}
+
+fn tl_free idx {
+    size = tl_pool(idx, 8)
+    bump = tl_pool(idx, 16)
+    ? size <= bump -> 0
+    -> size - bump
+}
+
+fn tl_fits idx size {
+    size = (size + 7) / 8 * 8
+    when size == 0 { size = 8 }
+    ? tl_free(idx) >= size -> 1
+    -> 0
+}
+
+fn tl_score idx need hits {
+    free = tl_free(idx)
+    when need < 8 { need = 8 }
+    ? free < need -> 0
+    fit = free - need
+    when fit > 1000000 { fit = 1000000 }
+    mix = tl(104) * (idx + 1) + tl(112) * (idx + 2) + tl(120) * (idx + 4)
+    mix = mix + fa(48) * (idx + 3) + hits * (idx + 5)
+    mix = mix % 251
+    -> 1000 + fit / 64 + mix
+}
+
+fn tl_select need {
+    fresh = peek32(0x121301c - 0x600000)
+    chosen = peek32(0x1213018 - 0x600000)
+    when fresh != 0 {
+        when chosen < 4 {
+            when tl_fits(chosen, need) {
+                poke32(0x121301c - 0x600000, 0)
+                -> chosen
+            }
+        }
+    }
+    poke32(0x121301c - 0x600000, 0)
+    best = 0 - 1
+    bests = 0
+    idx = 0
+    loop {
+        ? idx >= 4 -> best
+        sc = tl_score(idx, need, 0)
+        when sc != 0 {
+            take = 0
+            when best < 0 { take = 1 }
+            when sc > bests { take = 1 }
+            when sc == bests {
+                when tl_free(idx) > tl_free(best) { take = 1 }
+                when tl_free(idx) == tl_free(best) {
+                    when idx == fa(48) % 4 { take = 1 }
+                }
+            }
+            when take == 1 {
+                best = idx
+                bests = sc
+            }
+        }
+        idx = idx + 1
+    }
+}
+
+fn tl_alloc idx size {
+    size = (size + 7) / 8 * 8
+    when size == 0 { size = 8 }
+    base = tl_pool(idx, 0)
+    psize = tl_pool(idx, 8)
+    bump = tl_pool(idx, 16)
+    ? bump + size > psize -> 0
+    tl_put(128 + idx * 32 + 16, bump + size)
+    tl_put(128 + idx * 32 + 24, tl_pool(idx, 24) + size)
+    tl_refresh()
+    -> base + bump
+}
+
+fn tl_dispatch {
+    op = tl(24)
+    size = tl(32)
+    addr = tl(40)
+    when op == 1 {
+        result = 0
+        idx = tl_select(size)
+        when idx >= 0 { result = tl_alloc(idx, size) }
+        when result == 0 {
+            again = tl_select(size)
+            when again >= 0 { result = tl_alloc(again, size) }
+        }
+        tl_put(48, result)
+        -> result
+    }
+    when op == 2 {
+        i = 0
+        loop {
+            when i >= 4 { break }
+            base = tl_pool(i, 0)
+            psize = tl_pool(i, 8)
+            bump = tl_pool(i, 16)
+            used = tl_pool(i, 24)
+            when addr >= base {
+                when addr < base + psize {
+                    when used >= size { used = used - size }
+                    otherwise { used = 0 }
+                    aligned = (size + 7) / 8 * 8
+                    when addr + aligned == base + bump { bump = addr - base }
+                    tl_put(128 + i * 32 + 16, bump)
+                    tl_put(128 + i * 32 + 24, used)
+                    i = 4
+                }
+            }
+            i = i + 1
+        }
+        tl_refresh()
+        tl_put(48, 0)
+        -> 0
+    }
+    tl_refresh()
+    tl_put(48, tl(56))
+    -> tl(56)
+}
+
+fn tile_core op state a b c d e {
+    when op == 1 { -> tl_select(a) }
+    -> tl_dispatch()
+}

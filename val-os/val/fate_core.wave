@@ -1,0 +1,165 @@
+# Fate field dispatch for the native kernel.
+# Reads and writes the FATE slot block at offset 0xD8000 of the Wave
+# memory window, exactly as the former C implementation did.
+# State slot +0 holds the registered time_refresh function pointer.
+# Called through the wave_fate_dispatch thunk with op 0;
+# op 1 registers the time_refresh pointer (a).
+
+unified {
+    i: 0.8
+}
+
+fn fa_at addr -> peek64(addr - 0x600000)
+fn fa_put_at addr value {
+    poke64(addr - 0x600000, value)
+}
+fn fa off -> peek64(884736 + off)
+fn fa_put off value {
+    poke64(884736 + off, value)
+}
+fn fa_clamp v ? v > 1000 -> 1000
+fn fa_clamp v -> v
+
+fn fa_dispatch state {
+    op = fa(152)
+    path = fa(40)
+    when op == 3 {
+        bare.call(fa_at(state))
+        display = peek32(4116)
+        input = peek32(8204)
+        w = peek32(4100)
+        h = peek32(4104)
+        pixels = w * h
+        quality = fa(192)
+        batch = fa(200)
+        i = fa(88)
+        e = fa(96)
+        r = fa(104)
+        when quality == 0 { quality = 1000 }
+        when batch == 0 { batch = 1 }
+        fa_put(168, display)
+        fa_put(176, input)
+        fa_put(184, pixels)
+        when pixels != 0 {
+            i = pixels * 1000 / 4000000
+            when i > 1000 { i = 1000 }
+        }
+        when input != 0 {
+            when r < 500 { r = 500 }
+        }
+        fa_put(88, i)
+        fa_put(96, e)
+        fa_put(104, r)
+        fa_put(192, quality)
+        fa_put(200, batch)
+        -> pixels
+    }
+    when op == 2 {
+        fon = fa(24)
+        collapsed = fa(32)
+        ticks = fa(48)
+        best0 = fa(72)
+        best1 = fa(80)
+        gpu_used = peek64(917600)
+        i = fa(88)
+        when fon == 0 { -> path }
+        when collapsed != 0 { -> path }
+        when ticks < 4 {
+            path = ticks % 2
+        } otherwise {
+            when best0 != 0 {
+                when best1 != 0 {
+                    when best1 < best0 { path = 1 }
+                    otherwise { path = 0 }
+                }
+            }
+            when gpu_used != 0 { path = 1 }
+            when i > 700 { path = 1 }
+        }
+        fa_put(40, path)
+        -> path
+    }
+    when op != 1 { -> path }
+    ticks = fa(48) + 1
+    fa_put(48, ticks)
+    when fa(24) == 0 { -> path }
+    dt = fa(56)
+    prev_dt = fa(64)
+    when path == 0 {
+        best0 = fa(72)
+        when best0 == 0 { best0 = dt }
+        otherwise {
+            when dt < best0 { best0 = dt }
+        }
+        when best0 == 0 { best0 = 1 }
+        fa_put(72, best0)
+    } otherwise {
+        best1 = fa(80)
+        when best1 == 0 { best1 = dt }
+        otherwise {
+            when dt < best1 { best1 = dt }
+        }
+        when best1 == 0 { best1 = 1 }
+        fa_put(80, best1)
+    }
+    usage = peek64(888832 + 72)
+    when usage == 0 { usage = dt / 64 }
+    usage = fa_clamp(usage)
+    fa_put(136, usage)
+    gain = 0
+    when prev_dt != 0 {
+        when dt < prev_dt { gain = (prev_dt - dt) * 1000 / prev_dt }
+    }
+    fa_put(120, gain)
+    i = fa(88)
+    e = fa(96)
+    r = fa(104)
+    when usage > 700 { e = fa_clamp(e + 100) }
+    when ticks > 1 { r = fa_clamp(r + 50) }
+    when peek64(917600) != 0 { i = 1000 }
+    otherwise {
+        when prev_dt != 0 {
+            when dt < prev_dt { i = fa_clamp(i + 10) }
+            when dt > prev_dt {
+                when i > 20 { i = i - 5 }
+            }
+        }
+    }
+    fa_put(88, i)
+    fa_put(96, e)
+    fa_put(104, r)
+    flimit = fa(112)
+    when flimit == 0 { flimit = 100 }
+    when fa(32) == 0 {
+        when ticks >= 4 {
+            when fa(72) != 0 {
+                when fa(80) != 0 {
+                    delta = gain - fa(160)
+                    when delta < 50 || usage > flimit * 10 {
+                        fa_put(32, 1)
+                        fa_put(24, 0)
+                        path = fa(80)
+                        when fa(72) == 0 { path = 0 }
+                        otherwise {
+                            when fa(80) < fa(72) { path = 1 }
+                            otherwise { path = 0 }
+                        }
+                        when fa(80) == 0 { path = 0 }
+                        fa_put(40, path)
+                    }
+                }
+            }
+        }
+    }
+    fa_put(160, gain)
+    fa_put(64, dt)
+    -> path
+}
+
+fn fate_core op state a b c d e {
+    when op == 1 {
+        fa_put_at(state, a)
+        -> 0
+    }
+    -> fa_dispatch(state)
+}
