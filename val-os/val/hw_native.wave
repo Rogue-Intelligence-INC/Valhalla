@@ -6,7 +6,8 @@ unified {
 fn hn_ref ctx i -> peek64(ctx - 0x600000 + i * 8)
 fn hn_get ctx i -> peek32(hn_ref(ctx, i) - 0x600000)
 fn hn_set ctx i v { poke32(hn_ref(ctx, i) - 0x600000, v) }
-fn hn_row ctx id -> hn_ref(ctx, 0) - 0x600000 + id * hn_ref(ctx, 1)
+fn hn_proc_get ctx slot field -> bare.call(hn_ref(ctx, 0), slot, field)
+fn hn_proc_set ctx slot field value -> bare.call(hn_ref(ctx, 1), slot, field, value)
 fn hn_mask32 v {
     v = v % 0x100000000
     when v < 0 { v = v + 0x100000000 }
@@ -62,13 +63,10 @@ fn hn_elapsed ctx start -> hn_mask32(bare.call(hn_ref(ctx, 39)) - start)
 
 fn hn_allowed ctx cur ring user {
     ? hn_get(ctx, 9) != 0 || hn_get(ctx, 10) != 0 -> 1
-    when ring != 0 && cur > 0 && cur < hn_ref(ctx, 2) && user <= 1 {
-        p = hn_ref(ctx, 15) - 0x600000 + cur * 192
-        when peek32(p) == 0x6164612f && peek(p + 4) == 112 && peek(p + 5) == 116 && peek(p + 6) == 47 {
-            -> 1
-        }
+    when ring != 0 && cur > 0 && cur < hn_get(ctx, 8) && user <= 1 {
+        ? bare.call(hn_ref(ctx, 15), cur) != 0 -> 1
     }
-    -> ring == 0 && peek32(hn_row(ctx, cur) + 12) % 2 != 0
+    -> ring == 0 && hn_proc_get(ctx, cur, 12) % 2 != 0
 }
 
 fn hn_raw ctx op b c {
@@ -120,109 +118,84 @@ fn hn_raw ctx op b c {
 fn hn_send ctx cur pid src {
     src = hn_pointer(src)
     ? src == 0 || hn_span(ctx, src, 2, 0) == 0 -> 0 - 1
-    dst = 0 - 1
-    i = 0
-    loop {
-        when i >= hn_ref(ctx, 2) { break }
-        row = hn_row(ctx, i)
-        when peek32(row) == pid && peek32(row + 16) != 0 { dst = i }
-        i = i + 1
-    }
+    dst = bare.call(hn_ref(ctx, 79), pid)
     ? dst < 0 -> 0 - 1
     off = src - 0x600000
     n = peek(off) + peek(off + 1) * 256
     ? hn_span(ctx, src, 2 + n, 0) == 0 -> 0 - 1
     when n > 252 { n = 252 }
-    poke(hn_ref(ctx, 16) - 0x600000 + dst, peek32(hn_row(ctx, cur)) % 256)
-    poke(hn_ref(ctx, 17) - 0x600000 + dst, n)
-    hn_copy(ctx, hn_ref(ctx, 18) + dst * 256, src + 2, n)
+    ? bare.call(hn_ref(ctx, 16), dst, hn_proc_get(ctx, cur, 0), src + 2, n) != 0 -> 0 - 1
     -> n
 }
-
 fn hn_recv ctx cur dst {
     dst = hn_pointer(dst)
-    count = hn_ref(ctx, 17) - 0x600000 + cur
-    n = peek(count)
+    n = bare.call(hn_ref(ctx, 17), cur)
     ? dst == 0 || n == 0 || hn_span(ctx, dst, 2 + n, 1) == 0 -> 0 - 1
-    p = dst - 0x600000
-    poke(p, n)
-    poke(p + 1, peek(hn_ref(ctx, 16) - 0x600000 + cur))
-    hn_copy(ctx, dst + 2, hn_ref(ctx, 18) + cur * 256, n)
-    poke(count, 0)
+    ? bare.call(hn_ref(ctx, 18), cur, dst, n) != 0 -> 0 - 1
     -> n
 }
-
 fn hn_proc ctx op b c cur user {
-    live = hn_ref(ctx, 19) - 0x600000
     when op == 22 {
         i = hn_mask32(b)
         ? i >= hn_get(ctx, 8) -> 0
-        row = hn_row(ctx, i)
-        state = peek32(row + 16)
+
+        state = hn_proc_get(ctx, i, 16)
         ? state == 0 -> 0
-        -> peek32(row) + state * 65536 + peek32(row + 8) * 16777216 + peek32(row + 20) * 0x100000000 + peek32(row + 48) * 0x10000000000
+        -> hn_proc_get(ctx, i, 0) + state * 65536 + hn_proc_get(ctx, i, 8) * 16777216 + hn_proc_get(ctx, i, 20) * 0x100000000 + hn_proc_get(ctx, i, 48) * 0x10000000000
     }
     when op == 23 {
         ? user != 0 -> 0 - 1
         i = 1
         loop {
-            ? i >= hn_ref(ctx, 2) -> 0 - 1
-            row = hn_row(ctx, i)
-            state = peek32(row + 16)
-            when peek32(row) == hn_mask32(b) && (state == 1 || state == 2 || state == 4) {
+            ? i >= hn_get(ctx, 8) -> 0 - 1
+
+            state = hn_proc_get(ctx, i, 16)
+            when hn_proc_get(ctx, i, 0) == hn_mask32(b) && (state == 1 || state == 2 || state == 4) {
                 when cur == i {
                     poke64(hn_ref(ctx, 34) - 0x600000, 143)
-                    poke64(hn_ref(ctx, 35) - 0x600000, peek32(row))
+                    poke64(hn_ref(ctx, 35) - 0x600000, hn_proc_get(ctx, i, 0))
                     bare.call(hn_ref(ctx, 36))
                     -> 0
                 }
-                poke32(row + 16, 3)
-                poke32(live + i * 4, 0)
+                hn_proc_set(ctx, i, 16, 3)
+                bare.call(hn_ref(ctx, 19), i, 0)
                 -> 0
             }
             i = i + 1
         }
     }
-    when op == 30 {
-        n = 0
-        i = 0
-        loop {
-            ? i >= hn_ref(ctx, 2) -> n
-            state = peek32(hn_row(ctx, i) + 16)
-            when state == 1 || state == 2 { n = n + 1 }
-            i = i + 1
-        }
-    }
+    ? op == 30 -> bare.call(hn_ref(ctx, 80), 0)
     slot = bare.call(hn_ref(ctx, 37), hn_mask32(b))
     ? slot < 0 -> 0 - 1
-    row = hn_row(ctx, slot)
+
     when op == 35 {
         start = bare.call(hn_ref(ctx, 39))
         loop {
-            state = peek32(row + 16)
+            state = hn_proc_get(ctx, slot, 16)
             ? state == 4 -> 0 - 2
-            when peek32(row + 48) == 0 && state == 2 && peek32(live + slot * 4) != 0 {
+            when hn_proc_get(ctx, slot, 48) == 0 && state == 2 && bare.call(hn_ref(ctx, 2), slot) != 0 {
                 bare.call(hn_ref(ctx, 38), slot)
             }
-            when peek32(row + 16) == 3 {
-                poke32(row + 16, 0)
-                poke32(live + slot * 4, 0)
-                -> peek32(row)
+            when hn_proc_get(ctx, slot, 16) == 3 {
+                pid = hn_proc_get(ctx, slot, 0)
+                bare.call(hn_ref(ctx, 19), slot, 0)
+                hn_proc_set(ctx, slot, 16, 0)
+                -> pid
             }
             ? hn_elapsed(ctx, start) > 8000 -> 0 - 1
             bare.call(hn_ref(ctx, 40))
             hn_idle(ctx)
         }
     }
-    ? user != 0 && peek32(row + 8) != user -> 0 - 1
-    state = peek32(row + 16)
+    ? user != 0 && hn_proc_get(ctx, slot, 8) != user -> 0 - 1
+    state = hn_proc_get(ctx, slot, 16)
     when hn_get(ctx, 48) != 0 { state = bare.call(hn_ref(ctx, 49), 2, state, c, 0) }
     otherwise {
         when c == 9 || c == 15 || c == 2 { state = 3 }
     }
-    when state == 3 { poke32(live + slot * 4, 0) }
+    when state == 3 { bare.call(hn_ref(ctx, 19), slot, 0) }
     when state == 1 && c == 18 { state = 2 }
-    poke32(row + 16, state)
+    hn_proc_set(ctx, slot, 16, state)
     -> 0
 }
 
@@ -272,7 +245,7 @@ fn hw_native ctx nr raw b c unused_f unused_g {
     ? op == 20 -> hn_send(ctx, cur, hn_mask32(b), c)
     ? op == 21 -> hn_recv(ctx, cur, b)
     ? op == 22 || op == 23 || op == 30 || op == 35 || op == 45 -> hn_proc(ctx, op, b, c, cur, user)
-    ? op == 24 -> peek32(hn_row(ctx, cur) + 20)
+    ? op == 24 -> hn_proc_get(ctx, cur, 20)
     when op == 25 || op == 26 {
         ? ring != 0 || (hn_get(ctx, 6) && user != 0) -> 0 - 1
         when op == 25 { bare.call(hn_ref(ctx, 26)) }
@@ -280,7 +253,7 @@ fn hw_native ctx nr raw b c unused_f unused_g {
         -> 0
     }
     ? op == 27 -> user
-    ? op == 29 -> peek32(hn_row(ctx, cur) + 12)
+    ? op == 29 -> hn_proc_get(ctx, cur, 12)
     when op == 31 {
         hn_set(ctx, 6, 1)
         -> 1
@@ -302,11 +275,7 @@ fn hw_native ctx nr raw b c unused_f unused_g {
         ? hn_i32(bare.call(hn_ref(ctx, 29), b, c)) < 0 -> 0 - 1
         -> 0
     }
-    when op == 34 {
-        ? ring != 0 || hn_get(ctx, 7) != 0 -> 0 - 1
-        hn_set(ctx, 30, 1)
-        -> bare.call(hn_ref(ctx, 31), hn_pointer(b), 0)
-    }
+    ? op == 34 -> bare.call(hn_ref(ctx, 31), hn_pointer(b), 0, 1)
     when op == 36 {
         bare.call(hn_ref(ctx, 32))
         -> 0
@@ -336,23 +305,12 @@ fn hw_native ctx nr raw b c unused_f unused_g {
     ? op == 41 -> hn_get(ctx, 46)
     when op == 43 {
         ? ring != 0 || cur != 0 || hn_get(ctx, 7) != 0 -> 0 - 1
-        i = 1
-        loop {
-            when i >= hn_ref(ctx, 2) { break }
-            state = peek32(hn_row(ctx, i) + 16)
-            ? state == 1 || state == 2 -> 0 - 1
-            i = i + 1
-        }
-        i = 3
-        loop {
-            when i >= hn_ref(ctx, 74) { break }
-            bare.call(hn_ref(ctx, 33), i)
-            i = i + 1
-        }
+        ? bare.call(hn_ref(ctx, 80), 1) != 0 -> 0 - 1
+        bare.call(hn_ref(ctx, 74), 3)
         bare.call(hn_ref(ctx, 32))
         hn_set(ctx, 6, 0)
         hn_set(ctx, 5, 0)
-        poke32(hn_row(ctx, 0) + 8, 0)
+        hn_proc_set(ctx, 0, 8, 0)
         cwd = hn_ref(ctx, 24) - 0x600000
         poke(cwd, 47)
         poke(cwd + 1, 0)
@@ -370,7 +328,7 @@ fn hw_native ctx nr raw b c unused_f unused_g {
         hn_set(ctx, 75, b)
         -> hn_get(ctx, 75)
     }
-    ? op == 67 -> peek32(hn_row(ctx, cur) + 48)
+    ? op == 67 -> hn_proc_get(ctx, cur, 48)
     when op == 68 {
         bare.call(hn_ref(ctx, 51))
         -> 0
@@ -378,6 +336,8 @@ fn hw_native ctx nr raw b c unused_f unused_g {
     ? op == 69 -> bare.call(hn_ref(ctx, 52), b) != 0
     ? op == 70 && b >= 0 && b <= 2147483647 -> bare.call(hn_ref(ctx, 53), b)
     ? op == 70 -> 0
+    ? op == 71 -> bare.call(hn_ref(ctx, 77))
+    ? op == 72 -> bare.call(hn_ref(ctx, 78)) != 0
     when op == 76 {
         ? hn_get(ctx, 20) == 0 -> 0 - 1
         ? hn_get(ctx, 72) != 0 -> 1

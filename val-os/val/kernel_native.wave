@@ -261,6 +261,9 @@ fn kn_lang ctx {
     -> result
 }
 
+fn kn_flag ctx i -> peek32(kn_ref(ctx, i) - 0x600000)
+fn kn_user ctx -> kn_flag(ctx, 34) != 0 && kn_flag(ctx, 35) == 0 && kn_flag(ctx, 36) == 0 && kn_flag(ctx, 37) == 0
+
 fn kernel_native op ctx a b c d e {
     ? op == 0 -> kn_copy(a, b, c)
     ? op == 1 -> kn_string(a, b)
@@ -273,6 +276,7 @@ fn kernel_native op ctx a b c d e {
     ? op == 8 -> kn_read(ctx)
     ? op == 9 -> kn_lang(ctx)
     when op == 10 {
+        bare.call(kn_ref(ctx, 33), kn_ref(ctx, 7))
         poke64(0xe0008, kn_ref(ctx, 22))
         poke64(0xe0010, 1)
         poke64(0xd8008, kn_ref(ctx, 23))
@@ -289,14 +293,72 @@ fn kernel_native op ctx a b c d e {
         -> pool
     }
     when op == 12 {
+        busy = kn_ref(ctx, 53) - 0x600000
+        ? kn_flag(ctx, 54) == 0 || kn_flag(ctx, 35) != 0 || peek32(busy) != 0 -> 0
+        poke32(busy, 1)
         bare.call(kn_ref(ctx, 27))
-        bare.call(kn_ref(ctx, 28), 83, 0, 0, 0)
-        node = bare.call(kn_ref(ctx, 28), 2, 577, 0)
+        req = kn_ref(ctx, 58)
+        p = req - 0x600000
+        poke64(p, 83)
+        poke64(p + 8, 0)
+        poke64(p + 16, 0)
+        poke64(p + 24, 0)
+        poke64(p + 32, kn_ref(ctx, 57))
+        poke64(p + 40, kn_ref(ctx, 56))
+        bare.call(kn_ref(ctx, 28), req)
+        poke64(p, 2)
+        poke64(p + 16, 577)
+        poke64(p + 32, kn_ref(ctx, 55))
+        node = bare.call(kn_ref(ctx, 28), req)
         when node >= 0 {
             poke64(kn_ref(ctx, 29) - 0x600000, b)
             kn_copy(kn_ref(ctx, 30), a, b)
-            bare.call(kn_ref(ctx, 28), 1, node, 0)
+            poke64(p, 1)
+            poke64(p + 16, node)
+            bare.call(kn_ref(ctx, 28), req)
         }
+        poke32(busy, 0)
+        -> 0
+    }
+    ? op == 14 -> kn_user(ctx)
+    when op == 15 {
+        ? kn_user(ctx) == 0 -> a
+        -> bare.call(kn_ref(ctx, 38), a, b, c)
+    }
+    when op == 16 {
+        ? kn_flag(ctx, 40) != 0 && kn_flag(ctx, 39) != 0 -> 0 - 1
+        poke32(kn_ref(ctx, 39) - 0x600000, b)
+        bare.call(kn_ref(ctx, 41), 0, 8, b)
+        -> kn_flag(ctx, 39)
+    }
+    when op == 17 {
+        when b == 0 {
+            backend = kn_flag(ctx, 42)
+            ? backend != 0 -> backend
+            ? kn_flag(ctx, 43) == 0 -> 0 - 1
+            -> 0
+        }
+        when b == 1 || b == 2 {
+            ? bare.call(kn_ref(ctx, 43 + b), c, 0, 0xf00000) != 0 -> 0 - 1
+            -> peek32(0xf00000 - 0x600000)
+        }
+        -> bare.call(kn_ref(ctx, 46))
+    }
+    when op == 18 {
+        i = 0
+        loop {
+            ? i >= b -> 0
+            poke32(a - 0x600000 + i * 4, c)
+            i = i + 1
+        }
+    }
+    when op == 19 {
+        ? kn_flag(ctx, 47) != 0 || kn_flag(ctx, 48) != 0 || kn_flag(ctx, 49) != 0 -> 0
+        slot = bare.call(kn_ref(ctx, 51))
+        ? slot <= 0 -> 0
+        poke32(kn_ref(ctx, 47) - 0x600000, 1)
+        bare.call(kn_ref(ctx, 50), slot)
+        poke32(kn_ref(ctx, 47) - 0x600000, 0)
         -> 0
     }
     ? op == 13 -> bare.call(kn_ref(ctx, 31), kn_ref(ctx, 32))

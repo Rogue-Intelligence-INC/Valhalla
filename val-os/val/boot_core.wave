@@ -273,13 +273,14 @@ fn boot_core op api unused_a unused_b unused_c unused_d unused_e {
     }
     ? op == 3 -> boot_disk_io(api, unused_a, unused_b, unused_c, 0)
     ? op == 4 -> boot_disk_io(api, unused_a, unused_b, unused_c, 1)
+    ? bare.call(boot_at(api, 15)) != 0 -> 0 - 1
     freq = boot_tsc(api)
     boot_message(api, 0)
     boot_message(api, 1)
     bare.call(boot_at(api, 2), freq / 65536)
     boot_message(api, 6)
     bare.call(boot_at(api, 3))
-    bare.call(boot_at(api, 12))
+    ? bare.call(boot_at(api, 12)) != 0 -> 0 - 1
     bare.call(boot_at(api, 4))
     boot_payload(api)
     bare.call(boot_at(api, 11))
@@ -300,7 +301,7 @@ fn boot_core op api unused_a unused_b unused_c unused_d unused_e {
     poke32(0x30D4, 1)
     poke32(0x3108, 1)
     boot_disk(api)
-    bare.call(boot_at(api, 13))
+    ? bare.call(boot_at(api, 13)) != 0 -> 0 - 1
     bare.call(boot_at(api, 14))
     disk = peek32(boot_at(api, 28) - 0x600000)
     when disk == 0 && peek32(boot_at(api, 29) - 0x600000) == 0 { disk = 0xffffffff }

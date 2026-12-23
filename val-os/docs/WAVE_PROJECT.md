@@ -30,10 +30,10 @@ wave0.exe val/<module>.wave --static --native-entry <module> -o out/<module>.wav
 每个新增模块必须同时完成三处 registration：
 
 1. `build.ps1` 的原生模块列表；
-2. `bare/wave_native.S` 的 `wave_entry` 和对应 `.inc` include；
+2. `bare/wave_native.wave` 的 `native_entry`、模块标记和 `embed_wave`；
 3. 机器层需要的调用包装与状态/回调表。
 
-仅在 Wave 中写 `use val/<module>` 不会把模块链接进裸机镜像。模块的业务逻辑应留在 Wave，汇编只保留机器入口、寄存器切换和底层原语。
+仅在 Wave 中写 `use val/<module>` 不会把模块链接进裸机镜像。目标机器入口同样用 Wave 编写。构建需配套使用 wave-stage0 的 `system/machine.wave`、`system/x86.wave` 和 `system/elf_object.wave`。
 
 ## 验证边界
 

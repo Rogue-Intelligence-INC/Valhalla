@@ -9,7 +9,8 @@
 #   +0 fds base, +8 pipes base, +16 time_refresh ptr,
 #   +24 fd capacity, +32 pipe capacity, +40 allocator, +48 free,
 #   +56 arena base, +64 arena end, +72 pipe buffer bytes,
-#   +80 fd_slots (two qwords: current fds and pipes), +88 initialized.
+#   +80 fd_slots (two qwords: current fds and pipes), +88 initialized,
+#   +96 process ABI, +104 process state for coordinated snapshot growth.
 # Fd records remain 228 bytes: used0 node4 pos8 dir12 kind16 pend20
 # owner24 perm28 size32 path36.  Pipe records are 48 bytes:
 # used0 n4 r8 w12 readers16 writers20 buf24 (qword) buf_cap32 (qword).
@@ -95,12 +96,12 @@ fn fd_grow_fds state {
     ? bytes / 228 != newcap -> 0 - 1
     new = fd_alloc_block(state, bytes, 8)
     ? new == 0 -> 0 - 1
-    fd_copy_bytes(new, old, oldcap * 228)
-    fd_put_at(state, new)
-    fd_put_at(state + 24, newcap)
-    fd_publish(state)
-    fd_free_block(state, old)
-    -> 0
+    proc = fd_at(state + 96)
+    when proc != 0 {
+        when bare.call(proc, 36, fd_at(state + 104), new, newcap) == 0 { -> 0 }
+    }
+    fd_free_block(state, new)
+    -> 0 - 1
 }
 
 fn fd_grow_pipes state {
@@ -386,5 +387,10 @@ fn fd_core op state a b c d e {
     ? op == 12 -> fd_pmax(state)
     ? op == 13 -> fd_grow_pipe_buffer(state, a)
     ? op == 14 -> fd_close_from(state, a)
+    when op == 15 {
+        fd_put_at(state + 96, a)
+        fd_put_at(state + 104, b)
+        -> 0
+    }
     -> 0
 }

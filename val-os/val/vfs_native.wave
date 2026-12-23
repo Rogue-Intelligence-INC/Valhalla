@@ -73,8 +73,7 @@ fn vn_restore table ring proc {
         bare.call(vn_ref(table, 21), 0x3000000, 0x3200000)
     } otherwise {
         when proc > 0 {
-            row = vn_ref(table, 19) + proc * vn_ref(table, 20) - 0x600000
-            bare.call(vn_ref(table, 21), peek64(row + 24), peek64(row + 32))
+            bare.call(vn_ref(table, 21), bare.call(vn_ref(table, 19), proc, 24), bare.call(vn_ref(table, 19), proc, 32))
         } otherwise {
             bare.call(vn_ref(table, 22))
         }
@@ -102,8 +101,7 @@ fn vn_leave_service table ring proc target {
     vn_set32(table, 2, ring)
     vn_set32(table, 3, proc)
     when target > 0 {
-        row = vn_ref(table, 19) + target * vn_ref(table, 20) - 0x600000
-        bare.call(vn_ref(table, 21), peek64(row + 24), peek64(row + 32))
+        bare.call(vn_ref(table, 21), bare.call(vn_ref(table, 19), target, 24), bare.call(vn_ref(table, 19), target, 32))
     } otherwise {
         bare.call(vn_ref(table, 22))
     }
@@ -151,14 +149,14 @@ fn vn_policy table nr a b c {
     perm = 0
     used = 0
     kind = 0
-    when nr == 1 && a >= 0 && a < vn_ref(table, 36) {
-        rec = vn_ref(table, 35) + a * 228 - 0x600000
-        when peek32(rec) != 0 {
+    when nr == 1 && a >= 0 && a < bare.call(vn_ref(table, 36)) {
+        inspect = vn_ref(table, 35)
+        when bare.call(inspect, a, 0) != 0 {
             used = 1
-            kind = peek32(rec + 16)
+            kind = bare.call(inspect, a, 1)
             when kind == 0 {
-                owner = peek32(rec + 24)
-                perm = peek32(rec + 28)
+                owner = bare.call(inspect, a, 2)
+                perm = bare.call(inspect, a, 3)
             }
         }
     }

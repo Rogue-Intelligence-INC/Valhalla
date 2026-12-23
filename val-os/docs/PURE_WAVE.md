@@ -1,8 +1,24 @@
-# 纯 Wave 系统整体设计（先设计、再整体转）
+# Val-OS 原生 Wave 运行时
 
-Val-OS 的目标是系统内零 C 文件：系统逻辑全部用 Wave 写，机器原语只留汇编和编译器 `bare.*` 原语。本文件是整体设计，定稿后再按迁移顺序逐块替换 `bare/*.c`，每一步都以 `build.ps1` + `check.ps1`（`docs/ROUTE.md` 的通过标准不变）验收。
+## 当前构建和验收边界
 
-## 现状盘点
+- `build.ps1` 用 wave-stage0 的静态原生入口编译 21 个模块，用动态模式将 `bare/image.wave` 编译成宿主 ELF。Windows 构建在 WSL 中运行此程序，写出引导、二级加载器、内核、符号表和 ELF64 可重定位对象。引导和内核生成不调用汇编器或外部链接器。
+- `bare/boot.wave`、`stage2.wave`、`smp_tramp.wave` 管理 16、32、64 位模式。在实模式下访问 FS 的 32 位地址时需要显式使用 32 位地址编码。操作数宽度独立于地址宽度。
+- `bare/dynamic_frames.wave` 定义寄存器顺序。`irq.wave`、`sys_entry.wave`、`proc.wave` 和 `ap.wave` 按入口约定保存、切换和恢复现场。`wave_native.wave` 接入原生模块，`runtime_abi.wave` 声明回调、表和静态存储。
+- 处理器自识别、SMP、Fate 选择、进程和 FD 生命周期继续使用原 `val/` 模块。机器码生成在构建期完成，不引入客机解释器。
+- 构建仍使用原有种子编译器和 `bare/mkimg.c` 宿主磁盘打包程序。两者均不链接到客机。旧汇编源码、汇编对象和链接脚本不参与构建。
+- 本轮 QEMU 仅验证原有 `smp` 专项。独立重链接 Wave 生成的 `valkern.o`，与直出的内核字节一致。未覆盖其他硬件、所有异常路径和全量回归。
+
+### 原生动态表的生命周期
+
+- `val/table_arena.wave` 管理原有物理表区的分配、对齐、清零、拆分、释放与相邻块合并。调用沿用原有 ABI。汇编负责保存和恢复中断标志、传递物理边界与参数。
+- `proc_core` 的一个根指针指向同时携带容量和区段偏移的表。访问期间持有读计数。进程扩容只允许唯一读者升级，FD 扩容要求没有进程读者。竞争时返回失败，保留旧表。只能在独占区复制、发布、回收，禁止跨等待或用户态切换保留指向表内的指针。
+- `fd_core` 申请候选块后，通过进程 ABI 36 一起提交活动 FD 表和各进程快照。改变列数时按旧行宽复制到新行距，失败时由申请方归还候选块。
+- BSP 的三个寄存器帧保持固定地址。AP 先将保存的寄存器复制到现有的每核 GS 记录前 128 字节，再退出读区，交给汇编恢复。AP 停驻返回后重新取得读计数。
+
+## 迁移前的设计记录
+
+以下保留历史文件名、迁移顺序和验收目标，当前链接输入以上方清单为准。
 
 已经是 Wave 的部分（沿用其模式，不再改动接口）：
 
@@ -109,15 +125,6 @@ fd 表、每 fd 的节点/偏移、管道缓冲与读写、`stdio_restore` 搬�
 4. `tile_core.wave`、`fate_core.wave`、`fd_core.wave`：替换三段分发胶水。
 5. `proc_core.wave`：替换进程管理，裸汇编切换收进 `.S`。
 6. `sys_core.wave`：替换分发主体，`kernel.c` 删除。最后全仓搜索确认 `bare/` 下无 `.c`（`mkimg.c` 是宿主工具，按上表保留并在此注明）。
-
-## 当前状态与验收边界
-
-- 当前 `build.ps1` 实际注册的原生模块是 `gpu_cpu`、`gpu_transport`、`ksvc_abi`、`mmu_core`、`cpu_core`、`smp_core`、`irq_core`、`ata_core`、`ps2_core`、`blk_core`、`tile_core`、`fate_core`、`fd_core`、`boot_core`、`proc_core` 和 `sys_core`。`sys_core` 已接入系统调用路由、文件/VFS 操作、用户字符串复制和 WAVE 加载；其余 C 处理器和回调仍为过渡实现。
-- `bare/start.S` 已通过 `boot_main` 进入 `boot_core`；`proc_core` 已验证启动表、tick、restore/resume、PID/exec/wait、fault/watch、op 6、op 7（nest_restore）、op 8（resume_slot）、op 9（slot_by_pid）和 AP 回调。`idle_run_bg` 的 C 部分只保留直接 `idle_save` continuation 和对 native op 8 的调用，`bare/kernel.c` 仍保留硬件、部分 syscall、服务包装载和启动回调，零运行时 C 的目标尚未完成。新修复不引入新的 C 业务逻辑，机器胶水仅负责现有接口。
-- 近期增量已通过 `build.ps1` 和快速 `fs`、`root`、`guest`、`process-session`、`smp` 验证；当前变更后的完整默认 `check.ps1` 回归仍待执行，之前的全量通过结果不代替本次验证。
-- `proc_core` 的 op 6 已采用安全拆分：Wave 只负责选择可后台运行的 slot 并正常返回；C 直接执行 `idle_save` 保存 continuation，再调用已验证的 native op 8 恢复进程。Wave 不再通过 `bare.call` 保存或恢复 continuation，避免 reusable-stack EXC。快速 `process-session` 和 `smp` 验证通过。
-- AP GS/KernelGSBase、`ap_resume_user` 四参数 ABI、op70 空闲核查询、共享内存槽位和 AP 超时重试已修正。MADT 两遍扫描、type 9/full-ID 映射和 x2APIC MSR 后端已加入，但大 APIC/x2APIC 的真实硬件或 QEMU 验证仍待执行。
-- 每个后续迁移步骤执行 `build.ps1` 和对应的快速模块验证；迁移阶段完成后再运行完整 `check.ps1`。文档中的设计目标不能替代构建和 QEMU 结果。
 
 ## 风险与对策
 

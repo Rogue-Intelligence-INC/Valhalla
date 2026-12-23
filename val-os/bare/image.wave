@@ -1,0 +1,50 @@
+# Native Wave entry points share the existing Val-OS physical map.
+use out/x86
+use out/elf_object
+use layout
+use boot
+use stage2
+use start
+use irq
+use smp_tramp
+use ap
+use dynamic_frames
+use proc
+use sys_entry
+use wave_native
+use runtime_abi
+
+image(0x7c00, 16)
+write_boot()
+when here() != 512 { fail("invalid BIOS boot sector") }
+finish("out/boot.bin")
+image(0x8000, 16)
+write_stage2()
+when address_of("stage2_entry") != 0x8040 { fail("invalid stage2 header") }
+finish("out/stage2.bin")
+image(0x200000, 64)
+declare("tile_page", 0x6d9000)
+declare("fate_page", 0x6d8000)
+write_start()
+write_irq()
+write_smp_tramp()
+write_ap_entry()
+write_proc_entry()
+write_sys_entry()
+# Build the service table before binding the syscall count.
+write_runtime_abi_tables()
+write_wave_native()
+write_runtime_abi()
+write_runtime_abi_data()
+align_to(16)
+zero_base = here()
+mark("__bss_start")
+write_wave_native_bss()
+write_runtime_abi_bss()
+mark("__bss_end")
+when position() > 0x401000 { fail("kernel overlaps Wave payload") }
+# The BIOS loads the kernel at 0x20000 below the page tables at 0x90000.
+when zero_base > 0x90000 - 0x20000 { fail("kernel exceeds BIOS staging area") }
+write_object("out/valkern.o", address_of("sys_wave_state"))
+finish("out/valkern.bin")
+map_file("out/valkern.map")

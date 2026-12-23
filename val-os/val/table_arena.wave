@@ -1,0 +1,107 @@
+# Shared physical table allocator. State holds CAS lock, bump cursor,
+# address-ordered free list. A block header stores span, link and self tag.
+# The ABI masks local IRQs while this non-recursive lock is held.
+unified {
+    i: 0.8
+}
+fn ta_get addr -> peek64(addr - 0x600000)
+fn ta_set addr value {
+    poke64(addr - 0x600000, value)
+}
+fn ta_header -> 32
+fn ta_merge left right {
+    when right != 0 && left + ta_get(left) == right {
+        ta_set(left, ta_get(left) + ta_get(right))
+        ta_set(left + 8, ta_get(right + 8))
+        ta_set(right, 0)
+    }
+    -> 0
+}
+fn ta_release state ptr base end {
+    ? ptr < base + ta_header() || ptr >= end || ptr % 8 != 0 -> 0
+    h = ptr - ta_header()
+    ? ta_get(h + 16) != h -> 0
+    size = ta_get(h)
+    ? size <= ta_header() || size > ta_get(state + 8) - h -> 0
+    prev = 0
+    link = state + 16
+    next = ta_get(link)
+    loop {
+        when next == 0 || next >= h { break }
+        prev = next
+        link = next + 8
+        next = ta_get(link)
+    }
+    ? prev != 0 && prev + ta_get(prev) > h -> 0
+    ? next != 0 && h + size > next -> 0
+    ta_set(h + 16, 0)
+    ta_set(h + 8, next)
+    ta_set(link, h)
+    ta_merge(h, next)
+    when prev != 0 { ta_merge(prev, h) }
+    -> 0
+}
+fn ta_alloc state bytes align base end {
+    ? bytes <= 0 || bytes > end - base -> 0
+    when align < 8 { align = 8 }
+    ? align > end - base -> 0
+    a = align
+    loop {
+        when a <= 1 { break }
+        ? a % 2 != 0 -> 0
+        a = a / 2
+    }
+    size = ta_header() + (bytes + 7) / 8 * 8
+    link = state + 16
+    h = ta_get(link)
+    loop {
+        when h == 0 { break }
+        span = ta_get(h)
+        when span >= size && (h + ta_header()) % align == 0 {
+            next = ta_get(h + 8)
+            when span - size >= ta_header() + 8 {
+                rest = h + size
+                ta_set(rest, span - size)
+                ta_set(rest + 8, next)
+                ta_set(rest + 16, 0)
+                ta_set(h, size)
+                next = rest
+            }
+            ta_set(link, next)
+            break
+        }
+        link = h + 8
+        h = ta_get(link)
+    }
+    when h == 0 {
+        cursor = ta_get(state + 8)
+        when cursor == 0 { cursor = base }
+        h = (cursor + ta_header() + align - 1) / align * align - ta_header()
+        ? h + size > end -> 0
+        ta_set(state + 8, h + size)
+        ta_set(h, size)
+    }
+    ta_set(h + 8, 0)
+    ta_set(h + 16, h)
+    -> h + ta_header()
+}
+fn table_arena arg align op state base end {
+    loop {
+        when bare.cas32(state, 0, 1) != 0 { break }
+        bare.pause()
+    }
+    result = 0
+    when op == 0 { result = ta_alloc(state, arg, align, base, end) }
+    when op == 1 { ta_release(state, arg, base, end) }
+    bare.cas32(state, 1, 0)
+    # Zero before publication. The allocator has no other owner of this span.
+    when result != 0 {
+        i = 0
+        loop {
+            when i >= arg { break }
+            ta_set(result + i, 0)
+            i = i + 8
+        }
+    }
+    -> result
+}

@@ -13,6 +13,11 @@ val-os/
 │   ├── init.wave        登录与 shell 的常驻循环
 │   ├── boot.wave        Fate 引导
 │   ├── kernel.wave      决策与适应
+│   ├── kernel_native.wave  内核服务、系统状态和后台执行
+│   ├── hw_native.wave   硬件调用与进程控制
+│   ├── gpu_native.wave  GPU 服务与设备接口
+│   ├── vfs_native.wave  服务调用、路径和文件描述符
+│   ├── table_arena.wave 动态表内存分配与回收
 │   ├── store.wave       Fate 存储调度
 │   ├── vol.wave         宿主 VALVOL2
 │   ├── fs.wave          目录与文件
@@ -43,13 +48,19 @@ val-os/
 │   ├── dset.wave        桌面设置
 │   └── shell.wave       命令行
 ├── bare/                BIOS 引导、stage2、机器内核、镜像打包
-│   ├── ap_asm.S         AP 系统调用和用户态寄存器切换
-│   ├── proc_asm.S       进程现场切换（迁移接口）
-│   ├── sys_asm.S        系统调用/服务包入口（迁移接口）
-│   ├── irq.S            中断入口
-│   ├── wave_native.S   静态 Wave 与 CPU 调用约定的接口
-│   ├── smp_tramp.S      应用处理器启动跳板
-│   ├── kernel.c         过渡期机器胶水；纯 Wave 目标见 docs/PURE_WAVE.md
+│   ├── image.wave       BIOS、stage2 和内核映像布局
+│   ├── boot.wave        BIOS 启动扇区
+│   ├── stage2.wave      读盘、内存复制与 CPU 模式切换
+│   ├── start.wave       BSS 清零和启动入口
+│   ├── smp_tramp.wave   应用处理器启动跳板
+│   ├── ap.wave          每核寄存器和应用处理器入口
+│   ├── proc.wave        进程现场切换
+│   ├── dynamic_frames.wave  寄存器帧读写
+│   ├── sys_entry.wave   系统调用和服务入口
+│   ├── irq.wave         中断入口
+│   ├── wave_native.wave 静态 Wave 模块与 CPU 调用约定
+│   ├── runtime_abi.wave 回调表、服务状态和静态存储
+│   ├── layout.wave      物理内存分区
 │   └── mkimg.c          宿主镜像打包工具
 ├── gates/hello.wave     卷上的示例程序
 ├── wavec.wave           卷上的自举编译器
@@ -62,27 +73,7 @@ BIOS 引导和 stage2 提供初始机器状态。进入内核后，`val/mmu_core
 
 ## 构建
 
-先按其 README 构建支持 `--native-entry` 的 [Wave Stage 0 编译器](https://github.com/Rogue-Intelligence-INC/wave-stage0#构建)（当前种子源码的全局/局部/函数等表为动态增长，无写死上限）。如编译器不在默认的相邻仓库，可给 `build.ps1` 传入 `-WaveCompiler`。在本目录运行：
-
-```
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\check.ps1
-```
-
-也可以手工编译；完整步骤以 `build.ps1` 为准：
-
-```
-mkdir out
-..\..\wave-stage0\wave0.exe val/val.wave -o out/val.wave
-..\..\wave-stage0\wave0.exe gates/hello.wave -o out/hello_run.wave
-..\..\wave-stage0\wave0.exe wavec.wave -o out/wavec_bare.wave
-foreach ($module in @("gpu_cpu", "gpu_transport", "ksvc_abi", "mmu_core", "cpu_core", "smp_core", "irq_core", "ata_core", "ps2_core", "blk_core")) {
-    ..\..\wave-stage0\wave0.exe "val/$module.wave" --static --native-entry $module -o "out/$module.wave"
-    $bytes = [IO.File]::ReadAllBytes((Resolve-Path "out/$module.wave"))
-    ".byte 0x$([BitConverter]::ToString($bytes).Replace('-', ',0x'))" |
-        Set-Content -Encoding ascii "out/$module.inc"
-}
-```
+在 Windows 上准备 PowerShell、WSL x86-64、Zig 和相邻的 [wave-stage0](https://github.com/Rogue-Intelligence-INC/wave-stage0)。编译器目录需同时包含 `wave0.exe` 和 `system/` 下的 `machine.wave`、`x86.wave`、`elf_object.wave`。可用 `-WaveCompiler` 指定另一份配套编译器。WSL 需要能在项目目录执行生成的 ELF。QEMU 只在启动或验收时使用。
 
 宿主运行：
 
@@ -90,17 +81,10 @@ foreach ($module in @("gpu_cpu", "gpu_transport", "ksvc_abi", "mmu_core", "cpu_c
 wsl -e sh -c 'cd /mnt/host/c/Users/jouly/Ai/rogue-products/Valhalla/val-os && ../../wave-stage0/wave out/val.wave'
 ```
 
-裸机镜像：
+裸机镜像由 [build.ps1](build.ps1) 调用相邻 wave-stage0 的原生编译器生成。Wave 直接生成 `boot.bin`、`stage2.bin` 和 `valkern.bin`，同时输出 `out/valkern.map` 符号表和可重定位的 `out/valkern.o`。宿主工具 `mkimg.exe` 负责组装磁盘镜像。具体边界见 [纯 Wave 运行时](docs/PURE_WAVE.md)。
 
-```
-zig cc -target x86_64-freestanding-none -nostdlib -static -no-pie "-Wl,-T,bare/boot.ld" -o out/boot.elf bare/boot.S
-zig objcopy -O binary out/boot.elf out/boot.bin
-zig cc -target x86_64-freestanding-none -nostdlib -static -no-pie "-Wl,-T,bare/stage2.ld" -o out/stage2.elf bare/stage2.S
-zig objcopy -O binary out/stage2.elf out/stage2.bin
-zig cc -target x86_64-freestanding-none -ffreestanding -fno-stack-protector -fno-builtin -fno-sanitize=undefined -fno-pic -mno-red-zone -mgeneral-regs-only -nostdlib -static -no-pie "-Wl,-T,bare/kernel.ld" -o out/valkern.elf bare/start.S bare/irq.S bare/smp_tramp.S bare/ap_asm.S bare/proc_asm.S bare/sys_asm.S bare/wave_native.S bare/kernel.c
-zig objcopy -O binary out/valkern.elf out/valkern.bin
-zig cc -std=c11 -O2 -o out/mkimg.exe bare/mkimg.c
-out/mkimg.exe out/boot.bin out/stage2.bin out/valkern.bin out/val.wave out/valos.img
+```powershell
+.\build.ps1
 qemu-system-x86_64 -drive file=out/valos.img,format=raw,if=ide -boot c -m 128 -vga std -serial stdio -netdev user,id=n0 -device e1000,netdev=n0 -device qemu-xhci -device usb-kbd -device usb-mouse
 ```
 
@@ -112,7 +96,7 @@ qemu-system-x86_64 -drive file=out/valos.img,format=raw,if=ide -boot c -m 128 -v
 
 ## Wave 程序的 GPU 计算
 
-系统服务和普通 Wave 程序使用同一组原生 GPU 算子，包括已有的 `gpu.rule`。Fate 在 `val/psvc.wave` 中生成设备选择和分块参数，`val/gpu_cpu.wave` 实现 CPU 回退、规则组合和数值运算。`val/gpu_transport.wave` 处理设备探测、串口收发和故障状态，沿用现有 `wave_gpud` 的二进制协议。静态 Wave 函数通过 `bare/wave_native.S` 与机器调用约定衔接。
+系统服务和普通 Wave 程序使用同一组原生 GPU 算子，包括已有的 `gpu.rule`。Fate 在 `val/psvc.wave` 中生成设备选择和分块参数，`val/gpu_cpu.wave` 实现 CPU 回退、规则组合和数值运算。`val/gpu_transport.wave` 处理设备探测、串口收发和故障状态，沿用现有 `wave_gpud` 的二进制协议。静态 Wave 函数通过 `bare/wave_native.wave` 与机器调用约定衔接。
 
 普通程序用更新后的 Stage 0 编译器生成 Wave 二进制，放入 Val-OS 卷后用 `run /program.wave` 执行。默认走 CPU。程序可用 `gpu on` 允许 Fate 把达到批量粒度的向量运算提交给 GPU。小批量、设备不可用和通信中断时自动回退到 CPU。下例用点积计算一组样本的信号能量。
 

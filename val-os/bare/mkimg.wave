@@ -1,0 +1,274 @@
+# BIOS image, SVCP and VALVOL02. Host program. Build the directory before
+# opening the output so a missing file cannot truncate a working image.
+buf sector 512
+buf directory 512
+buf nodes 16896
+buf contents 65536
+buf zeros 65536
+buf sizes 512
+buf paths 512
+buf in_boot 256
+buf in_stage 256
+buf in_kernel 256
+buf in_wave 256
+buf output_path 256
+image_fd = 0
+node_count = 0
+heap_lba = 0
+data_start = 0
+volume_sectors = 66049
+file_count = 0
+
+fn stop code_id {
+    out code_id
+    syscall.exit(1)
+}
+fn argument idx dest {
+    n = arglen(idx)
+    when n >= 255 { stop(10) }
+    i = 0
+    loop {
+        when i == n { break }
+        poke(dest + i, argbyte(idx, i))
+        i = i + 1
+    }
+    poke(dest + n, 0)
+}
+fn blocks n -> (n + 511) / 512
+fn open_input path {
+    fd = syscall.open(path, 0, 0)
+    when fd < 0 { stop(11) }
+    -> fd
+}
+fn write_all base count {
+    loop {
+        ? count == 0 -> 0
+        amount = syscall.write(image_fd, base, count)
+        when amount <= 0 { stop(12) }
+        count = count - amount
+        base = base + amount
+    }
+}
+fn padding count {
+    when count < 0 { stop(13) }
+    loop {
+        ? count == 0 -> 0
+        n = count
+        when n > 65536 { n = 65536 }
+        write_all(zeros, n)
+        count = count - n
+    }
+}
+fn measure path {
+    fd = open_input(path)
+    total = 0
+    loop {
+        n = syscall.read(fd, contents, 65536)
+        when n < 0 { stop(14) }
+        when n == 0 { break }
+        total = total + n
+    }
+    syscall.close(fd)
+    -> total
+}
+fn copy_input path skip size target {
+    fd = open_input(path)
+    when skip > 0 {
+        when syscall.read(fd, contents, skip) != skip { stop(15) }
+    }
+    left = size
+    loop {
+        when left == 0 { break }
+        n = left
+        when n > 65536 { n = 65536 }
+        n = syscall.read(fd, contents, n)
+        when n <= 0 { stop(16) }
+        write_all(contents, n)
+        left = left - n
+    }
+    when syscall.read(fd, contents, 1) != 0 { stop(17) }
+    syscall.close(fd)
+    padding(target - size)
+}
+fn prefix_of path n {
+    fd = open_input(path)
+    when syscall.read(fd, sector, n) != n { stop(18) }
+    syscall.close(fd)
+}
+fn literal_copy dst text start {
+    i = start
+    loop {
+        ? i == len(text) -> 0
+        poke(dst + i - start, text[i])
+        i = i + 1
+    }
+}
+fn remember path n allocated {
+    when file_count >= 64 { stop(19) }
+    poke32(sizes + file_count * 8, n)
+    poke32(sizes + file_count * 8 + 4, allocated)
+    poke64(paths + file_count * 8, path)
+    file_count = file_count + 1
+}
+fn service path {
+    n = measure(path)
+    rec = directory + 16 + file_count * 16
+    poke32(rec, file_count + 1)
+    poke32(rec + 4, data_start)
+    poke32(rec + 8, n)
+    data_start = data_start + blocks(n)
+    remember(path, n, blocks(n))
+}
+fn node path kind mode {
+    when node_count >= 64 || len(path) >= 128 { stop(20) }
+    ptr = nodes + 512 + node_count * 256
+    node_count = node_count + 1
+    poke32(ptr, 1)
+    poke32(ptr + 4, node_count)
+    poke32(ptr + 8, 1)
+    poke32(ptr + 12, kind)
+    poke32(ptr + 20, mode)
+    poke32(ptr + 24, 1)
+    poke32(ptr + 32, 2)
+    poke32(ptr + 44, 1)
+    i = 0
+    first = 0
+    loop {
+        when i == len(path) { break }
+        when path[i] == 47 && i + 1 < len(path) { first = i + 1 }
+        i = i + 1
+    }
+    when i - first >= 64 { stop(21) }
+    literal_copy(ptr + 64, path, first)
+    literal_copy(ptr + 128, path, 0)
+    -> ptr
+}
+fn seed source dest mode {
+    n = measure(source)
+    # Original VALVOL02 seed file limit. The independent SVCP pack is always complete.
+    when n > 262144 {
+        out "Oversize seed omitted, bytes "
+        out n
+        -> 0
+    }
+    ptr = node(dest, 1, mode)
+    allocated = (n + 4095) / 4096 * 8
+    when allocated == 0 { allocated = 8 }
+    poke32(ptr + 28, n)
+    poke32(ptr + 52, heap_lba)
+    poke32(ptr + 56, allocated)
+    heap_lba = heap_lba + allocated
+    when heap_lba > data_start + volume_sectors { stop(22) }
+    remember(source, n, allocated)
+}
+fn write_files i end_index {
+    loop {
+        ? i == end_index -> 0
+        n = peek32(sizes + i * 8)
+        sectors = peek32(sizes + i * 8 + 4)
+        copy_input(peek64(paths + i * 8), 0, n, sectors * 512)
+        i = i + 1
+    }
+}
+when argc() != 6 { stop(1) }
+argument(1, in_boot)
+argument(2, in_stage)
+argument(3, in_kernel)
+argument(4, in_wave)
+argument(5, output_path)
+when measure(in_boot) != 512 { stop(2) }
+prefix_of(in_boot, 512)
+when sector[510] != 85 || sector[511] != 170 { stop(3) }
+stage_n = measure(in_stage)
+kernel_n = measure(in_kernel)
+payload_n = measure(in_wave) - 16
+when stage_n < 64 || blocks(stage_n) > 255 || kernel_n <= 0 || payload_n <= 0 { stop(4) }
+prefix_of(in_stage, 64)
+when peek64(sector) != 0x31455241424c4156 { stop(5) }
+prefix_of(in_wave, 16)
+when peek32(sector) != 0x45564157 { stop(6) }
+entry = sector[6] + sector[7] * 256 - 16
+when entry < 0 || entry >= payload_n { stop(7) }
+kernel_lba = 1 + blocks(stage_n)
+wave_lba = kernel_lba + blocks(kernel_n)
+pack_lba = wave_lba + blocks(payload_n)
+when pack_lba < 2880 { pack_lba = 2880 }
+data_start = pack_lba + 1
+literal_copy(directory, "SVCP", 0)
+service("out/vfs.wave")
+service("out/ksvc.wave")
+service("out/nsvc.wave")
+service("out/psvc.wave")
+services = file_count
+poke32(directory + 8, services)
+heap_lba = data_start + 33
+literal_copy(nodes, "VALVOL02", 0)
+poke32(nodes + 8, 2)
+poke32(nodes + 12, 64)
+poke32(nodes + 16, 256)
+poke32(nodes + 416, 64)
+node("/", 2, 493)
+node("/out", 2, 493)
+node("/gates", 2, 493)
+node("/tools", 2, 493)
+seed("out/hello_run.wave", "/hello.wave", 420)
+seed("out/spin_run.wave", "/spin.wave", 420)
+seed("out/wavec_bare.wave", "/wavec.wave", 420)
+seed("out/ksvc.wave", "/ksvc.wave", 420)
+seed("out/vfs.wave", "/vfs.wave", 420)
+seed("gates/hello.wave", "/gates/hello.wave", 420)
+seed("gates/rule.wave", "/gates/rule.wave", 420)
+seed("gates/spin.wave", "/gates/spin.wave", 420)
+seed("gates/www.txt", "/www.txt", 420)
+seed("gates/netid.wave", "/gates/netid.wave", 420)
+seed("gates/span.txt", "/gates/span.txt", 420)
+seed("out/touch.wave", "/tools/touch.wave", 493)
+seed("out/head.wave", "/tools/head.wave", 493)
+seed("out/tail.wave", "/tools/tail.wave", 493)
+seed("out/wc.wave", "/tools/wc.wave", 493)
+seed("out/grep.wave", "/tools/grep.wave", 493)
+seed("out/find.wave", "/tools/find.wave", 493)
+seed("out/date.wave", "/tools/date.wave", 493)
+seed("out/sleep.wave", "/tools/sleep.wave", 493)
+seed("out/df.wave", "/tools/df.wave", 493)
+seed("out/du.wave", "/tools/du.wave", 493)
+seed("out/sort.wave", "/tools/sort.wave", 493)
+seed("out/uniq.wave", "/tools/uniq.wave", 493)
+seed("out/cut.wave", "/tools/cut.wave", 493)
+seed("out/tr.wave", "/tools/tr.wave", 493)
+seed("out/tee.wave", "/tools/tee.wave", 493)
+seed("out/more.wave", "/tools/more.wave", 493)
+seed("out/diff.wave", "/tools/diff.wave", 493)
+seed("out/basename.wave", "/tools/basename.wave", 493)
+seed("out/dirname.wave", "/tools/dirname.wave", 493)
+seed("out/hexdump.wave", "/tools/hexdump.wave", 493)
+poke32(nodes + 20, heap_lba)
+poke32(nodes + 24, node_count + 1)
+image_fd = syscall.open(output_path, 577, 420)
+when image_fd < 0 { stop(23) }
+prefix_of(in_boot, 512)
+sector[496] = blocks(stage_n)
+write_all(sector, 512)
+prefix_of(in_stage, 64)
+poke32(sector + 8, blocks(stage_n))
+poke32(sector + 12, kernel_lba)
+poke32(sector + 16, blocks(kernel_n))
+poke32(sector + 20, kernel_n)
+poke32(sector + 24, wave_lba)
+poke32(sector + 28, blocks(payload_n))
+poke32(sector + 32, payload_n)
+poke32(sector + 44, entry)
+poke32(sector + 48, data_start)
+poke32(sector + 52, volume_sectors)
+poke32(sector + 56, pack_lba)
+write_all(sector, 64)
+copy_input(in_stage, 64, stage_n - 64, blocks(stage_n) * 512 - 64)
+copy_input(in_kernel, 0, kernel_n, blocks(kernel_n) * 512)
+copy_input(in_wave, 16, payload_n, (pack_lba - wave_lba) * 512)
+write_all(directory, 512)
+write_files(0, services)
+write_all(nodes, 16896)
+write_files(services, file_count)
+padding((data_start + volume_sectors - heap_lba) * 512)
+syscall.close(image_fd)
+syscall.exit(0)

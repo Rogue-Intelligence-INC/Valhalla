@@ -1,0 +1,19 @@
+fn write_start {
+    mode(64)
+
+    mark("_start")
+    locate(rdi, pc, 0, "__bss_start")
+    locate(rcx, pc, 0, "__bss_end")
+    subtract_reg(64, rcx, rdi)
+    xor_reg(32, rax, rax)
+    clear_bytes()
+    invoke("boot_main")
+
+    mark("start_local_1")
+    halt()
+    jump_to("start_local_1")
+
+    mark("boot_jump")
+    transfer(64, rsp, rdi)
+    jump_reg(rsi)
+}

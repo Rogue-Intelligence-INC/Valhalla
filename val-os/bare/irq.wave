@@ -1,0 +1,79 @@
+fn interrupt_entry key vector has_error {
+    mark(key)
+    when has_error == 0 { push_value(0) }
+    push_value(vector)
+    jump_to("irq_common")
+}
+
+fn write_irq {
+    mode(64)
+    interrupt_entry("isr0", 0, 0)
+    interrupt_entry("isr1", 1, 0)
+    interrupt_entry("isr2", 2, 0)
+    interrupt_entry("isr3", 3, 0)
+    interrupt_entry("isr4", 4, 0)
+    interrupt_entry("isr5", 5, 0)
+    interrupt_entry("isr6", 6, 0)
+    interrupt_entry("isr7", 7, 0)
+    interrupt_entry("isr8", 8, 1)
+    interrupt_entry("isr9", 9, 0)
+    interrupt_entry("isr10", 10, 1)
+    interrupt_entry("isr11", 11, 1)
+    interrupt_entry("isr12", 12, 1)
+    interrupt_entry("isr13", 13, 1)
+    interrupt_entry("isr14", 14, 1)
+    interrupt_entry("isr15", 15, 0)
+    interrupt_entry("isr16", 16, 0)
+    interrupt_entry("isr17", 17, 1)
+    interrupt_entry("isr18", 18, 0)
+    interrupt_entry("isr19", 19, 0)
+    interrupt_entry("isr20", 20, 0)
+    interrupt_entry("isr21", 21, 0)
+    interrupt_entry("isr22", 22, 0)
+    interrupt_entry("isr23", 23, 0)
+    interrupt_entry("isr24", 24, 0)
+    interrupt_entry("isr25", 25, 0)
+    interrupt_entry("isr26", 26, 0)
+    interrupt_entry("isr27", 27, 0)
+    interrupt_entry("isr28", 28, 0)
+    interrupt_entry("isr29", 29, 0)
+    interrupt_entry("isr30", 30, 1)
+    interrupt_entry("isr31", 31, 0)
+    interrupt_entry("isr32", 32, 0)
+    interrupt_entry("isr33", 33, 0)
+    interrupt_entry("isr34", 34, 0)
+    interrupt_entry("isr35", 35, 0)
+    interrupt_entry("isr36", 36, 0)
+    interrupt_entry("isr37", 37, 0)
+    interrupt_entry("isr38", 38, 0)
+    interrupt_entry("isr39", 39, 0)
+    interrupt_entry("isr40", 40, 0)
+    interrupt_entry("isr41", 41, 0)
+    interrupt_entry("isr42", 42, 0)
+    interrupt_entry("isr43", 43, 0)
+    interrupt_entry("isr44", 44, 0)
+    interrupt_entry("isr45", 45, 0)
+    interrupt_entry("isr46", 46, 0)
+    interrupt_entry("isr47", 47, 0)
+    interrupt_entry("isr48", 48, 0)
+    interrupt_entry("isr49", 49, 0)
+
+    mark("irq_common")
+    i = 0
+    loop {
+        when i == 16 { break }
+        when frame_reg(i) != rsp { preserve(frame_reg(i)) }
+        i = i + 1
+    }
+    fetch(64, rdi, rsp, 120, 0)
+    fetch(64, rsi, rsp, 128, 0)
+    transfer(64, rdx, rsp)
+    invoke("irq_dispatch")
+    loop {
+        when i == 0 { break }
+        i = i - 1
+        when frame_reg(i) != rsp { restore(frame_reg(i)) }
+    }
+    increment_by(64, rsp, 16)
+    interrupt_return()
+}

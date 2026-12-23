@@ -1,0 +1,83 @@
+# Register order shared by syscall frames, interrupts and AP GS storage.
+fn frame_reg index {
+    ? index == 1 -> rbx
+    ? index == 2 -> rcx
+    ? index == 3 -> rdx
+    ? index == 4 -> rsi
+    ? index == 5 -> rdi
+    ? index == 6 -> rbp
+    ? index == 7 -> rsp
+    -> index
+}
+fn save_sys_frame frame_key {
+    i = 0
+    loop {
+        ? i == 16 -> 0
+        reg = frame_reg(i)
+        when reg == rsp { emit_store_frame_rsp(frame_key, i * 8) }
+        otherwise {
+            when reg == r10 { emit_store_frame_r10(frame_key, i * 8) }
+            otherwise { emit_store_frame(frame_key, i * 8, reg) }
+        }
+        i = i + 1
+    }
+}
+
+fn emit_load_frame arg_base arg_off arg_dst {
+    preserve(r11)
+    preserve(r10)
+    fetch(64, r10, pc, 0, arg_base)
+    fetch(64, r11, r10, arg_off, 0)
+    preserve(r11)
+    fetch(64, r10, rsp, 8, 0)
+    fetch(64, r11, rsp, 16, 0)
+    fetch(64, arg_dst, rsp, 0, 0)
+    increment_by(64, rsp, 24)
+}
+
+fn emit_load_frame_rsp arg_base arg_off {
+    preserve(r11)
+    preserve(r10)
+    fetch(64, r10, pc, 0, arg_base)
+    fetch(64, r11, r10, arg_off, 0)
+    preserve(r11)
+    fetch(64, r10, rsp, 8, 0)
+    fetch(64, r11, rsp, 16, 0)
+    fetch(64, rsp, rsp, 0, 0)
+}
+
+fn emit_store_frame arg_base arg_off arg_src {
+    preserve(r11)
+    preserve(r10)
+    fetch(64, r10, pc, 0, arg_base)
+    transfer(64, r11, arg_src)
+    save_to(64, r11, r10, arg_off, 0)
+    restore(r10)
+    restore(r11)
+}
+
+fn emit_store_frame_r10 arg_base arg_off {
+    preserve(r11)
+    preserve(r10)
+    fetch(64, r10, pc, 0, arg_base)
+    fetch(64, r11, rsp, 0, 0)
+    save_to(64, r11, r10, arg_off, 0)
+    restore(r10)
+    restore(r11)
+}
+
+fn emit_store_frame_rsp arg_base arg_off {
+    preserve(r11)
+    preserve(r10)
+    transfer(64, r11, rsp)
+    increment_by(64, r11, 16)
+    fetch(64, r10, pc, 0, arg_base)
+    save_to(64, r11, r10, arg_off, 0)
+    restore(r10)
+    restore(r11)
+}
+
+fn emit_push_frame arg_base arg_off {
+    emit_load_frame(arg_base, arg_off, r11)
+    preserve(r11)
+}
