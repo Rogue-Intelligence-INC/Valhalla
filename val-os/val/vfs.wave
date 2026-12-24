@@ -760,8 +760,36 @@ fn vfs_jcopy src n {
     -> n
 }
 
+# ── 预写日志：分阶段提交 + 完整性（通用形式的另一实例）────────────
+# 写集 ≺：头(magic/state=1/off/n/sum) ≺ 载荷扇区 ≺ 清 state
+# 提交点 C = 清 state（单点写）；崩溃后由 vfs_journal_replay 补完或弃置。
+# 三项性质彼此独立，分别由不同机制承担：
+#   原子性   提交点之前失败 ⇒ 载荷不生效（清 state 前重放会重写同一载荷）
+#   幂等性   重放写回同一段字节，重复执行结果不变（与内容是否正确无关）
+#   完整性   +20 的 Adler 式校验和覆盖 off/n 与载荷；不匹配则弃置不写回
+# 范围       off+n 必须在卷容量内，越界一律拒绝（不截断）
+# 失败传播   头写、载荷写、回读、清标志四处返回值全部上抛，不伪装成功
+# ──────────────────────────────────────────────────────────────
+# Integrity sum over the staged journal payload (Adler-style, 32 bits).
+# Covers exactly n bytes of vfs_j so a torn data sector cannot pass replay.
+fn vfs_jsum n {
+    a = 0
+    b = 0
+    i = 0
+    loop {
+        ? i >= n -> a + b * 65536
+        c = peek(vfs_j + i)
+        a = (a + c * (i + 1)) % 65521
+        b = (b + c * (i + 3)) % 65521
+        i = i + 1
+    }
+    -> a + b * 65536
+}
+
 fn vfs_journal_commit off n src {
     when vfs_jbase == 0 { vfs_jsetup() }
+    # The staging buffer holds one sector; anything larger can never be replayed.
+    ? n <= 0 || n > 512 -> 0 - 1
     i = 0
     loop {
         when i >= 512 { break }
@@ -772,16 +800,18 @@ fn vfs_journal_commit off n src {
     poke(vfs_sec + 1, 82)
     poke(vfs_sec + 2, 78)
     poke(vfs_sec + 3, 76)
+    # Stage the payload first so the header can carry its integrity sum.
+    when src != vfs_j { vfs_jcopy(src, n) }
     vfs_su32(8, 1)
     vfs_su32(12, off)
     vfs_su32(16, n)
-    vfs_sec_wr(vfs_jbase, vfs_sec)
-    when src != vfs_j { vfs_jcopy(src, n) }
-    vfs_sec_wr(vfs_jbase + 1, vfs_j)
+    vfs_su32(20, vfs_jsum(n))
+    ? vfs_sec_wr(vfs_jbase, vfs_sec) != 0 -> 0 - 1
+    ? vfs_sec_wr(vfs_jbase + 1, vfs_j) != 0 -> 0 - 1
     vfs_vol_wr(off, n, vfs_j)
     ? vfs_sec_rd(vfs_jbase, vfs_sec) != 0 -> 0 - 1
     vfs_su32(8, 0)
-    vfs_sec_wr(vfs_jbase, vfs_sec)
+    ? vfs_sec_wr(vfs_jbase, vfs_sec) != 0 -> 0 - 1
     -> 0
 }
 
@@ -794,7 +824,18 @@ fn vfs_journal_replay {
     n = vfs_sget(16)
     ? n <= 0 -> 0
     when n > 512 { n = 512 }
+    # Reject an out-of-range payload before touching the volume. The capacity
+    # query describes the main volume; the aux mount has its own geometry.
+    when vfs_mnt_io == 0 {
+        when off + n > (syscall.hw(47, 0, 0) - 8) * 512 { -> 0 }
+    }
     ? vfs_sec_rd(vfs_jbase + 1, vfs_j) != 0 -> 0
+    # Torn or corrupted payload: abandon the transaction, never write it back.
+    when vfs_jsum(n) != vfs_sget(20) {
+        vfs_su32(8, 2)
+        vfs_sec_wr(vfs_jbase, vfs_sec)
+        -> 0
+    }
     vfs_vol_wr(off, n, vfs_j)
     ? vfs_sec_rd(vfs_jbase, vfs_sec) != 0 -> 0
     vfs_su32(8, 0)
@@ -1189,30 +1230,6 @@ fn vfs_stat path {
     -> 0
 }
 
-fn vfs_has hay needle {
-    hit = 0
-    i = 0
-    loop {
-        when hit { break }
-        when peek(hay + i) == 0 { break }
-        j = 0
-        same = 1
-        loop {
-            when peek(needle + j) == 0 { break }
-            when peek(hay + i + j) != peek(needle + j) {
-                same = 0
-                break
-            }
-            j = j + 1
-        }
-        when same {
-            when peek(needle) != 0 { hit = 1 }
-        }
-        i = i + 1
-    }
-    -> hit
-}
-
 fn vfs_seen {
     hit = 0
     when vfs_user == 0 { hit = 1 }
@@ -1220,61 +1237,6 @@ fn vfs_seen {
     perm = vfs_u32(20)
     when (perm / 4) - (perm / 8) * 2 != 0 { hit = 1 }
     -> hit
-}
-
-fn vfs_suffix {
-    n = 0
-    loop {
-        when peek(vfs_path + n) == 0 { break }
-        n = n + 1
-    }
-    m = 0
-    loop {
-        when peek(vfs_tmp + m) == 0 { break }
-        m = m + 1
-    }
-    hit = 0
-    when m > 0 {
-        when m <= n {
-            hit = 1
-            i = 0
-            loop {
-                when i >= m { break }
-                when peek(vfs_path + n - m + i) != peek(vfs_tmp + i) { hit = 0 }
-                i = i + 1
-            }
-        }
-    }
-    -> hit
-}
-
-fn vfs_base_hit {
-    n = 0
-    last = 0
-    loop {
-        when peek(vfs_path + n) == 0 { break }
-        when peek(vfs_path + n) == 47 { last = n + 1 }
-        n = n + 1
-    }
-    -> vfs_eq(vfs_path + last, vfs_tmp)
-}
-
-fn vfs_match {
-    hit = 0
-    when peek(vfs_tmp) == 46 { hit = vfs_suffix() }
-    otherwise { hit = vfs_has(vfs_path, vfs_tmp) }
-    -> hit
-}
-
-fn vfs_score {
-    score = vfs_u32(40) + vfs_u32(44) * 4 + vfs_u32(48)
-    when vfs_base_hit() { score = score + 1000 }
-    pool = vfs_u32(32)
-    when pool == 0 { score = score + fate.i() / 10 }
-    when pool == 1 { score = score + fate.e() / 10 }
-    when pool == 2 { score = score + fate.r() / 10 }
-    when pool == 3 { score = score + (fate.i() + fate.e()) / 20 }
-    -> score
 }
 
 fn vfs_put_dent off cap {
@@ -1304,40 +1266,152 @@ fn vfs_put_dent off cap {
     -> off + reclen
 }
 
+fn vfs_qslash q {
+    hit = 0
+    i = 0
+    loop {
+        c = peek(q + i)
+        when c == 0 { break }
+        when c == 47 { hit = 1 }
+        i = i + 1
+    }
+    -> hit
+}
+# 子串关系：确定性的集合判据，不是相似度。
+fn vfs_has hay needle {
+    hn = 0
+    loop {
+        when peek(needle + hn) == 0 { break }
+        hn = hn + 1
+    }
+    ? hn == 0 -> 0
+    hit = 0
+    i = 0
+    loop {
+        when hit { break }
+        when peek(hay + i) == 0 { break }
+        j = 0
+        same = 1
+        loop {
+            when j >= hn { break }
+            when peek(hay + i + j) != peek(needle + j) {
+                same = 0
+                break
+            }
+            j = j + 1
+        }
+        when same { hit = 1 }
+        i = i + 1
+    }
+    -> hit
+}
+fn vfs_base_is needle {
+    n = 0
+    last = 0
+    loop {
+        when peek(vfs_path + n) == 0 { break }
+        when peek(vfs_path + n) == 47 { last = n + 1 }
+        n = n + 1
+    }
+    -> vfs_eq(vfs_path + last, needle)
+}
+# 基名后缀：保留 ".wave" 这类扩展名查询能力。
+fn vfs_base_tail needle {
+    n = 0
+    last = 0
+    loop {
+        when peek(vfs_path + n) == 0 { break }
+        when peek(vfs_path + n) == 47 { last = n + 1 }
+        n = n + 1
+    }
+    m = 0
+    loop {
+        when peek(needle + m) == 0 { break }
+        m = m + 1
+    }
+    hit = 0
+    when m > 0 {
+        when m <= n - last {
+            hit = 1
+            i = 0
+            loop {
+                when i >= m { break }
+                when peek(vfs_path + n - m + i) != peek(needle + i) { hit = 0 }
+                i = i + 1
+            }
+        }
+    }
+    -> hit
+}
+# 匹配关系本身是硬的：0 精确 / 1 基名后缀 / 2 子串 / −1 不匹配。
+# pathq != 0 表示请求含 '/'，只接受精确路径，避免路径查询返回别的实体。
+fn vfs_class pathq {
+    when pathq != 0 {
+        ? vfs_eq(vfs_path, vfs_par) -> 0
+        -> 0 - 1
+    }
+    when peek(vfs_tmp) == 46 {
+        ? vfs_base_tail(vfs_tmp) -> 1
+        -> 0 - 1
+    }
+    ? vfs_base_is(vfs_tmp) -> 0
+    ? vfs_has(vfs_path, vfs_tmp) -> 2
+    -> 0 - 1
+}
+# ── 有界有序选择（通用形式的一个实例）─────────────────────────
+# P = (D, I, K, F, W, R, T)
+#   D 资源域   节点表（按路径/基名检索）
+#   I 输入     查询串；容量 cap(+253976，上限 4096)
+#   K 约束     匹配为硬判据：路径相等 / 基名相等 / 基名后缀 / 路径子串
+#   F 算子     选择（有界 + 有序）
+#   W 输出     dent 记录序列（reclen/type/name）
+#   R 返回     字节数
+#   T 时序     每请求一次，不推进节拍
+# 序参数     静态序：匹配类别 ↑ → 权重 ↓ → 节点号 ↑
+# 权重角色   仅决定顺序，绝不参与候选集合的构成；先取序再按 cap 截断，
+#            因此容量有限时排序会决定实际返回集合。同状态可复现。
+# ──────────────────────────────────────────────────────────────
+# 排序权重：节点自身历史 + Fate 调度向量。只决定顺序，不改匹配。
+fn vfs_weight {
+    score = vfs_u32(40) + vfs_u32(48)
+    pool = vfs_u32(32)
+    when pool == 0 { score = score + fate.i() / 8 }
+    when pool == 1 { score = score + fate.e() / 8 }
+    when pool == 2 { score = score + fate.r() / 8 }
+    when pool == 3 { score = score + (fate.i() + fate.e()) / 16 }
+    ? score > 2000 -> 2000
+    -> score
+}
+# 键越小越先返回：匹配类别优先，其次权重高者，最后按节点号稳定排序。
+fn vfs_key cls idx {
+    w = vfs_weight()
+    -> cls * 67108864 + (2000 - w) * 65536 + idx
+}
+
 fn vfs_list path {
     vfs_copy(path, vfs_tmp, 192)
     ? peek(vfs_tmp) == 0 -> 0 - 1
     cap = peek64(253976)
-    when cap > 4096 { cap = 4096 }
-    off = 0
-    when peek(vfs_tmp) != 46 {
-        vfs_route(vfs_tmp, vfs_path)
-        hit = 0 - 1
-        i = 0
-        loop {
-            when i >= vfs_nodes { break }
-            vfs_load_ct(i)
-            when vfs_live() {
-                when vfs_seen() {
-                    when vfs_eq(vfs_ct + 128, vfs_path) { hit = i }
-                }
-            }
-            i = i + 1
-        }
-        when hit >= 0 {
-            vfs_load_ct(hit)
-            vfs_copy(vfs_ct + 128, vfs_path, 128)
-            off = vfs_put_dent(0, cap)
-            vfs_copy(vfs_dents, 262144, off)
-            -> off
+    # 消费描述符 1：经 Tile 句柄取容量上限；句柄为 0 或 family 不符则回落 4096。
+    # 代数未加载（句柄为 0）时回落 4096；V2 已用"取消默认"证明此刻确为 0。
+    d = peek64(888832 + 1024)
+    capmax = 4096
+    when d != 0 {
+        when peek64(d + 16) == 0 {
+            capmax = peek64(d + 24)
+            when capmax == 0 { capmax = 4096 }
+            when capmax > 4096 { capmax = 4096 }
         }
     }
+    when cap > capmax { cap = capmax }
     fate.observe()
-    last_sc = 0
-    last_i = 0 - 1
+    pathq = vfs_qslash(vfs_tmp)
+    vfs_route(vfs_tmp, vfs_par)
+    off = 0
+    last = 0 - 1
     loop {
-        best_sc = 0 - 1
-        best_i = 0 - 1
+        best = 0 - 1
+        bestk = 0
         i = 0
         loop {
             when i >= vfs_nodes { break }
@@ -1345,26 +1419,13 @@ fn vfs_list path {
             when vfs_live() {
                 when vfs_seen() {
                     vfs_copy(vfs_ct + 128, vfs_path, 128)
-                    when vfs_match() {
-                        sc = vfs_score()
-                        take = 0
-                        when last_i < 0 { take = 1 }
-                        otherwise {
-                            when sc < last_sc { take = 1 }
-                            when sc == last_sc {
-                                when i > last_i { take = 1 }
-                            }
-                        }
-                        when take {
-                            when sc > best_sc {
-                                best_sc = sc
-                                best_i = i
-                            }
-                            when sc == best_sc {
-                                when best_i < 0 { best_i = i }
-                                otherwise {
-                                    when i < best_i { best_i = i }
-                                }
+                    cls = vfs_class(pathq)
+                    when cls >= 0 {
+                        k = vfs_key(cls, i)
+                        when k > last {
+                            when best < 0 || k < bestk {
+                                best = i
+                                bestk = k
                             }
                         }
                     }
@@ -1372,14 +1433,13 @@ fn vfs_list path {
             }
             i = i + 1
         }
-        when best_i < 0 { break }
-        vfs_load_ct(best_i)
+        when best < 0 { break }
+        last = bestk
+        vfs_load_ct(best)
         vfs_copy(vfs_ct + 128, vfs_path, 128)
         next = vfs_put_dent(off, cap)
         when next == off { break }
         off = next
-        last_sc = best_sc
-        last_i = best_i
     }
     vfs_copy(vfs_dents, 262144, off)
     -> off

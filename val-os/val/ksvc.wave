@@ -54,6 +54,15 @@ fn k_uid {
 }
 
 fn k_bits owner gid perm need {
+    # 消费描述符 4：经 Tile 句柄校验表示能力（权限位宽），不改准入判定。
+    # 句柄为 0 或 family 不符不改行为；位宽不在 1..16 视为表示无效，按拒绝处理。
+    d = peek64(888832 + 1024)
+    when d != 0 {
+        when peek64(d + 64) == 4 {
+            w = peek64(d + 72)
+            when w < 1 || w > 16 { -> 0 }
+        }
+    }
     uid = k_uid()
     bits = need
     ? uid == 0 -> 1
@@ -65,6 +74,19 @@ fn k_bits owner gid perm need {
     -> 0
 }
 
+# ── 包含式准入（通用形式在权限域的实例）─────────────────────────
+# P = (D, I, K, F, W, R, T)
+#   D 资源域   文件节点的 (owner, gid, perm)
+#   I 输入     uid、gid、请求位 need
+#   K 约束     need ⊆ perm（含 owner 特例），是集合包含关系，不是加权评分
+#   F 判定     准入（唯一正解：允许 / 拒绝），不产生候选序列
+#   W 输出     仅回复，无状态写（W 为空）
+#   R 返回     0 允许 / -1 拒绝
+#   T 时序     每请求一次
+# 性质       本关系使约束参与“是否成为候选”的判定，而非改变顺序；
+#            因此它与有界有序选择属于不同关系族，不可合并。
+# 默认       k_deny 兜底保证判定全函数（每条请求恰好一个回复）。
+# ──────────────────────────────────────────────────────────────
 fn k_can(path, need) ? k_uid() == 0 -> 1
 fn k_can(path, need) ? syscall.stat(path, k_stat) != 0 -> 0
 fn k_can(path, need) -> k_bits(peek32(k_stat + 28), peek32(k_stat + 32), peek32(k_stat + 24), need)

@@ -20,6 +20,16 @@ fn fa_put off value {
 fn fa_clamp v ? v > 1000 -> 1000
 fn fa_clamp v -> v
 
+# 方程参数由 Tile 页承载（资源归属 Tile），Fate 只读取用于求解。
+# 槽位：+256 标记  +264 坍塌增益阈值  +280 最小节拍  +288 频率上限
+# 描述符集：+296 标记，每项 16 字节 (family, p1)，见 tile_core 的登记。
+# 载入时校验 family；不符或未初始化则回落原硬编码常量。
+fn fr off dflt {
+    v = peek64(888832 + off)
+    ? v == 0 -> dflt
+    -> v
+}
+
 fn fa_dispatch state {
     op = fa(152)
     path = fa(40)
@@ -62,6 +72,16 @@ fn fa_dispatch state {
         best1 = fa(80)
         gpu_used = peek64(917600)
         i = fa(88)
+        # 载入描述符 0：经 Tile 页的句柄（+1024）取分配块，family 2 为阈值路径选择。
+        # 扁平内联展开，句柄为 0 或 family 不符则回落 700。
+        busy = 700
+        d = peek64(888832 + 1024)
+        when d != 0 {
+            when peek64(d) == 2 {
+                busy = peek64(d + 8)
+                when busy == 0 { busy = 700 }
+            }
+        }
         when fon == 0 { -> path }
         when collapsed != 0 { -> path }
         when ticks < 4 {
@@ -74,7 +94,7 @@ fn fa_dispatch state {
                 }
             }
             when gpu_used != 0 { path = 1 }
-            when i > 700 { path = 1 }
+            when i > busy { path = 1 }
         }
         fa_put(40, path)
         -> path
@@ -114,7 +134,7 @@ fn fa_dispatch state {
     i = fa(88)
     e = fa(96)
     r = fa(104)
-    when usage > 700 { e = fa_clamp(e + 100) }
+    when usage > fr(272, 700) { e = fa_clamp(e + 100) }
     when ticks > 1 { r = fa_clamp(r + 50) }
     when peek64(917600) != 0 { i = 1000 }
     otherwise {
@@ -128,14 +148,13 @@ fn fa_dispatch state {
     fa_put(88, i)
     fa_put(96, e)
     fa_put(104, r)
-    flimit = fa(112)
-    when flimit == 0 { flimit = 100 }
+    flimit = fr(288, 100)
     when fa(32) == 0 {
-        when ticks >= 4 {
+        when ticks >= fr(280, 4) {
             when fa(72) != 0 {
                 when fa(80) != 0 {
                     delta = gain - fa(160)
-                    when delta < 50 || usage > flimit * 10 {
+                    when delta < fr(264, 50) || usage > flimit * 10 {
                         fa_put(32, 1)
                         fa_put(24, 0)
                         path = fa(80)

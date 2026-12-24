@@ -352,5 +352,9 @@ fn hw_native ctx nr raw b c unused_f unused_g {
         -> bare.call(hn_ref(ctx, 50), op - 13, b, 0, 0)
     }
     ? op == 79 -> hn_idle(ctx)
+    when op == 216 {
+        ? b < 0 || b >= 9 -> 0 - 1
+        -> bare.call(hn_ref(ctx, 81), b)
+    }
     -> 0 - 1
 }

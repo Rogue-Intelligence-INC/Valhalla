@@ -34,7 +34,10 @@
 # +72 allocator, +88 free, +104 arena base,
 # +120 arena end, +136 fd ABI, +152 fd state, +168 process base,
 # +176 process stride, +184 process mem offset, +192 process mem bytes,
-# +216 reader/writer gate. All capacities are 64-bit runtime values.
+# +216 reader count, +224 retired proc blocks, +232 commit lock,
+# +240 retired FD nodes, +248 writer gate owner (cpu+1),
+# +264 per-reader view buckets, +272 bucket count,
+# +280..+312 Fate certificate counters. All capacities are 64-bit runtime values.
 # Proc record fields: pid0 ppid4 uid8 caps12 state16 pool20
 # code_phys24 mem_phys32 exit_status40 core48.
 
@@ -49,7 +52,7 @@ fn pr_put addr value {
 fn pr_table_entry state idx -> pr_at(state) + idx * 8
 fn pr_dyn_slot state idx -> pr_at(pr_table_entry(state, idx))
 fn pr_read state idx {
-    ? idx == 10 -> pr_at(pr_dyn_slot(state, idx))
+    ? idx == 10 -> pr_fd_current(state)
     ? idx < 16 && idx != 13 -> pr_section_addr(state, idx)
     ? idx == 88 || idx == 89 -> pr_section_addr(state, idx - 72)
     ? idx == 33 || idx == 34 || idx == 35 -> pr_at(pr_dyn_slot(state, idx))
@@ -67,9 +70,52 @@ fn pr_proccap state {
     ? block == 0 -> pr_at(state + 32)
     -> pr_at(block + 8)
 }
-fn pr_procmax state -> peek32(pr_read(state, 21) - 0x600000)
+fn pr_procmax state -> pr_proccap(state)
+fn pr_cpu state -> bare.call(pr_read(state, 107))
+fn pr_bucket_count state -> peek32(state + 272 - 0x600000)
+fn pr_view_node state cpu create {
+    cap = pr_bucket_count(state)
+    ? cap <= 0 || cpu < 0 -> 0
+    bucket = pr_at(state + 264) + (cpu % cap) * 8
+    node = pr_at(bucket)
+    steps = 0
+    loop {
+        when node == 0 { break }
+        when peek32(node - 0x600000) == cpu { -> node }
+        node = pr_at(node + 32)
+        steps = steps + 1
+        when steps > 64 { -> 0 }
+    }
+    ? create == 0 -> 0
+    fresh = bare.call(pr_at(state + 72), 40, 8)
+    ? fresh == 0 -> 0
+    poke32(fresh - 0x600000, cpu)
+    poke64(fresh + 32 - 0x600000, pr_at(bucket))
+    poke64(bucket - 0x600000, fresh)
+    poke32(state + 312 - 0x600000, peek32(state + 312 - 0x600000) + 1)
+    -> fresh
+}
+fn pr_view_active state {
+    v = pr_view_node(state, pr_cpu(state), 0)
+    ? v == 0 -> 0
+    ? peek32(v + 4 - 0x600000) == 0 -> 0
+    -> v
+}
 fn pr_block state {
+    v = pr_view_active(state)
+    when v != 0 {
+        bound = pr_at(v + 16)
+        ? bound != 0 -> bound
+    }
     -> pr_at(state + 48)
+}
+fn pr_fd_current state {
+    v = pr_view_active(state)
+    when v != 0 {
+        bound = pr_at(v + 24)
+        ? bound != 0 -> bound
+    }
+    -> pr_at(pr_dyn_slot(state, 10))
 }
 fn pr_proc state slot -> pr_read(state, 0) + slot * pr_pstride(state)
 fn pr_f32 state slot off -> peek32(pr_proc(state, slot) + off - 0x600000)
@@ -163,57 +209,153 @@ fn pr_allocation_bytes state pcap fdcap {
     bytes = bytes + pr_pathmax(state) * 2
     -> bytes
 }
-# Fate lifecycle (original design, pure Wave).
-# block states: Published | Retired | Reclaimable
-# ReadView signal (serialized epoch): readers count gates reclamation.
-# invariant: live(b) := (b == published) || (readers > 0)
-#            reclaimable(b) := retired(b) && readers == 0
-# writer: publish+retire under wlock -> reap when quiescent.
-# reader: enter/leave bracket every exported proc_* op (except init 20).
-# IRQ masked around wlock to avoid same-core IRQ deadlock.
-# NOTE: per-op generation snapshot (ReadView consistency) needs per-CPU view slots;
-# current global epoch guarantees no-UAF/reclaim safety.
+# Fate lifecycle (pure Wave): serialized signal + closed state machine.
+# Identity: CpuId = APIC identity; View = Option<(block, fd, gen, depth)>.
+# Signal: readers, wlock, published_gen, retired sets.
+# Reader: pr_enter binds this CPU's view on 0->1 (depth nesting reuses it);
+#         pr_leave clears on 1->0. All pr_read/pr_block/pr_fd_current reads
+#         resolve from the bound view, so one op sees one generation.
+# Writer: under wlock, publish new block/FD + retire old, then explicitly
+#         pr_view_switch the writer's own view to the published generation.
+#         Other readers stay bound to their old generation until they leave.
+# Reclaim: live(g) := (g == published) || (readers > 0);
+#          reclaimable(g) := retired(g) && readers == 0 (quiescent reap).
+# 0 is typed None: never published, never a valid bound view or arena address.
+# View node (40 bytes): +0 cpu(u32), +4 depth(u32), +8 gen(u32), +16 block,
+# +24 fd, +32 next. The hash bucket chain is never freed while the OS lives.
+fn pr_in_arena state ptr {
+    lo = pr_at(state + 104)
+    hi = pr_at(state + 120)
+    ? lo == 0 || hi <= lo -> 0
+    ? ptr < lo || ptr >= hi -> 0
+    -> 1
+}
+fn pr_valid_block state b {
+    ? pr_in_arena(state, b) == 0 -> 0
+    ? pr_at(b) != 0x5052434f42 -> 0
+    ? pr_at(b + 8) <= 0 || pr_at(b + 16) <= 0 -> 0
+    -> 1
+}
+fn pr_violation state {
+    poke32(state + 296 - 0x600000, peek32(state + 296 - 0x600000) + 1)
+    -> 0
+}
+# ── 分阶段提交的读入侧（通用形式在进程域的实例）─────────────────
+# P = (D, I, K, F, W, R, T)
+#   D 槽位/视图   I cpu 身份、块、FD    K 视图容量、块与指针有效性
+#   F 提交(读入)  R 0 / -1             T 每请求一次
+# 写集 ≺：v+16 ≺ v+24 ≺ v+8 ≺ v+4 ≺ +216 ≺ +284 ≺ +308
+# 提交点 C = 释放写锁；对取锁读者构成原子可见性。
+# 证书读者(op39)不取锁，对它只是采样，不是快照。
+# 顺序律：读到 depth>0 者，其 (gen stamped ∧ block valid) 必已成立。
+# 遗留：块/FD 无效时记 violations 后继续，故合法性在本域是软约束。
+# ──────────────────────────────────────────────────────────────
 fn pr_enter state {
-    gate = state + 216
-    loop {
-        flags = bare.call(pr_read(state, 104))
-        pr_wlock(state)
-        count = peek32(gate - 0x600000)
-        when bare.cas32(gate, count, count + 1) != 0 {
-            pr_wunlock(state)
-            bare.call(pr_read(state, 105), flags)
-            -> 0
-        }
+    flags = bare.call(pr_read(state, 104))
+    pr_wlock(state)
+    cpu = pr_cpu(state)
+    v = pr_view_node(state, cpu, 1)
+    when v == 0 {
         pr_wunlock(state)
         bare.call(pr_read(state, 105), flags)
-        bare.pause()
+        -> 0 - 1
     }
+    depth = peek32(v + 4 - 0x600000)
+    when depth == 0 {
+        b = pr_at(state + 48)
+        f = pr_at(pr_dyn_slot(state, 10))
+        # Before the first publication the block binding is None (0).
+        when b != 0 && pr_valid_block(state, b) == 0 {
+            pr_violation(state)
+        }
+        when f != 0 && pr_in_arena(state, f) == 0 {
+            pr_violation(state)
+        }
+        poke64(v + 16 - 0x600000, b)
+        poke64(v + 24 - 0x600000, f)
+        poke32(v + 8 - 0x600000, peek32(state + 280 - 0x600000))
+    }
+    poke32(v + 4 - 0x600000, depth + 1)
+    count = peek32(state + 216 - 0x600000)
+    poke32(state + 216 - 0x600000, count + 1)
+    poke32(state + 284 - 0x600000, peek32(state + 284 - 0x600000) + 1)
+    when count + 1 > peek32(state + 308 - 0x600000) {
+        poke32(state + 308 - 0x600000, count + 1)
+    }
+    pr_wunlock(state)
+    bare.call(pr_read(state, 105), flags)
+    -> 0
 }
 fn pr_leave state {
-    gate = state + 216
-    loop {
-        flags = bare.call(pr_read(state, 104))
-        pr_wlock(state)
-        count = peek32(gate - 0x600000)
-        when count == 0 {
-            pr_wunlock(state)
-            bare.call(pr_read(state, 105), flags)
-            -> 0
+    flags = bare.call(pr_read(state, 104))
+    pr_wlock(state)
+    v = pr_view_node(state, pr_cpu(state), 0)
+    when v != 0 {
+        depth = peek32(v + 4 - 0x600000)
+        when depth > 1 {
+            poke32(v + 4 - 0x600000, depth - 1)
+        } otherwise {
+            when pr_valid_block(state, pr_at(v + 16)) == 0 {
+                pr_violation(state)
+            }
+            when pr_in_arena(state, pr_at(v + 24)) == 0 {
+                pr_violation(state)
+            }
+            poke64(v + 16 - 0x600000, 0)
+            poke64(v + 24 - 0x600000, 0)
+            poke32(v + 8 - 0x600000, 0)
+            poke32(v + 4 - 0x600000, 0)
         }
-        when bare.cas32(gate, count, count - 1) != 0 {
-            pr_wunlock(state)
-            bare.call(pr_read(state, 105), flags)
-            -> 0
-        }
-        pr_wunlock(state)
-        bare.call(pr_read(state, 105), flags)
-        bare.pause()
     }
+    count = peek32(state + 216 - 0x600000)
+    when count > 0 { poke32(state + 216 - 0x600000, count - 1) }
+    otherwise { pr_violation(state) }
+    pr_wunlock(state)
+    bare.call(pr_read(state, 105), flags)
+    -> 0
+}
+# ── 分阶段提交的发布侧 ────────────────────────────────────────
+# 写集 ≺：+280(gen) ≺ +288(pub) ≺ +304(stale) ≺ 视图节点转移 ≺ +292(switch)
+# 提交点 C = 调用者释放写锁（本函数自身不取锁，两处调用点均在锁内）。
+# 脆弱等价（仅作前提，不作证明）：gen = pub + 1
+#   ① 全程序仅此处推进 gen   ② 与 pub 同点复位为 1 / 0   ③ pub 无独立读者
+#   任一条被破坏即失效，故保留冗余字段，不改为派生。
+# 顺序律：先推进代际再改视图，读者不会看到"代已变而视图未切"。
+# ──────────────────────────────────────────────────────────────
+fn pr_view_switch state newblock newfd {
+    # 消费描述符 5（分阶段提交）：经 Tile 句柄校验提交点种类须为 1（锁释放）。
+    # 句柄为 0 / family 不符时不做判定，行为与既有实现完全一致。
+    d = peek64(888832 + 1024)
+    when d != 0 {
+        when peek64(d + 80) == 5 {
+            when peek64(d + 88) != 1 { pr_violation(state) }
+        }
+    }
+    # Explicit writer transition: advance generation and switch writer's view.
+    gen = peek32(state + 280 - 0x600000) + 1
+    poke32(state + 280 - 0x600000, gen)
+    poke32(state + 288 - 0x600000, peek32(state + 288 - 0x600000) + 1)
+    when peek32(state + 216 - 0x600000) != 0 {
+        poke32(state + 304 - 0x600000, peek32(state + 304 - 0x600000) + 1)
+    }
+    when pr_valid_block(state, newblock) == 0 || pr_in_arena(state, newfd) == 0 {
+        pr_violation(state)
+    }
+    v = pr_view_active(state)
+    when v != 0 {
+        poke64(v + 16 - 0x600000, newblock)
+        poke64(v + 24 - 0x600000, newfd)
+        poke32(v + 8 - 0x600000, gen)
+        poke32(state + 292 - 0x600000, peek32(state + 292 - 0x600000) + 1)
+    }
+    -> 0
 }
 fn pr_wlock state {
     gate = state + 232
+    spins = 0
     loop {
         when bare.cas32(gate, 0, 1) != 0 { -> 0 }
+        spins = spins + 1
         bare.pause()
     }
 }
@@ -221,10 +363,33 @@ fn pr_wunlock state {
     bare.cas32(state + 232, 1, 0)
     -> 0
 }
+# Writer gate (+248 = owner CPU + 1, 0 = free). Readers only pin their own
+# generational view; a writer owns this gate for the whole mutation so no
+# second writer can publish while it reads/mutates the authoritative view.
+fn pr_writer_acquire state {
+    me = pr_cpu(state) + 1
+    loop {
+        flags = bare.call(pr_read(state, 104))
+        when bare.cas32(state + 248, 0, me) == 0 {
+            bare.call(pr_read(state, 105), flags)
+            -> 0
+        }
+        bare.call(pr_read(state, 105), flags)
+        bare.pause()
+    }
+}
+fn pr_writer_release state {
+    me = pr_cpu(state) + 1
+    flags = bare.call(pr_read(state, 104))
+    bare.cas32(state + 248, me, 0)
+    bare.call(pr_read(state, 105), flags)
+    -> 0
+}
 fn pr_retire state oldblock {
     ? oldblock == 0 -> 0
-    # Reuse header +8 (pcap) as retired-link; block is no longer published.
-    pr_put(oldblock + 8, pr_at(state + 224))
+    # A reader view can still resolve the retired generation. Keep its
+    # capacity fields intact and chain the block through spare header space.
+    pr_put(oldblock + 184, pr_at(state + 224))
     pr_put(state + 224, oldblock)
     -> 0
 }
@@ -270,6 +435,9 @@ fn pr_reap state {
     pr_put(state + 240, 0)
     pr_wunlock(state)
     bare.call(pr_read(state, 105), flags)
+    when head != 0 || fds != 0 {
+        poke32(state + 300 - 0x600000, peek32(state + 300 - 0x600000) + 1)
+    }
     loop {
         ? fds == 0 -> 0
         next = pr_at(fds + 8)
@@ -280,7 +448,7 @@ fn pr_reap state {
     }
     loop {
         ? head == 0 -> 0
-        next = pr_at(head + 8)
+        next = pr_at(head + 184)
         bare.call(pr_at(state + 88), head)
         head = next
     }
@@ -386,8 +554,6 @@ fn pr_ensure_tables_impl state pcap fdcap {
         pr_copy_section(state, oldblock, new, 17, oldpcap, oldfdcap)
     }
     pr_put(state + 48, new)
-    # Keep current ReadView consistent when a writer publishes inside an epoch.
-    when pr_at(state + 248) != 0 { pr_put(state + 248, new) }
     when oldblock != 0 { pr_retire(state, oldblock) }
     -> 0
 }
@@ -396,10 +562,16 @@ fn pr_ensure_tables state pcap fdcap {
     flags = bare.call(pr_read(state, 104))
     pr_wlock(state)
     before = pr_proccap(state)
+    before_block = pr_at(state + 48)
     rc = pr_ensure_tables_impl(state, pcap, fdcap)
-    when rc == 0 && pcap > before {
-        pr_s32_put(state, 21, pcap)
-        poke32(12504, pcap)
+    when rc == 0 {
+        when pcap > before {
+            pr_s32_put(state, 21, pcap)
+            poke32(12504, pcap)
+        }
+        when pr_at(state + 48) != before_block {
+            pr_view_switch(state, pr_at(state + 48), pr_at(pr_dyn_slot(state, 10)))
+        }
     }
     pr_wunlock(state)
     bare.call(pr_read(state, 105), flags)
@@ -425,6 +597,7 @@ fn pr_commit_fds state new cap {
             pr_put(fs + 24, cap)
             pr_put(pr_dyn_slot(state, 10), new)
             pr_retire_fd(state, old)
+            pr_view_switch(state, pr_at(state + 48), new)
         }
     }
     pr_wunlock(state)
@@ -479,7 +652,10 @@ fn pr_cmos reg {
 fn pr_ram {
     kb = pr_cmos(48) + pr_cmos(49) * 256
     blk = pr_cmos(52) + pr_cmos(53) * 256
-    bytes = 1048576 + kb * 1024 + blk * 65536
+    bytes = 1048576 + kb * 1024
+    # CMOS 0x48/0x49 saturates at 65535 KB for machines above 64 MB;
+    # 0x52/0x53 reports 64 KB blocks above 16 MB and must not be added to it.
+    when kb == 65535 { bytes = 16777216 + blk * 65536 }
     ? bytes < 67108864 + 4194304 -> 67108864 + 4194304
     -> bytes
 }
@@ -622,9 +798,9 @@ fn pr_nest_restore state {
     pr_s32_put(state, 19, 0)
     pr_copy(pr_read(state, 34), pr_read(state, 33), 128)
     when pr_s32(state, 25) != 0 {
-        pr_leave(state)
+        pr_suspend(state)
         bare.call(pr_read(state, 47))
-        pr_enter(state)
+        pr_resume(state)
     } otherwise {
         pr_s32_put(state, 26, 1)
     }
@@ -692,14 +868,14 @@ fn pr_on_tick state frame {
     pr_save_frame_fields(state, cur, frame)
     pr_preempt(state)
     when pr_s32(state, 25) != 0 {
-        pr_leave(state)
+        pr_suspend(state)
         bare.call(pr_read(state, 47))
-        pr_enter(state)
+        pr_resume(state)
     } otherwise {
         pr_s32_put(state, 26, 1)
-        pr_leave(state)
+        pr_suspend(state)
         bare.call(pr_read(state, 48))
-        pr_enter(state)
+        pr_resume(state)
     }
     -> 0
 }
@@ -728,9 +904,9 @@ fn pr_resume_slot state slot {
     when pr_s32(state, 25) != 0 { bgv = 1 }
     pr_s32_put(state, 19, bgv)
     pr_s32_put(state, 22, 0)
-    pr_leave(state)
+    pr_suspend(state)
     bare.call(pr_read(state, 49))
-    pr_enter(state)
+    pr_resume(state)
     -> 0
 }
 fn pr_slot_by_pid state pid {
@@ -930,7 +1106,7 @@ fn pr_ap_run state core {
     ip = peek64(pr_read(state, 2) + slot * 8 - 0x600000)
     sp = peek64(pr_read(state, 3) + slot * 8 - 0x600000)
     when bare.call(pr_read(state, 59), core) != 0 {
-        pr_leave(state)
+        pr_suspend(state)
         bare.call(pr_read(state, 63), ip, sp)
     } otherwise {
         # The SMP GS save area is permanent, private to this AP and has
@@ -939,11 +1115,11 @@ fn pr_ap_run state core {
         ? frame == 0 -> 0 - 1
         flags = peek64(pr_read(state, 4) + slot * 8 - 0x600000)
         pr_copy(frame, pr_read(state, 1) + slot * 128, 128)
-        pr_leave(state)
+        pr_suspend(state)
         bare.call(pr_read(state, 64), frame, ip, sp, flags)
     }
     # ap_park_land returns on the parked kernel stack.
-    pr_enter(state)
+    pr_resume(state)
     -> 0
 }
 fn pr_ends_wave addr {
@@ -1153,10 +1329,10 @@ fn pr_exec state pathp argvp bg {
             when st == 3 { -> pid }
             when st == 4 { -> pid }
             bare.call(pr_read(state, 62))
-            pr_leave(state)
+            pr_suspend(state)
             bare.wait_irq()
             bare.call(pr_read(state, 61))
-            pr_enter(state)
+            pr_resume(state)
         }
     }
     pr_s32_put(state, 18, 1)
@@ -1164,9 +1340,9 @@ fn pr_exec state pathp argvp bg {
     pr_s32_put(state, 19, bg)
     pr_s32_put(state, 22, 0)
     pr_s64_put(state, 27, 0)
-    pr_leave(state)
+    pr_suspend(state)
     bare.call(pr_read(state, 51), 4198400 + entry, 0x8e0000)
-    pr_enter(state)
+    pr_resume(state)
     -> 0 - 1
 }
 
@@ -1266,8 +1442,25 @@ fn proc_core_impl op state a b c d e {
         poke32(state + 216 - 0x600000, 0)
         poke64(state + 224 - 0x600000, 0)
         poke64(state + 240 - 0x600000, 0)
-        poke64(state + 248 - 0x600000, 0)
+        poke32(state + 248 - 0x600000, 0)
         poke64(state + 256 - 0x600000, 0)
+        buckets = 64
+        when peek32(12548 - 0x600000) > buckets { buckets = peek32(12548 - 0x600000) }
+        when buckets < 8 { buckets = 8 }
+        when buckets % 2 != 0 { buckets = buckets + 1 }
+        vb = bare.call(pr_at(state + 72), buckets * 8, 8)
+        poke64(state + 264 - 0x600000, vb)
+        poke32(state + 272 - 0x600000, buckets)
+        poke32(state + 280 - 0x600000, 1)
+        poke32(state + 284 - 0x600000, 0)
+        poke32(state + 288 - 0x600000, 0)
+        poke32(state + 292 - 0x600000, 0)
+        poke32(state + 296 - 0x600000, 0)
+        poke32(state + 300 - 0x600000, 0)
+        poke32(state + 304 - 0x600000, 0)
+        poke32(state + 308 - 0x600000, 0)
+        poke32(state + 312 - 0x600000, 0)
+
         -> bare.call(pr_read(state, 92), 15, pr_read(state, 93), pr_read(state, 103), state)
     }
     ? pr_sync(state) != 0 -> 0 - 1
@@ -1334,9 +1527,9 @@ fn proc_core_impl op state a b c d e {
             pr_nest_restore(state)
             -> b
         }
-        pr_leave(state)
+        pr_suspend(state)
         bare.call(pr_read(state, 87))
-        pr_enter(state)
+        pr_resume(state)
         -> b
     }
     when op == 21 { -> pr_wait(state, c) }
@@ -1363,19 +1556,33 @@ fn proc_core_impl op state a b c d e {
     ? op == 33 -> pr_ipc_recv(state, a, b, c)
     ? op == 34 -> pr_slot_by_pid_any(state, a)
     ? op == 35 -> pr_active_count(state, a)
+    ? op == 39 -> peek32(state + 280 + a * 4 - 0x600000)
     -> 0
 }
 
 # A reader cannot retain a block pointer over a context switch.
-# Fate read-epoch: every exported proc_* op (except init 20) pins readers so a
-# retired block/FD array cannot be reclaimed while any AP/CPU is inside proc_core.
-# AP non-returning transfers leave the epoch in pr_ap_run before userspace entry.
+# Fate read-epoch: every exported proc_* op (except init 20) pins its own
+# generational view; writers additionally serialize on the writer gate so the
+# authoritative block cannot migrate underneath an in-flight mutation.
+# AP non-returning transfers leave both pins in pr_suspend before userspace entry.
+fn pr_suspend state {
+    pr_leave(state)
+    pr_writer_release(state)
+    -> 0
+}
+fn pr_resume state {
+    pr_writer_acquire(state)
+    pr_enter(state)
+    -> 0
+}
 fn proc_core op state a b c d e {
     ? op == 20 -> proc_core_impl(op, state, a, b, c, d, e)
     pr_reap(state)
+    pr_writer_acquire(state)
     pr_enter(state)
     rc = proc_core_impl(op, state, a, b, c, d, e)
     pr_leave(state)
     pr_reap(state)
+    pr_writer_release(state)
     -> rc
 }

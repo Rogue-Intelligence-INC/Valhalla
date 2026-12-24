@@ -233,6 +233,28 @@ fn do_free {
     out tile_pool_used(3)
 }
 
+fn do_fate_cert {
+    out "FATE gen="
+    vfs_dec(syscall.hw(216, 0, 0))
+    out " epochs="
+    vfs_dec(syscall.hw(216, 1, 0))
+    out " pub="
+    vfs_dec(syscall.hw(216, 2, 0))
+    out " switch="
+    vfs_dec(syscall.hw(216, 3, 0))
+    out " violations="
+    vfs_dec(syscall.hw(216, 4, 0))
+    out " reclaim="
+    vfs_dec(syscall.hw(216, 5, 0))
+    out " stale="
+    vfs_dec(syscall.hw(216, 6, 0))
+    out " readers_max="
+    vfs_dec(syscall.hw(216, 7, 0))
+    out " views="
+    vfs_dec(syscall.hw(216, 8, 0))
+    putchar(10)
+}
+
 fn do_fate {
     out fate.on()
     out fate.ticks()
@@ -657,6 +679,10 @@ fn dispatch {
     }
     when cmd_is("fate") {
         do_fate()
+        took = 1
+    }
+    when cmd_is("fate_cert") {
+        do_fate_cert()
         took = 1
     }
     when cmd_is("mode") {
@@ -1202,6 +1228,27 @@ fn shell_admin {
     }
     when cmd_is("core") {
         out syscall.hw(67, 0, 0)
+        -> 1
+    }
+    when cmd_is("fate") {
+        out "FATE gen="
+        out syscall.hw(216, 0, 0)
+        out "epochs="
+        out syscall.hw(216, 1, 0)
+        out "pub="
+        out syscall.hw(216, 2, 0)
+        out "switch="
+        out syscall.hw(216, 3, 0)
+        out "violations="
+        out syscall.hw(216, 4, 0)
+        out "reclaim="
+        out syscall.hw(216, 5, 0)
+        out "stale="
+        out syscall.hw(216, 6, 0)
+        out "readers_max="
+        out syscall.hw(216, 7, 0)
+        out "views="
+        out syscall.hw(216, 8, 0)
         -> 1
     }
     when cmd_is("cards") {

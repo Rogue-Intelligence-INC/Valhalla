@@ -7,6 +7,21 @@ fn place_free idx {
     -> size - bump
 }
 
+# ── 有界有序选择（同上通用形式的另一个实例）───────────────────
+# P = (D, I, K, F, W, R, T)
+#   D 资源域   四个池，无主备之分
+#   I 输入     need 尺寸、hits 历史、结构指向 mode(+0x1213020)
+#   K 约束     free(池) >= need，否则该池不进入候选
+#   F 算子     选择（解集由 K 过滤后通常单点）
+#   W 输出     池号(+0x1213018) 与有效标记(+0x121301c)
+#   R 返回     池号或 -1
+#   T 时序     每请求一次
+# 序参数     轮转序：score ↓ → free ↓ → (idx == ticks % 4) → idx
+#            ticks 是显式状态，故结果仍确定；轮转防止同一池被写穿
+# 权重角色   只在 need <= free 之后生效，仅改顺序
+# 与 vfs_list 的差异：序的稳定性（轮转 vs 静态）、权重来源、结构指向输入；
+# 共享的是求解骨架，不是系数。
+# ──────────────────────────────────────────────────────────────
 fn place_score idx need hits {
     free = place_free(idx)
     when need < 8 { need = 8 }
@@ -17,6 +32,11 @@ fn place_score idx need hits {
     mix = mix + fate.ticks() * (idx + 3) + hits * (idx + 5)
     mix = mix - (mix / 251) * 251
     score = 1000 + fit / 64 + mix
+    # 跨域消费：Fate 求解得到的执行路径（信号页 +40）作为结构指向参与本域排序。
+    # 只在 need <= free 的候选内改序，不改变候选集合。
+    when peek64(884776) == 1 {
+        when idx >= 2 { score = score + 40 }
+    }
     mode = peek32(0x1213020)
     when mode < 1 { mode = 2 }
     when mode == 1 {
@@ -149,14 +169,10 @@ fn place_core n {
     ? peek32(0x1213020) == 1 -> 0
     best = 0
     bests = 0 - 1
-    core = 0
+    core = 1
     loop {
         when core >= n { break }
-        busy = 0
-        when core > 0 {
-            when syscall.hw(70, core, 0) == 0 { busy = 1 }
-        }
-        when busy == 0 {
+        when syscall.hw(70, core, 0) != 0 {
             mix = fate.i() * (core + 1) + fate.e() * (core + 2) + fate.r() * (core + 4)
             mix = mix + fate.ticks() * (core + 3)
             mix = mix - (mix / 251) * 251
@@ -170,17 +186,6 @@ fn place_core n {
             }
         }
         core = core + 1
-    }
-    when best > 0 {
-        when syscall.hw(70, best, 0) == 0 {
-            best = 0
-            core = 1
-            loop {
-                ? core >= n -> best
-                ? syscall.hw(70, core, 0) != 0 -> core
-                core = core + 1
-            }
-        }
     }
     -> best
 }

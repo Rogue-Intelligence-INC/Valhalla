@@ -201,6 +201,7 @@ fn write_runtime_abi {
     emit_service_entry("proc_active_count", "proc_wave_abi", "proc_wave_state", 35)
     emit_service_entry("fd_inspect", "fd_wave_abi", "fd_wave_state", 11)
     emit_service_entry("fd_max", "fd_wave_abi", "fd_wave_state", 9)
+    emit_service_entry("proc_fate_cert", "proc_wave_abi", "proc_wave_state", 39)
     emit_service_entry("fd_close_from", "fd_wave_abi", "fd_wave_state", 14)
     emit_service_entry("fate_init", "fate_wave_abi", "fate_page", 1)
 
@@ -449,6 +450,8 @@ fn write_runtime_abi_tables {
     reference("proc_wave_abi")
     reference("table_irq_save")
     reference("table_irq_restore")
+    reference("smp_cpu")
+    reference("smp_apic_id")
     align_to(8)
 
     mark("sys_wave_table")
@@ -886,6 +889,7 @@ fn write_runtime_abi_tables {
     reference("smp_enable_x2apic")
     reference("proc_find_pid")
     reference("proc_active_count")
+    reference("proc_fate_cert")
     align_to(8)
 
     mark("kernel_runtime")

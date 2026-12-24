@@ -86,6 +86,11 @@ $registry = @(
         Name = "rtl8139"; File = "Rtl8139.ps1"; Function = "Invoke-CheckRtl8139"
         DependsOn = @(); StateFrom = $null; Publish = $false; PublishAux = $false
         Options = @{ Nic = "rtl8139" }
+    },
+    @{
+        Name = "concurrency"; File = "Concurrency.ps1"; Function = "Invoke-CheckConcurrency"
+        DependsOn = @(); StateFrom = $null; Publish = $false; PublishAux = $false
+        Options = @{ Smp = 4 }
     }
 )
 

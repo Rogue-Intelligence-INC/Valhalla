@@ -221,12 +221,92 @@ fn val_set_mode n {
     val_adapt()
 }
 
+# ---- S2：生成核 + 发布 + 自测（Fate 侧计算，Tile 页承载） ----
+fn k_gen id force {
+    fam = 0 - 1
+    when id == 0 { fam = 2 }
+    when id == 1 { fam = 0 }
+    when id == 2 { fam = 1 }
+    when id == 3 { fam = 3 }
+    when id == 4 { fam = 4 }
+    when id == 5 { fam = 5 }
+    when id == 6 { fam = 6 }
+    when fam < 0 { -> 0 - 1 }
+    p = 0 - 1
+    when id == 0 { p = 700 }
+    when id == 1 { p = 4096 }
+    when id == 2 { p = 4 }
+    when id == 3 { p = 32 }
+    when id == 4 { p = 8 }
+    when id == 5 { p = 1 }
+    when id == 6 { p = peek64(884736 + 48) % 1024 }
+    when force >= 0 { p = force }
+    ok = 1
+    when id == 0 { when p < 1 { ok = 0 } }
+    when id == 0 { when p > 1000 { ok = 0 } }
+    when id == 1 { when p < 256 { ok = 0 } }
+    when id == 1 { when p > 4096 { ok = 0 } }
+    when id == 2 { ok = 0 }
+    when id == 2 { when p == 2 { ok = 1 } }
+    when id == 2 { when p == 4 { ok = 1 } }
+    when id == 3 { ok = 0 }
+    when id == 3 { when p == 8 { ok = 1 } }
+    when id == 3 { when p == 16 { ok = 1 } }
+    when id == 3 { when p == 32 { ok = 1 } }
+    when id == 3 { when p == 64 { ok = 1 } }
+    when id == 4 { when p < 1 { ok = 0 } }
+    when id == 4 { when p > 16 { ok = 0 } }
+    when id == 5 { when p < 0 { ok = 0 } }
+    when id == 5 { when p > 2 { ok = 0 } }
+    when id == 6 { when p < 0 { ok = 0 } }
+    when id == 6 { when p > 1023 { ok = 0 } }
+    when ok == 0 { -> 0 - 1 }
+    -> p
+}
+fn k_selftest {
+    bad = 0
+    when k_gen(0, 0 - 1) < 0 { bad = bad + 1 }
+    when k_gen(1, 0 - 1) < 0 { bad = bad + 1 }
+    when k_gen(2, 0 - 1) < 0 { bad = bad + 1 }
+    when k_gen(3, 0 - 1) < 0 { bad = bad + 1 }
+    when k_gen(4, 0 - 1) < 0 { bad = bad + 1 }
+    when k_gen(5, 0 - 1) < 0 { bad = bad + 1 }
+    when k_gen(6, 0 - 1) < 0 { bad = bad + 1 }
+    when k_gen(1, 8192) >= 0 { bad = bad + 1 }
+    when k_gen(3, 24) >= 0 { bad = bad + 1 }
+    when k_gen(4, 0) >= 0 { bad = bad + 1 }
+    when k_gen(5, 9) >= 0 { bad = bad + 1 }
+    when k_gen(9, 0 - 1) >= 0 { bad = bad + 1 }
+    when k_gen(1, 0 - 1) != k_gen(1, 0 - 1) { bad = bad + 1 }
+    -> bad
+}
+fn k_pub {
+    base = 888832 + 1280
+    id = 0
+    loop {
+        when id >= 7 { break }
+        g = k_gen(id, 0 - 1)
+        when g >= 0 {
+            poke64(base + id * 16, id)
+            poke64(base + id * 16 + 8, g)
+        }
+        id = id + 1
+    }
+    poke64(888832 + 1024, base)
+    poke64(888832 + 1176, 1)
+    -> 0
+}
 fn val_boot {
     out "Val-OS\n"
     out "Fate Engine initializing...\n"
     poke32(0x1213020, val_mode)
     place_apply()
     val_fate_boot(1)
+    when k_selftest() == 0 { out "S1 ok\n" }
+    when k_selftest() != 0 { out "S1 bad\n" }
+    k_pub()
+    when peek64(888832 + 1024) != 0 { out "S2 pub ok\n" }
+    when peek64(888832 + 1024) == 0 { out "S2 pub bad\n" }
     why_boot()
     val_set_mode(val_mode)
     out "System ready\n"

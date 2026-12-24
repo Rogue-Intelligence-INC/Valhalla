@@ -8,7 +8,19 @@ fn ta_get addr -> peek64(addr - 0x600000)
 fn ta_set addr value {
     poke64(addr - 0x600000, value)
 }
-fn ta_header -> 32
+fn ta_header {
+    # 消费描述符 3：经 Tile 句柄取块头长度；句柄为 0 或 family 不符则回落 32。
+    h = 32
+    d = peek64(888832 + 1024)
+    when d != 0 {
+        when peek64(d + 48) == 3 {
+            h = peek64(d + 56)
+            when h == 0 { h = 32 }
+            when h != 8 && h != 16 && h != 32 && h != 64 { h = 32 }
+        }
+    }
+    -> h
+}
 fn ta_merge left right {
     when right != 0 && left + ta_get(left) == right {
         ta_set(left, ta_get(left) + ta_get(right))
@@ -22,7 +34,8 @@ fn ta_release state ptr base end {
     h = ptr - ta_header()
     ? ta_get(h + 16) != h -> 0
     size = ta_get(h)
-    ? size <= ta_header() || size > ta_get(state + 8) - h -> 0
+    ? size <= ta_header() || size % 8 != 0 || size > ta_get(state + 8) - h -> 0
+    ? h % 8 != 0 -> 0
     prev = 0
     link = state + 16
     next = ta_get(link)
@@ -41,6 +54,20 @@ fn ta_release state ptr base end {
     when prev != 0 { ta_merge(prev, h) }
     -> 0
 }
+# ── 构造性划分（通用形式在分配器域的实例）───────────────────────
+# P = (D, I, K, F, W, R, T)
+#   D 资源域   一段连续区 [base, end)
+#   I 输入     bytes / align（分配），ptr（释放）
+#   K 约束     区段界内、8 字节对齐、self tag 匹配、与相邻空闲段不重叠
+#   F 变更     alloc / free（分区完整性由变更本身保持，不靠事后判定）
+#   W          (+0 size, +8 link, +16 self tag, cursor, free head)
+#   R 指针 / 0 T 每次调用
+# 划分方程    F ⊎ K ⊎ A = [base, cursor)，其中 A 取补集 ⇒ 不交性为定义性真，
+#             因此可检的只有 F 的良构性；两条守门已前移到变更点：
+#             free 标记未清除的 span 不得被分配；size 与地址必须 8 字节对齐。
+# 提交点 C   临界区退出（IRQ 屏蔽由 ABI 包装器施加）
+# 不可检    块内越界写（写到 K 区或邻块头），属调用方违约
+# ──────────────────────────────────────────────────────────────
 fn ta_alloc state bytes align base end {
     ? bytes <= 0 || bytes > end - base -> 0
     when align < 8 { align = 8 }
@@ -57,6 +84,9 @@ fn ta_alloc state bytes align base end {
     loop {
         when h == 0 { break }
         span = ta_get(h)
+        # A span may only leave the free list if its free tag is cleared, so a
+        # span can never be allocated while still linked as free.
+        ? ta_get(h + 16) != 0 -> 0
         when span >= size && (h + ta_header()) % align == 0 {
             next = ta_get(h + 8)
             when span - size >= ta_header() + 8 {
@@ -85,6 +115,37 @@ fn ta_alloc state bytes align base end {
     ta_set(h + 16, h)
     -> h + ta_header()
 }
+# Diagnostic only. No thunk binds op 2, so this predicate is unreachable from
+# the running system; partition integrity is produced by ta_alloc/ta_release.
+# Kept as a debug entry point, not as the closure mechanism.
+# Real partition integrity predicate (equation-first conservation F+K+A=C).
+# The committed region [base,cursor) plus virgin [cursor,end) must partition C
+# into disjoint spans (A allocated / F free) and reserved K (headers + alignment
+# gaps). This checks the free-list/cursor partition is complete and disjoint:
+# free spans ordered, non-overlapping, self-tag cleared, sized and bounded within
+# [base,cursor); cursor within [base,end]. A double-free, overlap or corruption
+# breaks these checks => closure failure (0). Illegal transforms never commit.
+fn ta_audit state base end {
+    cursor = ta_get(state + 8)
+    when cursor == 0 { cursor = base }
+    ? cursor < base || cursor > end -> 0
+    prev = 0
+    h = ta_get(state + 16)
+    loop {
+        when h == 0 { break }
+        ? h < base + ta_header() || h >= cursor -> 0
+        ? h % 8 != 0 -> 0
+        size = ta_get(h)
+        ? size < ta_header() + 8 || h + size > cursor -> 0
+        ? ta_get(h + 16) != 0 -> 0
+        when prev != 0 {
+            ? prev + ta_get(prev) > h -> 0
+        }
+        prev = h
+        h = ta_get(h + 8)
+    }
+    -> 1
+}
 fn table_arena arg align op state base end {
     loop {
         when bare.cas32(state, 0, 1) != 0 { break }
@@ -93,14 +154,17 @@ fn table_arena arg align op state base end {
     result = 0
     when op == 0 { result = ta_alloc(state, arg, align, base, end) }
     when op == 1 { ta_release(state, arg, base, end) }
+    when op == 2 { result = ta_audit(state, base, end) }
     bare.cas32(state, 1, 0)
     # Zero before publication. The allocator has no other owner of this span.
-    when result != 0 {
-        i = 0
-        loop {
-            when i >= arg { break }
-            ta_set(result + i, 0)
-            i = i + 8
+    when op == 0 {
+        when result != 0 {
+            i = 0
+            loop {
+                when i >= arg { break }
+                ta_set(result + i, 0)
+                i = i + 8
+            }
         }
     }
     -> result

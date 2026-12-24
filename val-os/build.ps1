@@ -39,7 +39,10 @@ foreach ($unit in "machine.wave","x86.wave","elf_object.wave") {
 & $wave0 bare/image.wave --dynamic --elf -o out/image-writer.elf
 if ($LASTEXITCODE -ne 0) { throw "Wave image writer compilation failed" }
 if ($env:OS -eq "Windows_NT") {
-    wsl.exe --exec ./out/image-writer.elf
+    # WSL prints a localhost-proxy warning on stderr in NAT mode. PowerShell 5
+    # turns native stderr into an error record even with 2>$null, and
+    # $ErrorActionPreference = "Stop" would abort the build; route through cmd.
+    cmd /c "wsl.exe --exec ./out/image-writer.elf 2>nul"
 } else {
     chmod +x out/image-writer.elf
     if ($LASTEXITCODE -ne 0) { throw "Wave image writer permissions failed" }

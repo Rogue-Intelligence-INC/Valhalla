@@ -14,6 +14,73 @@ fn tl_put off value {
 fn fa off -> peek64(884736 + off)
 fn tl_pool idx field -> tl(128 + idx * 32 + field)
 
+# ---- S1 生成核：Decl(声明) / G_f(读 S 生成) / C_f(生成阶段校验) ----
+# Decl 独立为一张表：id -> family。不再由播种处的常量赋值分支代替。
+fn tl_fam id {
+    when id == 0 { -> 2 }
+    when id == 1 { -> 0 }
+    when id == 2 { -> 1 }
+    when id == 3 { -> 3 }
+    when id == 4 { -> 4 }
+    when id == 5 { -> 5 }
+    when id == 6 { -> 6 }
+    -> 0 - 1
+}
+# G_f：族内公式；id 6 为动态实例（随 ticks 变化，供扰动验证）
+fn tl_gen id force {
+    fam = tl_fam(id)
+    when fam < 0 { -> 0 - 1 }
+    p = 0 - 1
+    when id == 0 { p = 700 }
+    when id == 1 { p = 4096 }
+    when id == 2 { p = 4 }
+    when id == 3 { p = 32 }
+    when id == 4 { p = 8 }
+    when id == 5 { p = 1 }
+    when id == 6 { p = fa(48) % 1024 }
+    when force >= 0 { p = force }
+    # C_f：非法结果不得进入 R
+    ok = 1
+    when id == 0 { when p < 1 { ok = 0 } }
+    when id == 0 { when p > 1000 { ok = 0 } }
+    when id == 1 { when p < 256 { ok = 0 } }
+    when id == 1 { when p > 4096 { ok = 0 } }
+    when id == 2 { ok = 0 }
+    when id == 2 { when p == 2 { ok = 1 } }
+    when id == 2 { when p == 4 { ok = 1 } }
+    when id == 3 { ok = 0 }
+    when id == 3 { when p == 8 { ok = 1 } }
+    when id == 3 { when p == 16 { ok = 1 } }
+    when id == 3 { when p == 32 { ok = 1 } }
+    when id == 3 { when p == 64 { ok = 1 } }
+    when id == 4 { when p < 1 { ok = 0 } }
+    when id == 4 { when p > 16 { ok = 0 } }
+    when id == 5 { when p < 0 { ok = 0 } }
+    when id == 5 { when p > 2 { ok = 0 } }
+    when id == 6 { when p < 0 { ok = 0 } }
+    when id == 6 { when p > 1023 { ok = 0 } }
+    when ok == 0 { -> 0 - 1 }
+    -> p
+}
+# 自测：枚举、合法性、确定性；不触碰启动序与消费路径
+fn tl_selftest {
+    bad = 0
+    when tl_gen(0, 0 - 1) < 0 { bad = bad + 1 }
+    when tl_gen(1, 0 - 1) < 0 { bad = bad + 1 }
+    when tl_gen(2, 0 - 1) < 0 { bad = bad + 1 }
+    when tl_gen(3, 0 - 1) < 0 { bad = bad + 1 }
+    when tl_gen(4, 0 - 1) < 0 { bad = bad + 1 }
+    when tl_gen(5, 0 - 1) < 0 { bad = bad + 1 }
+    when tl_gen(6, 0 - 1) < 0 { bad = bad + 1 }
+    when tl_gen(1, 8192) >= 0 { bad = bad + 1 }
+    when tl_gen(3, 24) >= 0 { bad = bad + 1 }
+    when tl_gen(4, 0) >= 0 { bad = bad + 1 }
+    when tl_gen(5, 9) >= 0 { bad = bad + 1 }
+    when tl_gen(9, 0 - 1) >= 0 { bad = bad + 1 }
+    when tl_gen(1, 0 - 1) != tl_gen(1, 0 - 1) { bad = bad + 1 }
+    -> bad
+}
+
 fn tl_refresh {
     used = 0
     total = 0
@@ -29,6 +96,52 @@ fn tl_refresh {
     ratio = 0
     when total != 0 { ratio = used * 1000 / total }
     tl_put(72, ratio)
+    # 方程参数窗口由 Tile 承载（资源与自适应归 Tile，Fate 只读取求解）。
+    # +256 标记  +264 坍塌增益阈值  +272 忙阈值  +280 最小节拍  +288 频率上限
+    when tl(256) == 0 {
+        tl_put(264, 50)
+        tl_put(272, 700)
+        tl_put(280, 4)
+        tl_put(288, 100)
+        tl_put(256, 1)
+    }
+    # 关系描述符由 Tile 原生 bump 分配（页内高区），句柄写入 +1024。
+    # +1152 堆基址  +1160 分配顶；每次 96 字节（6 项 × (family,p1)）。
+    when tl(1024) == 0 {
+        when tl(1160) == 0 {
+            tl_put(1152, 888832 + 1280)
+            tl_put(1160, 888832 + 1280)
+        }
+        p = tl(1160)
+        when p + 96 <= 888832 + 4000 {
+            tl_put(1160, p + 96)
+            o = p - 888832
+            # Decl + G：六条关系由 (id, family, p) 推导后写入，不再逐条硬编码。
+            id = 0
+            loop {
+                when id >= 6 { break }
+                fam = 0 - 1
+                pv = 0
+                when id == 0 { fam = 2 }
+                when id == 0 { pv = 700 }
+                when id == 1 { fam = 0 }
+                when id == 1 { pv = 4096 }
+                when id == 2 { fam = 1 }
+                when id == 2 { pv = 4 }
+                when id == 3 { fam = 3 }
+                when id == 3 { pv = 32 }
+                when id == 4 { fam = 4 }
+                when id == 4 { pv = 8 }
+                when id == 5 { fam = 5 }
+                when id == 5 { pv = 1 }
+                tl_put(o + id * 16, fam)
+                tl_put(o + id * 16 + 8, pv)
+                id = id + 1
+            }
+            tl_put(1176, 1)
+            tl_put(1024, p)
+        }
+    }
     -> 0
 }
 
@@ -109,6 +222,9 @@ fn tl_alloc idx size {
 }
 
 fn tl_dispatch {
+    # 每次子命令入口先做一次幂等刷新：句柄与参数播种不再依赖 op 0 被调用，
+    # 避免 tl_refresh 无调用者时描述符句柄永不发布（此前实测的全域回落根因）。
+    tl_refresh()
     op = tl(24)
     size = tl(32)
     addr = tl(40)
@@ -154,6 +270,9 @@ fn tl_dispatch {
 }
 
 fn tile_core op state a b c d e {
+    # 统一入口幂等播种：op 1 走 tl_select、其余走 tl_dispatch，两条路都在此先把
+    # 参数与描述符句柄发布一次；tl_refresh 内部以标记位守卫，不覆盖已修改的值。
+    tl_refresh()
     when op == 1 { -> tl_select(a) }
     -> tl_dispatch()
 }
