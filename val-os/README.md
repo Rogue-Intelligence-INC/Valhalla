@@ -71,6 +71,14 @@ val-os/
 
 BIOS 引导和 stage2 提供初始机器状态。进入内核后，`val/mmu_core.wave` 管理运行时页表、每核地址空间和高位 MMIO，`val/irq_core.wave` 管理 IDT、GDT/TSS 描述符、传统中断控制器、中断分派和系统调用寄存器初始化。寄存器进出、部分设备和底层进程操作仍由裸机层实现。ACPI、本地 APIC 和处理器启动顺序由 `val/cpu.wave` 完成。启动后 VALVOL2 由 `val/vfs.wave` 管理，网络会话由 `val/nsvc.wave` 管理，时间片、信号、处理器选择和 GPU 分块策略由 `val/psvc.wave` 管理。
 
+## 统一 Fate 架构（P0–P5 + Phase A–C）
+
+Val-OS 以 Fate 作为从最底层到桌面的统一架构：Fate-0 负责 Ring 0 的物理真相、边界和安全回退，去中心化 FateBus（Directory、不可变 H-Block、按 APIC id 索引的每核 O-Ring、四步 P-DoubleBuf、按域 Cert-Block）连接各层，Fate-1 承载 Space（逻辑空间 / 物理实现 / 有效维度 `d_eff`）、可组合四元素、Mathematics 与 MathGPU、Voyager 和五阶段 W^X Wave Collapse，Fate-2 统一 rend、wm、desk、shell、web、office。每一层都有自己的闭环自优化，退化时回滚。
+
+在此之上，Phase A 加入原生 Wave 方程库 `val/eq_lib.wave`、上层成本/所有权代数 `val/fate_algebra.wave` 和容量感知的批量 GPU 派发；Phase B 加入多扇区 Task WAL `val/task_wal.wave`、断电自动续跑、动态卸载、自适应记忆持久化、崩溃自愈回滚和硬件重绑定；Phase C 加入 `virtio-serial-pci` DMA GPU 环（Guest 实测 `794–991 us`，无设备时自动回退 COM2）、Fate-2 工作区冻结/解冻和 Voyager 离线重放。上层模块都在 `out/val.wave`，当前 `out/valkern.bin` 为 `451,872` B（`441.28` KiB，上限 448 KiB）。
+
+完整的架构说明、物理内存图、实测记录、里程碑和 `fatebus` 命令参考见 [`docs/FATE_ARCHITECTURE.md`](docs/FATE_ARCHITECTURE.md)。宿主侧 GPU 桥接脚本在 `gpu-bridge/`。
+
 ## 构建
 
 在 Windows 上准备 PowerShell、WSL x86-64、Zig 和相邻的 [wave-stage0](https://github.com/Rogue-Intelligence-INC/wave-stage0)。编译器目录需同时包含 `wave0.exe` 和 `system/` 下的 `machine.wave`、`x86.wave`、`elf_object.wave`。可用 `-WaveCompiler` 指定另一份配套编译器。WSL 需要能在项目目录执行生成的 ELF。QEMU 只在启动或验收时使用。
@@ -129,7 +137,7 @@ Windows 上先在独立目录启动 Wave 已有的 `wave_gpud.exe`。它使用 N
 
 ## 命令
 
-`help` `search` `cd` `pwd` `cat` `mkdir` `rm` `cp` `mv` `echo` `touch` `head` `tail` `wc` `grep` `find` `date` `sleep` `df` `du` `sort` `uniq` `cut` `tr` `tee` `more` `diff` `basename` `dirname` `hexdump` `uname` `ps` `top` `free` `fate` `mode` `gpu` `store` `preserve` `gc` `organize` `net` `ping` `audio` `usb` `disk` `hw` `drivers` `boot` `probe` `time` `pid` `run` `compile` `clear` `exit`
+`help` `search` `cd` `pwd` `cat` `mkdir` `rm` `cp` `mv` `echo` `touch` `head` `tail` `wc` `grep` `find` `date` `sleep` `df` `du` `sort` `uniq` `cut` `tr` `tee` `more` `diff` `basename` `dirname` `hexdump` `uname` `ps` `top` `free` `fate` `mode` `gpu` `fatebus` `store` `preserve` `gc` `organize` `net` `ping` `audio` `usb` `disk` `hw` `drivers` `boot` `probe` `time` `pid` `run` `compile` `clear` `exit`
 
 `whoami` `passwd` `chmod` `kill` `send` `recv` `halt` `reboot`
 

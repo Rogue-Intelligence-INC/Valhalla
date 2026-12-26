@@ -64,6 +64,30 @@ fn lp_write reg value {
     }
     poke32(0xfee00000 - 0x600000 + reg, value)
 }
+fn sm_fb_sync apic_id {
+    fw = peek32(12548)
+    al = peek32(12552)
+    poke32(0x2F01040 - 0x600000, fw)
+    poke32(0x2F01044 - 0x600000, al)
+    poke32(12612, fw)
+    poke32(12616, al)
+    ? peek32(0x2F00000 - 0x600000) != 0x46425553 -> 0
+    idx = apic_id % 256
+    when idx < 0 { idx = 0 }
+    ent = 0x2F00100 - 0x600000 + idx * 4
+    ? peek32(ent) < 64 -> 1
+    cnt = peek32(0x2F00028 - 0x600000)
+    ? cnt >= 64 -> 0
+    ring = 0x2F10000 - 0x600000 + cnt * 4096
+    poke64(ring + 0, 0)
+    poke64(ring + 8, 0)
+    poke64(ring + 16, 0)
+    poke64(ring + 24, apic_id)
+    poke32(ent, cnt)
+    poke32(0x2F00028 - 0x600000, cnt + 1)
+    -> 1
+}
+
 fn sm_apic_id {
     ? sm_x2apic() == 1 -> bare.rdmsr(0x802) % 4294967296
     -> lp_read(32) / 16777216 % 256
@@ -235,6 +259,7 @@ fn sm_tables state {
     }
     # 12552 is the allocated core count (BSP plus attempted AP slots).
     poke32(12552, 1)
+    sm_fb_sync(sm_apic_id())
     job_slot = sm_alloc(state, cap * 8, 8)
     ? job_slot == 0 -> 0
     job_live = sm_alloc(state, cap * 8, 8)
@@ -431,6 +456,7 @@ fn sm_start state id {
     sm_write_at(sm_read(state, 160) + core * 8, id)
     sm_write(state, 40, slot + 1)
     poke32(12552, slot + 2)
+    sm_fb_sync(id)
     cr3 = bare.call(sm_read_at(rt + 96), core)
     bare.call(sm_read_at(rt + 112), state + 1376, state + 1384, state + 1392, state + 1400)
     gdt = 28928 - 0x600000

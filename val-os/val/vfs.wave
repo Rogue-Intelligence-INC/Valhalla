@@ -808,7 +808,7 @@ fn vfs_journal_commit off n src {
     vfs_su32(20, vfs_jsum(n))
     ? vfs_sec_wr(vfs_jbase, vfs_sec) != 0 -> 0 - 1
     ? vfs_sec_wr(vfs_jbase + 1, vfs_j) != 0 -> 0 - 1
-    vfs_vol_wr(off, n, vfs_j)
+    ? vfs_vol_wr(off, n, vfs_j) != n -> 0 - 1
     ? vfs_sec_rd(vfs_jbase, vfs_sec) != 0 -> 0 - 1
     vfs_su32(8, 0)
     ? vfs_sec_wr(vfs_jbase, vfs_sec) != 0 -> 0 - 1
@@ -836,7 +836,7 @@ fn vfs_journal_replay {
         vfs_sec_wr(vfs_jbase, vfs_sec)
         -> 0
     }
-    vfs_vol_wr(off, n, vfs_j)
+    ? vfs_vol_wr(off, n, vfs_j) != n -> 0
     ? vfs_sec_rd(vfs_jbase, vfs_sec) != 0 -> 0
     vfs_su32(8, 0)
     vfs_sec_wr(vfs_jbase, vfs_sec)

@@ -124,6 +124,8 @@ fn fa_dispatch state {
     }
     usage = peek64(888832 + 72)
     when usage == 0 { usage = dt / 64 }
+    prev_u = fa(136)
+    when prev_u != 0 { usage = (prev_u + usage) / 2 }
     usage = fa_clamp(usage)
     fa_put(136, usage)
     gain = 0

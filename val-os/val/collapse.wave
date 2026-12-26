@@ -1,0 +1,539 @@
+# Val-OS Wave Collapse: 5-Stage W^X-Verified Dynamic Specialization Pipeline.
+# Lives at unused physical page 0x2F0F000..0x2F0FFFF (4 KiB, between Mathematics
+# 0x2F0E000..0x2F0EFFF and O-Ring 0x2F10000..0x2F4FFFF). Zero overlap with P1/P2/P3.
+#
+# Physical layout inside 0x2F0F000..0x2F0FFFF:
+#   0x2F0F000..0x2F0F0FF  Directory Header (magic 0x57434F4C "WCOL")
+#   0x2F0F100..0x2F0F17F  Slot 0 Descriptor (128 B, strictly 8-byte aligned)
+#   0x2F0F180..0x2F0F1FF  Slot 1 Descriptor (128 B, strictly 8-byte aligned)
+#   0x2F0F400..0x2F0F7FF  Slot 0 Code Buffer (1 KiB, double-buffered)
+#   0x2F0F800..0x2F0FBFF  Slot 1 Code Buffer (1 KiB, double-buffered)
+#
+# Strict 5-stage pipeline:
+#   1. Verified Protocol Skeleton (unknown/probed hardware maps to verified skeleton only)
+#   2. Voyager / Fate Parameter Specialization (reads verified 0x2F0C080 record)
+#   3. Wave Code Generation into RW+NX inactive staging slot (perm_w=1, perm_x=0)
+#   4. Structural Opcode / ABI / Bounds / W^X Verifier -> atomic RW+NX to RX flip (perm_w=0, perm_x=1)
+#   5. Atomic Publish, inflight==0 Retirement & Verified-RX Rollback + FateBus sync
+
+use val/voyager
+
+fn wc_base -> 0x2F0F000
+fn wc_slot_desc idx -> 0x2F0F100 + idx * 128
+fn wc_slot_code idx -> 0x2F0F400 + idx * 1024
+
+fn wc_r8 phys -> peek(phys - 0x600000)
+fn wc_w8 phys v { poke(phys - 0x600000, v) }
+
+fn wc_violation {
+    wb = wc_base()
+    fb_w32(wb + 36, fb_r32(wb + 36) + 1)
+    fb_h_record_violation()
+    -> 0
+}
+
+fn wc_ensure_init {
+    fb_ensure_init()
+    vg_ensure_init()
+    wb = wc_base()
+    ? fb_r32(wb) == 0x57434F4C -> 1
+
+    fb_w32(wb + 4, 1)
+    fb_w32(wb + 8, 0xFFFFFFFF)
+    fb_w32(wb + 12, 0xFFFFFFFF)
+    fb_w64(wb + 16, 0)
+    fb_w64(wb + 24, 0)
+    fb_w32(wb + 32, 0)
+    fb_w32(wb + 36, 0)
+    fb_w64(wb + 40, 0)
+    fb_w64(wb + 48, 0)
+    fb_w64(wb + 56, 0)
+    fb_w64(wb + 64, 0)
+    fb_w64(wb + 72, 0)
+    fb_w64(wb + 80, 0)
+    fb_w32(wb + 88, 0)
+    fb_w32(wb + 92, 0)
+    fb_w64(wb + 96, 0)
+    fb_w64(wb + 104, 0)
+    fb_w64(wb + 112, 0)
+    fb_w32(wb + 120, 0)
+    fb_w32(wb + 124, 0)
+    fb_w64(wb + 128, 0)
+
+    i = 0
+    loop {
+        when i >= 2 { break }
+        sd = wc_slot_desc(i)
+        fb_w32(sd + 0, 0)
+        fb_w32(sd + 4, 0)
+        fb_w64(sd + 8, wc_slot_code(i))
+        fb_w32(sd + 16, 0)
+        fb_w32(sd + 20, 1024)
+        fb_w64(sd + 24, 0)
+        fb_w32(sd + 32, 0)
+        fb_w32(sd + 36, 0)
+        fb_w32(sd + 40, 0)
+        fb_w32(sd + 44, 0)
+        fb_w64(sd + 48, 0)
+        fb_w64(sd + 56, 0)
+        fb_w32(sd + 64, 0)
+        fb_w32(sd + 68, 0)
+        fb_w32(sd + 72, 0)
+        fb_w32(sd + 76, 0)
+        i = i + 1
+    }
+
+    fb_w32(wb, 0x57434F4C)
+    -> 1
+}
+
+# ── Stage 1: Verified Protocol Skeletons ──────────────────────────────
+# Maps device class (including unknown class 14) strictly to a verified skeleton:
+#   1 = SKEL_GENERIC_UNKNOWN   2 = SKEL_BLOCK_IO   3 = SKEL_NET_RING
+#   4 = SKEL_GPU_DISPATCH      5 = SKEL_TILE_SCHED
+fn wc_skel_for_class dev_class {
+    when dev_class == 1 || dev_class == 2 { -> 2 }
+    when dev_class == 3 || dev_class == 4 { -> 3 }
+    when dev_class == 5 || dev_class == 6 { -> 4 }
+    when dev_class == 7 { -> 5 }
+    -> 1
+}
+
+fn wc_skel_check skel_id bk pk sk qk {
+    ? skel_id < 1 || skel_id > 5 -> 0
+    ? bk < 1 || bk > 64 -> 0
+    ? pk < 1 || pk > 32 -> 0
+    ? sk < 8 || sk > 200 -> 0
+    ? qk < 1 || qk > 64 -> 0
+    -> 1
+}
+
+# ── Stage 2: Voyager / Fate Parameter Specialization Gate ─────────────
+fn wc_spec_valid skel_id {
+    inc = vg_incumbent()
+    ? fb_r32(inc + 36) != 1 -> 0
+    bk = fb_r32(inc + 16)
+    pk = fb_r32(inc + 20)
+    sk = fb_r32(inc + 24)
+    qk = fb_r32(inc + 28)
+    -> wc_skel_check(skel_id, bk, pk, sk, qk)
+}
+
+# Pick inactive staging slot (never overwrite active slot or a slot with inflight > 0)
+fn wc_pick_staging {
+    wb = wc_base()
+    act = fb_r32(wb + 8)
+    cand = 0
+    when act == 0 { cand = 1 }
+    sd = wc_slot_desc(cand)
+    ? fb_r32(sd + 32) != 0 -> 0 - 1
+    -> cand
+}
+
+# ── Stage 3: Wave Code Generation (RW + NX staging slot ONLY) ─────────
+fn wc_emit_u32 addr v {
+    wc_w8(addr + 0, v % 256)
+    wc_w8(addr + 1, (v / 256) % 256)
+    wc_w8(addr + 2, (v / 65536) % 256)
+    wc_w8(addr + 3, (v / 16777216) % 256)
+}
+
+fn wc_zero_slot slot {
+    sd = wc_slot_desc(slot)
+    ca = fb_r64(sd + 8)
+    ln = fb_r32(sd + 16)
+    when ln > 1024 { ln = 1024 }
+    i = 0
+    loop {
+        when i >= ln { break }
+        wc_w8(ca + i, 0)
+        i = i + 1
+    }
+    fb_w32(sd + 16, 0)
+    fb_w32(sd + 36, 0)
+    fb_w32(sd + 40, 0)
+    fb_w32(sd + 0, 0)
+    fb_w64(sd + 56, 0)
+    -> 0
+}
+
+# Transition inactive slot strictly to RW+NX (perm_w=1, perm_x=0) and emit
+# specialized x86-64 code:
+#   48 69 C7 <u32 batch_k>                 ; imul rax, rdi, batch_k
+#   48 05    <u32 (prefetch_k*16+queue_k)> ; add  rax, bias
+#   C3                                     ; ret
+fn wc_stage_generate slot skel_id {
+    wc_ensure_init()
+    ? slot < 0 || slot > 1 -> 0
+    ? wc_spec_valid(skel_id) != 1 -> 0
+    sd = wc_slot_desc(slot)
+    ? fb_r32(sd + 32) != 0 -> 0
+
+    inc = vg_incumbent()
+    bk = fb_r32(inc + 16)
+    pk = fb_r32(inc + 20)
+    sk = fb_r32(inc + 24)
+    qk = fb_r32(inc + 28)
+    sgen = fb_r64(inc + 40)
+
+    # Strict W^X staging permission: RW + NX (perm_w=1, perm_x=0)
+    fb_w32(sd + 40, 0)
+    fb_w32(sd + 36, 1)
+    fb_w32(sd + 0, 1)
+    fb_w32(sd + 4, skel_id)
+    fb_w64(sd + 48, sgen)
+    fb_w64(sd + 56, 0x8000000000000003)
+    fb_w32(sd + 64, bk)
+    fb_w32(sd + 68, pk)
+    fb_w32(sd + 72, sk)
+    fb_w32(sd + 76, qk)
+
+    ca = fb_r64(sd + 8)
+    bias = pk * 16 + qk
+    # imul rax, rdi, imm32 (48 69 C7 <bk>)
+    wc_w8(ca + 0, 0x48)
+    wc_w8(ca + 1, 0x69)
+    wc_w8(ca + 2, 0xC7)
+    wc_emit_u32(ca + 3, bk)
+    # add rax, imm32 (48 05 <bias>)
+    wc_w8(ca + 7, 0x48)
+    wc_w8(ca + 8, 0x05)
+    wc_emit_u32(ca + 9, bias)
+    # ret (C3)
+    wc_w8(ca + 13, 0xC3)
+
+    fb_w32(sd + 16, 14)
+    -> 14
+}
+
+# ── Stage 4: Structural Opcode / Bounds / ABI / W^X Verifier ──────────
+fn wc_is_forbidden_byte b {
+    # cli(FA), sti(FB), hlt(F4), int(CD), in/out(E4..E7, EC..EF), indirect FF
+    when b == 0xFA || b == 0xFB || b == 0xF4 || b == 0xCD || b == 0xFF { -> 1 }
+    when b >= 0xE4 && b <= 0xE7 { -> 1 }
+    when b >= 0xEC && b <= 0xEF { -> 1 }
+    -> 0
+}
+
+fn wc_verify_and_flip_rx slot {
+    wc_ensure_init()
+    wb = wc_base()
+    ? slot < 0 || slot > 1 -> 0
+    sd = wc_slot_desc(slot)
+    # Must be in STAGING_RW with strict W^X (perm_w==1, perm_x==0)
+    when fb_r32(sd + 0) != 1 || fb_r32(sd + 36) != 1 || fb_r32(sd + 40) != 0 {
+        wc_violation()
+        -> 0
+    }
+    ca = fb_r64(sd + 8)
+    ln = fb_r32(sd + 16)
+    ok = 1
+    when ln < 1 || ln > 1024 { ok = 0 }
+    when ok == 1 && wc_r8(ca + ln - 1) != 0xC3 { ok = 0 }
+
+    # Structural instruction decode over verified skeleton ISA subset
+    off = 0
+    chk = 0x5743
+    loop {
+        when ok == 0 || off >= ln { break }
+        b0 = wc_r8(ca + off)
+        when wc_is_forbidden_byte(b0) != 0 {
+            ok = 0
+            break
+        }
+        # Reject 2-byte privileged 0x0F sequences (syscall 05, lgdt/lidt 01, wrmsr 30, rdmsr 32)
+        when b0 == 0x0F {
+            ok = 0
+            break
+        }
+        # Allowed verified skeleton instructions:
+        #   90 (nop, 1B), C3 (ret, 1B),
+        #   48 69 C7 <u32> (imul rax,rdi,imm32, 7B),
+        #   48 05 <u32> (add rax,imm32, 6B),
+        #   48 89 F8 (mov rax,rdi, 3B)
+        step = 0
+        when b0 == 0x90 || b0 == 0xC3 {
+            step = 1
+        } otherwise {
+            when b0 == 0x48 && off + 2 < ln {
+                b1 = wc_r8(ca + off + 1)
+                b2 = wc_r8(ca + off + 2)
+                when b1 == 0x69 && b2 == 0xC7 && off + 7 <= ln { step = 7 }
+                when b1 == 0x05 && off + 6 <= ln { step = 6 }
+                when b1 == 0x89 && b2 == 0xF8 && off + 3 <= ln { step = 3 }
+            }
+        }
+        when step == 0 {
+            ok = 0
+            break
+        }
+        # Mix decoded bytes into checksum
+        k = 0
+        loop {
+            when k >= step { break }
+            chk = (chk * 33 + wc_r8(ca + off + k)) % 1000000007
+            k = k + 1
+        }
+        off = off + step
+    }
+
+    # Check H-Block & skeleton parameter envelope
+    when ok == 1 {
+        when wc_skel_check(fb_r32(sd + 4), fb_r32(sd + 64), fb_r32(sd + 68), fb_r32(sd + 72), fb_r32(sd + 76)) != 1 {
+            ok = 0
+        }
+    }
+
+    when ok == 0 {
+        # Reject cleanly: scrub staging buffer, increment rejected, NEVER flip to X
+        wc_zero_slot(slot)
+        fb_w64(wb + 56, fb_r64(wb + 56) + 1)
+        wc_sync_cert()
+        -> 0
+    }
+
+    # Atomic W^X transition: clear W FIRST, then set X (perm_w=0, perm_x=1, RO+RX)
+    fb_w32(sd + 36, 0)
+    fb_w32(sd + 44, chk)
+    fb_w64(sd + 56, 0x0000000000000001)
+    fb_w32(sd + 40, 1)
+    fb_w32(sd + 0, 2)
+    -> 1
+}
+
+# ── Stage 5: Atomic Publish, inflight==0 Retirement & Rollback ────────
+fn wc_sync_cert {
+    wb = wc_base()
+    inc = vg_incumbent()
+    pubs = fb_r64(wb + 40)
+    rets = fb_r64(wb + 48)
+    viol = fb_r32(wb + 36)
+    deff = fb_r64(inc + 56)
+    aq = fb_r32(inc + 32)
+    fb_cert_update(5, pubs, rets, 64, viol, fb_r64(wb + 64), deff, aq)
+    -> pubs
+}
+
+fn wc_publish slot apic_id {
+    wc_ensure_init()
+    wb = wc_base()
+    ? slot < 0 || slot > 1 -> 0
+    sd = wc_slot_desc(slot)
+    # Must be VERIFIED_RX with strict W^X (perm_w==0, perm_x==1)
+    when fb_r32(sd + 0) != 2 || fb_r32(sd + 36) != 0 || fb_r32(sd + 40) != 1 {
+        wc_violation()
+        -> 0
+    }
+
+    old_act = fb_r32(wb + 8)
+    old_gen = fb_r64(wb + 16)
+    new_gen = old_gen + 1
+
+    fb_w64(sd + 24, new_gen)
+    fb_w32(wb + 12, old_act)
+    fb_w64(wb + 24, old_gen)
+    fb_w32(wb + 8, slot)
+    fb_w64(wb + 16, new_gen)
+    fb_w64(wb + 40, fb_r64(wb + 40) + 1)
+
+    # Publish via FateBus 4-step P-DoubleBuf & emit O-Ring kind=4 observation
+    hb = fb_h_base()
+    h_lim = fb_r64(hb + 48)
+    when h_lim <= 0 { h_lim = 16 }
+    pb = fb_p_base()
+    p_old = fb_r64(pb + 8)
+    inc = vg_incumbent()
+    aq = fb_r32(inc + 32)
+    g1 = fb_policy_prepare(700, 500, 600, 3, h_lim, aq + new_gen * 16)
+    when g1 == p_old + 1 {
+        when fb_policy_validate() == 1 {
+            when fb_policy_publish(g1) == g1 {
+                fb_policy_retire(p_old)
+                fb_w64(wb + 104, g1)
+            }
+        }
+    }
+    fb_oring_push(apic_id, 4, new_gen, slot, aq)
+    wc_sync_cert()
+    -> new_gen
+}
+
+fn wc_enter slot {
+    ? slot < 0 || slot > 1 -> 0
+    sd = wc_slot_desc(slot)
+    fb_w32(sd + 32, fb_r32(sd + 32) + 1)
+    -> fb_r32(sd + 32)
+}
+
+fn wc_exit slot {
+    ? slot < 0 || slot > 1 -> 0
+    sd = wc_slot_desc(slot)
+    c = fb_r32(sd + 32)
+    when c > 0 { fb_w32(sd + 32, c - 1) }
+    -> fb_r32(sd + 32)
+}
+
+# Retire old_slot ONLY when inflight == 0 (never retire active slot!)
+fn wc_retire old_slot {
+    wc_ensure_init()
+    wb = wc_base()
+    ? old_slot < 0 || old_slot > 1 -> 0
+    ? fb_r32(wb + 8) == old_slot -> 0
+    sd = wc_slot_desc(old_slot)
+    ? fb_r32(sd + 32) != 0 -> 0
+    fb_w32(sd + 40, 0)
+    fb_w32(sd + 36, 0)
+    fb_w32(sd + 0, 3)
+    fb_w64(wb + 48, fb_r64(wb + 48) + 1)
+    wc_sync_cert()
+    -> 1
+}
+
+# Atomic rollback to verified RX prev_slot without violating W^X
+fn wc_rollback {
+    wc_ensure_init()
+    wb = wc_base()
+    prev = fb_r32(wb + 12)
+    ? prev > 1 -> 0
+    ps = wc_slot_desc(prev)
+    ? fb_r32(ps + 0) != 2 || fb_r32(ps + 36) != 0 || fb_r32(ps + 40) != 1 -> 0
+    cur = fb_r32(wb + 8)
+    cur_g = fb_r64(wb + 16)
+    prev_g = fb_r64(wb + 24)
+    fb_w32(wb + 8, prev)
+    fb_w64(wb + 16, prev_g)
+    fb_w32(wb + 12, cur)
+    fb_w64(wb + 24, cur_g)
+    fb_w64(wb + 64, fb_r64(wb + 64) + 1)
+    wc_sync_cert()
+    -> 1
+}
+
+# Execute active verified RX slot on the real x86-64 CPU via hw_native op 90
+fn wc_exec_active arg0 {
+    wb = wc_base()
+    slot = fb_r32(wb + 8)
+    ? slot > 1 -> 0 - 1
+    wc_enter(slot)
+    res = syscall.hw(90, slot, arg0)
+    wc_exit(slot)
+    fb_w64(wb + 72, fb_r64(wb + 72) + 1)
+    fb_w64(wb + 80, res)
+    -> res
+}
+
+# Full end-to-end 5-stage collapse for a verified skeleton
+fn wc_collapse skel_id apic_id {
+    slot = wc_pick_staging()
+    ? slot < 0 -> 0
+    ? wc_stage_generate(slot, skel_id) <= 0 -> 0
+    ? wc_verify_and_flip_rx(slot) != 1 -> 0
+    -> wc_publish(slot, apic_id)
+}
+
+# Called by val/adapt.wave: maps any discovered/unknown device strictly to a
+# verified protocol skeleton and binds it through the 5-stage Wave Collapse pipeline.
+fn wc_adapt_bind dev_class vendor device {
+    wc_ensure_init()
+    wb = wc_base()
+    skel = wc_skel_for_class(dev_class)
+    g = wc_collapse(skel, 0)
+    when g > 0 {
+        fb_w64(wb + 96, fb_r64(wb + 96) + 1)
+        -> skel
+    }
+    -> 0
+}
+
+# ── P4 Boot Self-Test (deterministic, idempotent) ─────────────────────
+fn wc_boot_selftest {
+    wc_ensure_init()
+    wb = wc_base()
+    ? fb_r32(wb + 32) != 0 -> 1
+
+    # 1. Stage 1..5 valid Voyager-specialized x86-64 generation + REAL CPU execution
+    g1 = wc_collapse(1, 0)
+    ? g1 == 0 -> 0
+    inc = vg_incumbent()
+    expected = 10 * fb_r32(inc + 16) + fb_r32(inc + 20) * 16 + fb_r32(inc + 28)
+    got = wc_exec_active(10)
+    ? got != expected -> 0
+    fb_w32(wb + 88, 1)
+
+    # 2. Unsafe payload rejection test (cli; hlt; wrmsr; ret -> MUST be rejected, never X)
+    bad_slot = wc_pick_staging()
+    ? bad_slot < 0 -> 0
+    bsd = wc_slot_desc(bad_slot)
+    fb_w32(bsd + 40, 0)
+    fb_w32(bsd + 36, 1)
+    fb_w32(bsd + 0, 1)
+    fb_w32(bsd + 4, 1)
+    bca = fb_r64(bsd + 8)
+    wc_w8(bca + 0, 0xFA)
+    wc_w8(bca + 1, 0xF4)
+    wc_w8(bca + 2, 0x0F)
+    wc_w8(bca + 3, 0x30)
+    wc_w8(bca + 4, 0xC3)
+    fb_w32(bsd + 16, 5)
+    ? wc_verify_and_flip_rx(bad_slot) != 0 -> 0
+    ? fb_r32(bsd + 40) != 0 -> 0
+    ? fb_r64(wb + 56) < 1 -> 0
+
+    # 3. Publish 2nd verified RX generation, test inflight==1 blocks retire, then inflight==0 retires
+    old_slot = fb_r32(wb + 8)
+    g2 = wc_collapse(5, 0)
+    ? g2 <= g1 -> 0
+    wc_enter(old_slot)
+    ? wc_retire(old_slot) != 0 -> 0
+    fb_w32(wb + 92, 1)
+    wc_exit(old_slot)
+    ? wc_retire(old_slot) != 1 -> 0
+
+    # 4. Publish 3rd verified RX gen so prev_slot is verified RX, test atomic rollback, then re-publish
+    g3 = wc_collapse(2, 0)
+    ? g3 <= g2 -> 0
+    ? wc_rollback() != 1 -> 0
+    ? fb_r64(wb + 64) < 1 -> 0
+    # Re-execute after rollback to prove rolled-back slot is genuinely valid RX!
+    got_rb = wc_exec_active(10)
+    ? got_rb != expected -> 0
+
+    # Final check: zero violations across Collapse and P-DoubleBuf
+    ? fb_r32(wb + 36) != 0 -> 0
+    ? fb_r32(fb_p_base() + 44) != 0 -> 0
+
+    wc_sync_cert()
+    fb_w32(wb + 32, 1)
+    -> 1
+}
+
+# ── Phase B Step 5: Dynamic Offload & On-Demand Reload of Compiled W^X Cache ──
+fn wc_offload_idle cur_ep idle_thresh {
+    wc_ensure_init()
+    wb = wc_base()
+    ? fb_r32(wb + 120) != 0 -> 0
+    active = fb_r32(wb + 8)
+    when active < 2 {
+        sd = wc_slot_desc(active)
+        ? fb_r32(sd + 32) != 0 -> 0
+    }
+    last_ep = fb_r64(wb + 112)
+    ? cur_ep - last_ep < idle_thresh -> 0
+    fb_w32(wb + 120, 1)
+    fb_w32(wb + 124, fb_r32(wb + 124) + 1)
+    -> 1
+}
+
+fn wc_ensure_resident cur_ep {
+    wc_ensure_init()
+    wb = wc_base()
+    fb_w64(wb + 112, cur_ep)
+    ? fb_r32(wb + 120) == 0 -> 1
+    g = wc_collapse(1, 0)
+    when g > 0 {
+        fb_w32(wb + 120, 0)
+        fb_w64(wb + 128, fb_r64(wb + 128) + 1)
+        -> 1
+    }
+    -> 0
+}

@@ -7,6 +7,14 @@
 
 use val/gpu
 use val/http
+use val/fate_app
+
+fn web_fate_pace items {
+    fa_register(16)
+    b = fa_budget(5, items)
+    fa_emit(5, items, b)
+    -> b
+}
 
 buf web_raw 8192
 buf web_text 4096

@@ -1,0 +1,229 @@
+# Val-OS Upper Cost, Ownership & Independent Replay Algebra.
+# Lives in out/val.wave (NOT compiled into Ring-0 valkern.bin).
+# Stores FateAlgebraMeta inside free 8-byte-aligned space of Mathematics page:
+#   0x2F0E400..0x2F0E5FF  FateAlgebraMeta (512 B, strictly 8-byte aligned)
+#   0x2F0E600..0x2F0E6FF  Recent GPU latency ring (16 x i64 = 128 B)
+# Zero overlap with val/math.wave (0x2F0E000..0x2F0E0FF) or collapse (0x2F0F000).
+#
+# FateAlgebraMeta layout (base = 0x2F0E400):
+#   +0   u32 magic (0x46414C47 "FALG")    +4   u32 version (1)
+#   +8   u64 t_cpu_ema_ns                 +16  u64 t_gpu_ema_us
+#   +24  u64 t_bridge_ema_us              +32  u64 breakeven_n (n*)
+#   +40  u64 unified_min_batch            +48  u64 seq_class
+#   +56  u64 anomaly_score                +64  u64 owned_gates_passed
+#   +72  u64 abstain_cnt                  +80  u64 replayed_cnt
+#   +88  u64 ring_count                   +96  u64 batch_gpu_dispatches
+#   +104 u64 single_cpu_routed            +112 u64 overflow_abstains
+
+use val/eq_lib
+
+fn fa_alg_base -> 0x2F0E400
+fn fa_alg_ring -> 0x2F0E600
+
+fn fa_alg_ensure_init {
+    m_ensure_init()
+    ab = fa_alg_base()
+    ? fb_r32(ab) == 0x46414C47 -> 1
+    fb_w32(ab + 4, 1)
+    fb_w64(ab + 8, 400)
+    fb_w64(ab + 16, 0)
+    fb_w64(ab + 24, 0)
+    fb_w64(ab + 32, 64)
+    fb_w64(ab + 40, 64)
+    fb_w64(ab + 48, 0)
+    fb_w64(ab + 56, 0)
+    fb_w64(ab + 64, 0)
+    fb_w64(ab + 72, 0)
+    fb_w64(ab + 80, 0)
+    fb_w64(ab + 88, 0)
+    fb_w64(ab + 96, 0)
+    fb_w64(ab + 104, 0)
+    fb_w64(ab + 112, 0)
+    i = 0
+    loop {
+        when i >= 16 { break }
+        fb_w64(fa_alg_ring() + i * 8, 0)
+        i = i + 1
+    }
+    fb_w32(ab, 0x46414C47)
+    -> 1
+}
+
+# Synchronize single unified_min_batch with kernel gpu_min_batch (0xE0000+0xF0)
+# and Mathematics mb+216 so there is zero split-brain between layers.
+fn fa_sync_min_batch {
+    fa_alg_ensure_init()
+    ab = fa_alg_base()
+    mb = m_base()
+    kmin = peek64(0xe0000 + 0xf0)
+    umin = fb_r64(ab + 40)
+    when kmin >= 4 && kmin <= 4096 {
+        umin = kmin
+        fb_w64(ab + 40, umin)
+    }
+    when umin < 4 || umin > 4096 {
+        umin = 64
+        fb_w64(ab + 40, umin)
+    }
+    fb_w32(mb + 216, umin)
+    -> umin
+}
+
+fn fa_set_min_batch v {
+    fa_alg_ensure_init()
+    ab = fa_alg_base()
+    mb = m_base()
+    clamped = m_clamp(v, 4, 4096)
+    fb_w64(ab + 40, clamped)
+    fb_w32(mb + 216, clamped)
+    poke64(0xe0000 + 0xf8, clamped)
+    -> clamped
+}
+
+fn fa_record_cpu_sample ns {
+    fa_alg_ensure_init()
+    ab = fa_alg_base()
+    when ns < 10 { ns = 10 }
+    prev = fb_r64(ab + 8)
+    when prev <= 0 { prev = ns }
+    fb_w64(ab + 8, m_ema(prev, ns, 250))
+    -> fb_r64(ab + 8)
+}
+
+fn fa_record_gpu_sample total_us bridge_us n_lanes {
+    fa_alg_ensure_init()
+    ab = fa_alg_base()
+    prev_g = fb_r64(ab + 16)
+    when prev_g == 0 { prev_g = total_us }
+    ema_g = m_ema(prev_g, total_us, 300)
+    fb_w64(ab + 16, ema_g)
+
+    eff_b = bridge_us
+    when eff_b <= 0 { eff_b = total_us }
+    prev_b = fb_r64(ab + 24)
+    when prev_b == 0 { prev_b = eff_b }
+    ema_b = m_ema(prev_b, eff_b, 300)
+    fb_w64(ab + 24, ema_b)
+
+    # Shift sliding window of up to 8 recent GPU latency samples
+    rc = fb_r64(ab + 88)
+    ring = fa_alg_ring()
+    when rc < 8 {
+        fb_w64(ring + rc * 8, total_us)
+        rc = rc + 1
+        fb_w64(ab + 88, rc)
+    } otherwise {
+        i = 0
+        loop {
+            when i >= 7 { break }
+            fb_w64(ring + i * 8, fb_r64(ring + (i + 1) * 8))
+            i = i + 1
+        }
+        fb_w64(ring + 56, total_us)
+    }
+
+    sc = eq_classify_seq(ring, rc)
+    fb_w64(ab + 48, sc)
+
+    # Adaptive variance threshold: (ema_g / 2)^2 with floor 1,000,000 us^2
+    half_g = ema_g / 2
+    when half_g > 1000000 { half_g = 1000000 }
+    vth = half_g * half_g
+    when vth < 1000000 { vth = 1000000 }
+    anom = eq_variance_anomaly(ring, rc, vth)
+    fb_w64(ab + 56, anom)
+
+    # Recompute break-even n* from measured bridge latency vs CPU/GPU per-lane cost
+    cpu_per_lane = fb_r64(ab + 8) / 4
+    when cpu_per_lane < 25 { cpu_per_lane = 25 }
+    gpu_per_lane = 5
+    n_star = eq_breakeven_n(ema_b, gpu_per_lane, cpu_per_lane)
+    fb_w64(ab + 32, n_star)
+    -> n_star
+}
+
+# Ownership gate: only owned algebraic shapes may request offload
+#   1 = vec4_dot, 2 = batch_dot, 3 = cos_sim4, 4 = deff
+fn fa_is_owned_shape shape_id {
+    ? shape_id >= 1 && shape_id <= 4 -> 1
+    -> 0
+}
+
+# i64 overflow guard for 4-element dot accumulation (|x| <= 1e9 => 4*1e18 < i64_max)
+fn fa_vec4_safe a0 a1 a2 a3 b0 b1 b2 b3 {
+    lim = 1000000000
+    ok = 1
+    when m_abs(a0) > lim || m_abs(a1) > lim || m_abs(a2) > lim || m_abs(a3) > lim { ok = 0 }
+    when m_abs(b0) > lim || m_abs(b1) > lim || m_abs(b2) > lim || m_abs(b3) > lim { ok = 0 }
+    when ok == 0 {
+        fa_alg_ensure_init()
+        ab = fa_alg_base()
+        fb_w64(ab + 112, fb_r64(ab + 112) + 1)
+        fb_w64(ab + 72, fb_r64(ab + 72) + 1)
+    }
+    -> ok
+}
+
+# i64 overflow guard for batched dot accumulation (n <= 256, |x| <= 1e8 => 256*1e16 < i64_max)
+fn fa_buf_safe a_buf b_buf n {
+    ? n <= 0 || n > 256 -> 0
+    lim = 100000000
+    i = 0
+    loop {
+        when i >= n { break }
+        av = peek64(a_buf + i * 8)
+        bv = peek64(b_buf + i * 8)
+        when m_abs(av) > lim || m_abs(bv) > lim {
+            fa_alg_ensure_init()
+            ab = fa_alg_base()
+            fb_w64(ab + 112, fb_r64(ab + 112) + 1)
+            fb_w64(ab + 72, fb_r64(ab + 72) + 1)
+            -> 0
+        }
+        i = i + 1
+    }
+    -> 1
+}
+
+# Unified offload decision: ownership + unified_min_batch + anomaly + cost guard.
+# Small ops (logical_n < unified_min_batch) explicitly abstain and stay on CPU.
+fn fa_should_offload logical_n shape_id {
+    fa_alg_ensure_init()
+    ab = fa_alg_base()
+    when fa_is_owned_shape(shape_id) == 0 {
+        fb_w64(ab + 72, fb_r64(ab + 72) + 1)
+        -> 0
+    }
+    umin = fa_sync_min_batch()
+    when logical_n < umin {
+        fb_w64(ab + 72, fb_r64(ab + 72) + 1)
+        fb_w64(ab + 104, fb_r64(ab + 104) + 1)
+        -> 0
+    }
+    rc = fb_r64(ab + 88)
+    anom = fb_r64(ab + 56)
+    when rc >= 4 && anom > 900 {
+        fb_w64(ab + 72, fb_r64(ab + 72) + 1)
+        -> 0
+    }
+    ema_g = fb_r64(ab + 16)
+    when ema_g > 100000 {
+        fb_w64(ab + 72, fb_r64(ab + 72) + 1)
+        -> 0
+    }
+    fb_w64(ab + 64, fb_r64(ab + 64) + 1)
+    -> 1
+}
+
+# Independent deterministic replay gate
+fn fa_verify_replay gpu_val cpu_val {
+    fa_alg_ensure_init()
+    ab = fa_alg_base()
+    fb_w64(ab + 80, fb_r64(ab + 80) + 1)
+    when gpu_val == cpu_val {
+        fb_w64(ab + 64, fb_r64(ab + 64) + 1)
+        -> 1
+    }
+    fb_w64(ab + 72, fb_r64(ab + 72) + 1)
+    -> 0
+}

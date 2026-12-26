@@ -1,0 +1,393 @@
+# Val-OS Voyager: Bounded Exploration, Parameter Specialization & Safe Rollback.
+# Lives at unused physical window 0x2F0C000..0x2F0DFFF (8 KiB, between Cert-Block
+# 0x2F08000..0x2F0BFFF and Mathematics 0x2F0E000 / O-Ring 0x2F10000).
+# Every 64-bit field is strictly 8-byte aligned.
+#
+# Incumbent Verified Parameter Tuple (0x2F0C080, 64 bytes — P4 adapt/Wave Collapse ready):
+#   +0x00 u32 w_bh        +0x04 u32 w_mb        +0x08 u32 w_mn        +0x0C u32 w_bf
+#   +0x10 u32 batch_k     +0x14 u32 prefetch_k  +0x18 u32 slice_k     +0x1C u32 queue_k
+#   +0x20 u32 active_q    +0x24 u32 verified    +0x28 u64 spec_gen    +0x30 u64 spec_score
+#   +0x38 u64 spec_deff
+# Candidate Trial Tuple lives at 0x2F0C0C0 (64 bytes, identical layout).
+
+use val/space
+use val/math_gpu
+
+fn vg_base -> 0x2F0C000
+fn vg_incumbent -> 0x2F0C080
+fn vg_candidate -> 0x2F0C0C0
+
+fn vg_ensure_init {
+    fb_ensure_init()
+    m_ensure_init()
+    sp_ensure_tile_spaces()
+    vb = vg_base()
+    ? fb_r32(vb) == 0x564F5947 -> 1
+
+    fb_w32(vb + 4, 1)
+    fb_w32(vb + 8, 0)
+    fb_w32(vb + 12, 0)
+    fb_w64(vb + 16, 0)
+    fb_w64(vb + 24, 0)
+    fb_w64(vb + 32, 0)
+    fb_w64(vb + 40, 0)
+    fb_w64(vb + 48, 0)
+    fb_w64(vb + 56, 0)
+    fb_w64(vb + 64, 0)
+    fb_w64(vb + 72, 0)
+    # Per-CPU O-Ring read cursor (starts at 0)
+    fb_w64(vb + 80, 0)
+
+    # Seed conservative baseline incumbent tuple
+    inc = vg_incumbent()
+    fb_w32(inc + 0, 250)
+    fb_w32(inc + 4, 250)
+    fb_w32(inc + 8, 250)
+    fb_w32(inc + 12, 250)
+    fb_w32(inc + 16, 4)
+    fb_w32(inc + 20, 2)
+    fb_w32(inc + 24, 40)
+    fb_w32(inc + 28, 4)
+    fb_w32(inc + 32, 15)
+    fb_w32(inc + 36, 1)
+    fb_w64(inc + 40, 0)
+    fb_w64(inc + 48, 0)
+    fb_w64(inc + 56, 1000)
+
+    fb_w32(vb, 0x564F5947)
+    -> 1
+}
+
+# Consume new telemetry records from BSP O-Ring (non-destructive cursor)
+fn vg_consume_oring {
+    vg_ensure_init()
+    vb = vg_base()
+    ring = fb_oring_slot(0)
+    ? ring == 0 -> 0
+    head = fb_r64(ring + 0)
+    tail = fb_r64(ring + 8)
+    cur = fb_r64(vb + 80)
+    when cur < tail { cur = tail }
+    seen = 0
+    last_deff = fb_r64(vg_incumbent() + 56)
+    loop {
+        when cur >= head || seen >= 32 { break }
+        pos = cur % 120
+        rec = ring + 64 + pos * 32
+        kind = fb_r64(rec + 0)
+        b = fb_r64(rec + 16)
+        when kind == 2 && b >= 1000 && b <= 2800 {
+            last_deff = b
+        }
+        cur = cur + 1
+        seen = seen + 1
+    }
+    fb_w64(vb + 80, cur)
+    fb_w64(vb + 72, fb_r64(vb + 72) + seen)
+    -> last_deff
+}
+
+# Strict Fate-0 envelope validation for candidate tuple at phys
+fn vg_validate_tuple phys {
+    w0 = fb_r32(phys + 0)
+    w1 = fb_r32(phys + 4)
+    w2 = fb_r32(phys + 8)
+    w3 = fb_r32(phys + 12)
+    bk = fb_r32(phys + 16)
+    pk = fb_r32(phys + 20)
+    sk = fb_r32(phys + 24)
+    qk = fb_r32(phys + 28)
+    ? w0 < 0 || w1 < 0 || w2 < 0 || w3 < 0 -> 0
+    ? w0 + w1 + w2 + w3 != 1000 -> 0
+    ? bk < 1 || bk > 64 -> 0
+    ? pk < 1 || pk > 32 -> 0
+    ? sk < 8 || sk > 200 -> 0
+    ? qk < 1 || qk > 64 -> 0
+    -> 1
+}
+
+# Continuous objective score (0..2000) via Mathematics operators:
+#   - cosine alignment of (w_bh, w_mb, w_mn, w_bf) with live Space[0] weights
+#   - proximity of (batch_k, prefetch_k, slice_k, queue_k) to d_eff-derived operating point
+fn vg_eval_score phys deff {
+    d0 = sp_desc(0)
+    t0 = fb_r32(d0 + 88)
+    t1 = fb_r32(d0 + 92)
+    t2 = fb_r32(d0 + 96)
+    t3 = fb_r32(d0 + 100)
+    when t0 + t1 + t2 + t3 != 1000 {
+        t0 = 250
+        t1 = 250
+        t2 = 250
+        t3 = 250
+    }
+    w0 = fb_r32(phys + 0)
+    w1 = fb_r32(phys + 4)
+    w2 = fb_r32(phys + 8)
+    w3 = fb_r32(phys + 12)
+    cos = m_dispatch_cos_sim4(w0, w1, w2, w3, t0, t1, t2, t3)
+    when cos < 0 { cos = 0 }
+
+    # Target protocol/driver specialization point continuously derived from d_eff_x1000
+    t_bk = m_clamp(4 + (deff - 1000) / 60, 1, 64)
+    t_pk = m_clamp(2 + (deff - 1000) / 100, 1, 32)
+    t_sk = m_clamp(48 - (deff - 1000) / 60, 8, 200)
+    t_qk = m_clamp(4 + (deff - 1000) / 50, 1, 64)
+
+    bk = fb_r32(phys + 16)
+    pk = fb_r32(phys + 20)
+    sk = fb_r32(phys + 24)
+    qk = fb_r32(phys + 28)
+    err = m_l1_4((bk - t_bk) * 15, (pk - t_pk) * 20, (sk - t_sk) * 8, (qk - t_qk) * 15)
+    param_score = m_clamp(1000 - err, 0, 1000)
+    -> cos + param_score
+}
+
+fn vg_active_mask w0 w1 w2 w3 {
+    aq = 0
+    when w0 >= 100 { aq = aq + 1 }
+    when w1 >= 100 { aq = aq + 2 }
+    when w2 >= 100 { aq = aq + 4 }
+    when w3 >= 100 { aq = aq + 8 }
+    when aq == 0 { aq = 8 }
+    -> aq
+}
+
+# Sync Voyager certificate (domain 4 = voyager) into FateBus Cert-Block
+fn vg_sync_cert {
+    vb = vg_base()
+    inc = vg_incumbent()
+    prom = fb_r64(vb + 32)
+    trials = fb_r64(vb + 24)
+    viol = fb_r32(vb + 12)
+    roll = fb_r64(vb + 40)
+    deff = fb_r64(inc + 56)
+    aq = fb_r32(inc + 32)
+    fb_cert_update(4, prom, trials, 64, viol, roll, deff, aq)
+    -> prom
+}
+
+# Publish verified Voyager specialization through Local Fate -> FateBus 4-step P-DoubleBuf
+fn vg_publish_specialization deff apic_id {
+    vb = vg_base()
+    inc = vg_incumbent()
+    hb = fb_h_base()
+    h_lim = fb_r64(hb + 48)
+    when h_lim <= 0 { h_lim = 16 }
+    pb = fb_p_base()
+    old_gen = fb_r64(pb + 8)
+    aq = fb_r32(inc + 32)
+    # Encode specialization tuple summary in policy params & flags
+    i_m = m_clamp(fb_r32(inc + 4) * 2, 0, 1000)
+    e_m = m_clamp(fb_r32(inc + 8) * 2, 0, 1000)
+    r_m = m_clamp(fb_r32(inc + 0) * 2, 0, 1000)
+    pflags = aq + fb_r32(inc + 16) * 16 + fb_r32(inc + 20) * 1024
+    g1 = fb_policy_prepare(i_m, e_m, r_m, 2, h_lim, pflags)
+    ? g1 != old_gen + 1 -> 0
+    ? fb_policy_validate() != 1 -> 0
+    ? fb_policy_publish(g1) != g1 -> 0
+    ? fb_policy_retire(old_gen) != 1 -> 0
+
+    fb_w64(vb + 64, g1)
+    fb_oring_push(apic_id, 3, fb_r64(vb + 16), fb_r64(vb + 56), aq)
+    -> g1
+}
+
+fn vg_stage_w w0 w1 w2 w3 {
+    cand = vg_candidate()
+    fb_w32(cand + 0, w0)
+    fb_w32(cand + 4, w1)
+    fb_w32(cand + 8, w2)
+    fb_w32(cand + 12, w3)
+    -> cand
+}
+
+fn vg_stage_k bk pk sk qk {
+    cand = vg_candidate()
+    fb_w32(cand + 16, bk)
+    fb_w32(cand + 20, pk)
+    fb_w32(cand + 24, sk)
+    fb_w32(cand + 28, qk)
+    -> cand
+}
+
+# Evaluate staged candidate tuple at vg_candidate(): promote if valid & score
+# improves; safely roll back otherwise (rollback NEVER increments violations).
+fn vg_try_staged deff apic_id {
+    vg_ensure_init()
+    vb = vg_base()
+    cand = vg_candidate()
+    inc = vg_incumbent()
+    w0 = fb_r32(cand + 0)
+    w1 = fb_r32(cand + 4)
+    w2 = fb_r32(cand + 8)
+    w3 = fb_r32(cand + 12)
+    bk = fb_r32(cand + 16)
+    pk = fb_r32(cand + 20)
+    sk = fb_r32(cand + 24)
+    qk = fb_r32(cand + 28)
+    fb_w64(vb + 24, fb_r64(vb + 24) + 1)
+
+    # Gate 0: Phase B self-healing candidate blacklist guard (reads 0x2F03600 FADP)
+    when vg_is_blacklisted(vg_cand_sig(cand)) != 0 {
+        fb_w64(vb + 40, fb_r64(vb + 40) + 1)
+        vg_sync_cert()
+        -> 0
+    }
+
+    # Gate 1: envelope bounds validation -> safe rollback on failure
+    when vg_validate_tuple(cand) == 0 {
+        fb_w64(vb + 40, fb_r64(vb + 40) + 1)
+        vg_sync_cert()
+        -> 0
+    }
+
+    # Gate 2: objective improvement check -> safe rollback on regression
+    c_score = vg_eval_score(cand, deff)
+    inc_score = fb_r64(vb + 56)
+    when c_score <= inc_score {
+        fb_w64(vb + 40, fb_r64(vb + 40) + 1)
+        vg_sync_cert()
+        -> 0
+    }
+
+    # Promote candidate to verified incumbent
+    aq = vg_active_mask(w0, w1, w2, w3)
+    new_gen = fb_r64(vb + 16) + 1
+    fb_w32(inc + 0, w0)
+    fb_w32(inc + 4, w1)
+    fb_w32(inc + 8, w2)
+    fb_w32(inc + 12, w3)
+    fb_w32(inc + 16, bk)
+    fb_w32(inc + 20, pk)
+    fb_w32(inc + 24, sk)
+    fb_w32(inc + 28, qk)
+    fb_w32(inc + 32, aq)
+    fb_w32(inc + 36, 1)
+    fb_w64(inc + 40, new_gen)
+    fb_w64(inc + 48, c_score)
+    fb_w64(inc + 56, deff)
+
+    fb_w64(vb + 16, new_gen)
+    fb_w64(vb + 32, fb_r64(vb + 32) + 1)
+    fb_w64(vb + 56, c_score)
+
+    vg_publish_specialization(deff, apic_id)
+    vg_sync_cert()
+    -> 1
+}
+
+# Bounded multi-step exploration guided by Mathematics gradient steps + live Space d_eff
+fn vg_explore apic_id {
+    vg_ensure_init()
+    vb = vg_base()
+    inc = vg_incumbent()
+    deff = vg_consume_oring()
+    when deff < 1000 { deff = sp_compute_deff(0) }
+
+    # Compute baseline score if first run
+    when fb_r64(vb + 48) == 0 {
+        bs = vg_eval_score(inc, deff)
+        fb_w64(vb + 48, bs)
+        fb_w64(vb + 56, bs)
+        fb_w64(inc + 48, bs)
+        fb_w64(inc + 56, deff)
+    }
+
+    d0 = sp_desc(0)
+    t0 = fb_r32(d0 + 88)
+    t1 = fb_r32(d0 + 92)
+    t2 = fb_r32(d0 + 96)
+    t3 = fb_r32(d0 + 100)
+    t_bk = m_clamp(4 + (deff - 1000) / 60, 1, 64)
+    t_pk = m_clamp(2 + (deff - 1000) / 100, 1, 32)
+    t_sk = m_clamp(48 - (deff - 1000) / 60, 8, 200)
+    t_qk = m_clamp(4 + (deff - 1000) / 50, 1, 64)
+
+    # Capacity-aware 16-candidate x 4-dim = 64-lane batch evaluation (1 GPU RPC/epoch)
+    m_run_voyager_batch(fb_r32(inc + 0), fb_r32(inc + 4), fb_r32(inc + 8), fb_r32(inc + 12), t0, t1, t2, t3)
+
+    # 3 bounded gradient-guided specialization steps
+    step = 0
+    loop {
+        when step >= 3 { break }
+        lr = 500 + step * 200
+        nw0 = m_grad_step(fb_r32(inc + 0), t0 - fb_r32(inc + 0), lr, 100, 700)
+        nw1 = m_grad_step(fb_r32(inc + 4), t1 - fb_r32(inc + 4), lr, 100, 700)
+        nw2 = m_grad_step(fb_r32(inc + 8), t2 - fb_r32(inc + 8), lr, 100, 700)
+        nw3 = m_grad_step(fb_r32(inc + 12), t3 - fb_r32(inc + 12), lr, 100, 700)
+        m_simplex4(nw0, nw1, nw2, nw3, vg_candidate())
+        cbk = m_grad_step(fb_r32(inc + 16), t_bk - fb_r32(inc + 16), lr, 1, 64)
+        cpk = m_grad_step(fb_r32(inc + 20), t_pk - fb_r32(inc + 20), lr, 1, 32)
+        csk = m_grad_step(fb_r32(inc + 24), t_sk - fb_r32(inc + 24), lr, 8, 200)
+        cqk = m_grad_step(fb_r32(inc + 28), t_qk - fb_r32(inc + 28), lr, 1, 64)
+        vg_stage_k(cbk, cpk, csk, cqk)
+        vg_try_staged(deff, apic_id)
+        step = step + 1
+    }
+    -> fb_r64(vb + 56)
+}
+
+# ── P3 Boot Self-Test (deterministic, idempotent) ─────────────────────
+fn vg_boot_selftest {
+    vg_ensure_init()
+    vb = vg_base()
+    ? fb_r32(vb + 8) != 0 -> 1
+
+    # 1. Mathematics CPU vs backend-dispatch bit-identical equivalence
+    ? m_equiv_selftest() != 1 -> 0
+
+    # 2. Run bounded exploration -> must improve over baseline & publish via P-DoubleBuf
+    best = vg_explore(0)
+    base_sc = fb_r64(vb + 48)
+    ? best <= base_sc -> 0
+    ? fb_r64(vb + 32) < 1 -> 0
+
+    # 3. Safe rollback test A: out-of-bounds candidate (batch_k = 999 > 64)
+    inc = vg_incumbent()
+    deff = fb_r64(inc + 56)
+    vg_stage_w(250, 250, 250, 250)
+    vg_stage_k(999, 2, 40, 4)
+    r_oob = vg_try_staged(deff, 0)
+    ? r_oob != 0 -> 0
+
+    # 4. Safe rollback test B: valid-envelope regressive candidate (worse score)
+    vg_stage_w(700, 100, 100, 100)
+    vg_stage_k(64, 32, 200, 64)
+    r_reg = vg_try_staged(deff, 0)
+    ? r_reg != 0 -> 0
+
+    # Verify rollbacks incremented, incumbent score preserved, violations == 0
+    ? fb_r64(vb + 40) < 2 -> 0
+    ? fb_r64(vb + 56) != best -> 0
+    ? fb_r32(vb + 12) != 0 -> 0
+    ? fb_r32(fb_p_base() + 44) != 0 -> 0
+
+    vg_sync_cert()
+    fb_w32(vb + 8, 1)
+    -> 1
+}
+
+# Deterministic candidate signature & Phase B crash blacklist check (0x2F03600)
+fn vg_cand_sig phys {
+    w0 = fb_r32(phys + 0)
+    w1 = fb_r32(phys + 4)
+    bk = fb_r32(phys + 16)
+    pk = fb_r32(phys + 20)
+    -> w0 + w1 * 1024 + bk * 1048576 + pk * 67108864
+}
+
+fn vg_is_blacklisted sig {
+    fb_ensure_init()
+    ab = 0x2F03600
+    ? fb_r32(ab) != 0x46414450 -> 0
+    cnt = fb_r32(ab + 44)
+    when cnt > 16 { cnt = 16 }
+    i = 0
+    loop {
+        when i >= cnt { break }
+        when fb_r64(ab + 256 + i * 8) == sig { -> 1 }
+        i = i + 1
+    }
+    -> 0
+}

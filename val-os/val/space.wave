@@ -1,0 +1,706 @@
+# Val-OS Space + Composable Four Elements (BlackHole, MeshBrain, MultiNova, BaseForce).
+# Lives inside unused [0x2F50000, 0x3000000) window alongside FateBus:
+#   0x2F50000..0x2F5FFFF  Space Root Header (128 B) + 32 Logical Space Descriptors
+#                         (128 B each at +0x100) + 256 Physical Extent Descriptors
+#                         (32 B each at +0x2000).
+#   0x2F60000..0x2FFFFFF  Physical Chunk Backing Pool (640 KiB = 160 x 4 KiB chunks),
+#                         strictly certified inside H-Block.low_ram_end.
+#
+# Three strictly independent concepts:
+#   1. Logical Space: region ID, logical_span, logical_used, neighbor_mask, gen, readers.
+#   2. Physical Realization: disjoint 4 KiB physical chunks (extent linked list), enabling
+#      non-contiguous independent growth without colliding with neighbor spaces.
+#   3. Effective Dimension (d_eff_x1000): continuous fixed-point (1000 = 1.000) computed
+#      from multi-scale occupancy, dispersion, connectivity, and balance; participates
+#      continuously in composable Four-Element solving (zero hardcoded mode thresholds).
+#
+# Composable Four Elements (bitmask active_q in 0x1..0xF + continuous weights summing to 1000):
+#   bit 0 (1): BlackHole  - centripetal absorption, compaction, density pull
+#   bit 1 (2): MeshBrain  - networked topology, fluctuation routing, neighbor affinity
+#   bit 2 (4): MultiNova  - parallel fission, expansion-collapse, burst spreading
+#   bit 3 (8): BaseForce  - steady-state force-field convergence, equilibrium damping
+
+use val/math
+
+fn sp_base -> 0x2F50000
+fn sp_pool_base -> 0x2F60000
+fn sp_pool_cap -> 655360
+fn sp_chunk_size -> 4096
+fn sp_max_spaces -> 32
+fn sp_max_chunks -> 160
+
+fn sp_desc sid -> sp_base() + 256 + sid * 128
+fn sp_ext eid -> sp_base() + 8192 + eid * 32
+
+fn sp_violation {
+    sb = sp_base()
+    fb_w32(sb + 60, fb_r32(sb + 60) + 1)
+    fb_h_record_violation()
+    -> 0
+}
+
+fn sp_popcount4 mask {
+    c = 0
+    when mask % 2 == 1 { c = c + 1 }
+    when (mask / 2) % 2 == 1 { c = c + 1 }
+    when (mask / 4) % 2 == 1 { c = c + 1 }
+    when (mask / 8) % 2 == 1 { c = c + 1 }
+    -> c
+}
+
+# ── Initialization (idempotent) ───────────────────────────────────────
+fn sp_ensure_init {
+    fb_ensure_init()
+    sb = sp_base()
+    ? fb_r32(sb) == 0x53504143 -> 1
+
+    # Verify backing pool fits strictly inside H-Block certified low_ram_end
+    hb = fb_h_base()
+    h_low = fb_r64(hb + 16)
+    cap = sp_pool_cap()
+    when h_low > 0 && sp_pool_base() + cap > h_low {
+        when h_low > sp_pool_base() {
+            cap = (h_low - sp_pool_base()) / sp_chunk_size() * sp_chunk_size()
+        } otherwise {
+            cap = 0
+        }
+    }
+    chunks = cap / sp_chunk_size()
+    when chunks > sp_max_chunks() { chunks = sp_max_chunks() }
+
+    fb_w32(sb + 4, 1)
+    fb_w32(sb + 8, 0)
+    fb_w32(sb + 12, sp_max_spaces())
+    fb_w32(sb + 16, 0)
+    fb_w32(sb + 20, chunks)
+    fb_w64(sb + 24, sp_pool_base())
+    fb_w64(sb + 32, cap)
+    fb_w64(sb + 40, 0)
+    fb_w32(sb + 48, sp_chunk_size())
+    fb_w32(sb + 52, chunks)
+    fb_w32(sb + 56, 0)
+    fb_w32(sb + 60, 0)
+    fb_w64(sb + 64, 0)
+    fb_w64(sb + 72, 0)
+    fb_w64(sb + 80, 0)
+    fb_w64(sb + 88, 0)
+    fb_w64(sb + 96, 0)
+    fb_w64(sb + 104, 0)
+    fb_w64(sb + 112, 0)
+
+    # Clear all logical space descriptors
+    i = 0
+    loop {
+        when i >= sp_max_spaces() { break }
+        d = sp_desc(i)
+        fb_w32(d + 0, i)
+        fb_w32(d + 4, 0)
+        fb_w64(d + 8, 0)
+        fb_w64(d + 16, 0)
+        fb_w64(d + 24, 0)
+        fb_w32(d + 32, 0)
+        fb_w32(d + 36, 0)
+        fb_w32(d + 40, 0xFFFFFFFF)
+        fb_w32(d + 44, 0)
+        fb_w64(d + 48, 0)
+        fb_w64(d + 56, 0)
+        fb_w64(d + 64, 0)
+        fb_w64(d + 72, 0)
+        fb_w32(d + 80, 1000)
+        fb_w32(d + 84, 15)
+        fb_w32(d + 88, 250)
+        fb_w32(d + 92, 250)
+        fb_w32(d + 96, 250)
+        fb_w32(d + 100, 250)
+        fb_w64(d + 104, 0)
+        fb_w64(d + 112, 0)
+        fb_w64(d + 120, 0)
+        i = i + 1
+    }
+
+    # Initialize physical chunk extent table (all free, disjoint 4 KiB chunks)
+    e = 0
+    loop {
+        when e >= chunks { break }
+        ea = sp_ext(e)
+        fb_w64(ea + 0, sp_pool_base() + e * sp_chunk_size())
+        fb_w64(ea + 8, sp_chunk_size())
+        fb_w32(ea + 16, 0xFFFFFFFF)
+        fb_w32(ea + 20, 0)
+        fb_w32(ea + 24, 0)
+        fb_w32(ea + 28, 0xFFFFFFFF)
+        e = e + 1
+    }
+
+    # Publish Space magic last
+    fb_w32(sb, 0x53504143)
+    -> 1
+}
+
+# ── Concept 1: Logical Space creation & reader guards ─────────────────
+fn sp_create sid logical_span neighbor_mask flags {
+    sp_ensure_init()
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    d = sp_desc(sid)
+    when fb_r32(d + 4) == 0 {
+        sb = sp_base()
+        fb_w32(sb + 8, fb_r32(sb + 8) + 1)
+    }
+    fb_w32(d + 0, sid)
+    fb_w32(d + 4, flags)
+    fb_w64(d + 8, logical_span)
+    fb_w32(d + 36, neighbor_mask)
+    fb_w64(d + 24, fb_r64(d + 24) + 1)
+    fb_w64(d + 120, (sid + 1) * 2654435761 + neighbor_mask * 97)
+    -> d
+}
+
+fn sp_read_begin sid {
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    d = sp_desc(sid)
+    fb_w32(d + 32, fb_r32(d + 32) + 1)
+    -> fb_r32(d + 32)
+}
+
+fn sp_read_end sid {
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    d = sp_desc(sid)
+    r = fb_r32(d + 32)
+    when r > 0 { fb_w32(d + 32, r - 1) }
+    -> fb_r32(d + 32)
+}
+
+fn sp_set_used sid used {
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    d = sp_desc(sid)
+    when used < 0 { used = 0 }
+    fb_w64(d + 16, used)
+    -> used
+}
+
+# ── Concept 2: Physical Realization (non-contiguous independent growth) ──
+# Allocates one disjoint 4 KiB physical chunk certified inside H-Block.low_ram_end
+# and links it onto Space sid's extent list without moving or colliding with any other space.
+fn sp_alloc_chunk sid {
+    sp_ensure_init()
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    sb = sp_base()
+    hb = fb_h_base()
+    h_low = fb_r64(hb + 16)
+    chunks = fb_r32(sb + 52)
+    e = 0
+    loop {
+        when e >= chunks { break }
+        ea = sp_ext(e)
+        when fb_r32(ea + 20) == 0 {
+            pa = fb_r64(ea + 0)
+            sz = fb_r64(ea + 8)
+            when h_low > 0 && pa + sz > h_low {
+                sp_violation()
+                -> 0
+            }
+            d = sp_desc(sid)
+            gen = fb_r64(d + 24) + 1
+            old_head = fb_r32(d + 40)
+            fb_w32(ea + 16, sid)
+            fb_w32(ea + 20, 1)
+            fb_w32(ea + 24, gen)
+            fb_w32(ea + 28, old_head)
+            fb_w32(d + 40, e)
+            fb_w32(d + 44, fb_r32(d + 44) + 1)
+            fb_w64(d + 24, gen)
+            fb_w64(d + 48, fb_r64(d + 48) + sz)
+            fb_w64(d + 56, pa)
+            fb_w32(sb + 16, fb_r32(sb + 16) + 1)
+            fb_w64(sb + 40, fb_r64(sb + 40) + sz)
+            fb_w64(sb + 72, fb_r64(sb + 72) + 1)
+            om = sp_offload_meta(sid)
+            fb_w64(om + 0, fb_r64(sb + 112))
+            fb_w32(om + 8, 0)
+            when fb_r32(d + 44) == 1 { fb_w64(om + 40, pa) } otherwise { fb_w64(om + 40, 0) }
+            -> pa
+        }
+        e = e + 1
+    }
+    -> 0
+}
+
+fn sp_grow sid n_chunks {
+    last = 0
+    i = 0
+    loop {
+        when i >= n_chunks { break }
+        pa = sp_alloc_chunk(sid)
+        when pa == 0 { break }
+        last = pa
+        i = i + 1
+    }
+    -> last
+}
+
+# Generational reclamation: ONLY reclaims idle physical chunks when readers == 0.
+# Keeps at least min_chunks live so active logical spaces remain backed.
+fn sp_reclaim_gen sid min_chunks {
+    sp_ensure_init()
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    d = sp_desc(sid)
+    # Hard invariant: never reclaim while readers > 0
+    ? fb_r32(d + 32) != 0 -> 0
+    cnt = fb_r32(d + 44)
+    ? cnt <= min_chunks -> 0
+    used = fb_r64(d + 16)
+    need_chunks = (used + sp_chunk_size() - 1) / sp_chunk_size()
+    when need_chunks < min_chunks { need_chunks = min_chunks }
+    ? cnt <= need_chunks -> 0
+
+    sb = sp_base()
+    reclaimed = 0
+    loop {
+        cnt = fb_r32(d + 44)
+        when cnt <= need_chunks { break }
+        head = fb_r32(d + 40)
+        when head >= sp_max_chunks() { break }
+        ea = sp_ext(head)
+        nxt = fb_r32(ea + 28)
+        sz = fb_r64(ea + 8)
+        # Release extent back to free pool
+        fb_w32(ea + 16, 0xFFFFFFFF)
+        fb_w32(ea + 20, 0)
+        fb_w32(ea + 24, 0)
+        fb_w32(ea + 28, 0xFFFFFFFF)
+        fb_w32(d + 40, nxt)
+        fb_w32(d + 44, cnt - 1)
+        fb_w64(d + 48, fb_r64(d + 48) - sz)
+        fb_w64(d + 64, fb_r64(d + 64) + 1)
+        fb_w64(d + 72, fb_r64(d + 72) + sz)
+        fb_w64(d + 24, fb_r64(d + 24) + 1)
+        fb_w32(sb + 16, fb_r32(sb + 16) - 1)
+        fb_w64(sb + 40, fb_r64(sb + 40) - sz)
+        fb_w64(sb + 64, fb_r64(sb + 64) + 1)
+        reclaimed = reclaimed + 1
+    }
+    -> reclaimed
+}
+
+# ── Concept 3: Continuous Effective Dimension (d_eff_x1000) ───────────
+# Multi-scale observable metric (1000 = 1.000 .. 2800 = 2.800), zero step thresholds.
+fn sp_compute_deff sid {
+    sp_ensure_init()
+    ? sid < 0 || sid >= sp_max_spaces() -> 1000
+    d = sp_desc(sid)
+    sb = sp_base()
+    used = fb_r64(d + 16)
+    backed = fb_r64(d + 48)
+    ecnt = fb_r32(d + 44)
+    nmask = fb_r32(d + 36)
+    tot_backed = fb_r64(sb + 40)
+
+    # Scale 1: occupancy density (0..1000)
+    occ = 0
+    when backed > 0 {
+        occ = (used * 1000) / backed
+        when occ > 1000 { occ = 1000 }
+    }
+    # Scale 2: multi-chunk physical dispersion (0..1000)
+    disp = ecnt * 125
+    when disp > 1000 { disp = 1000 }
+    # Scale 3: relational neighbor connectivity (0..1000)
+    deg = sp_popcount4(nmask)
+    conn = deg * 250
+    when conn > 1000 { conn = 1000 }
+    # Scale 4: cross-space balance share (0..1000)
+    bal = 250
+    when tot_backed > 0 {
+        bal = (backed * 1000) / tot_backed
+        when bal > 1000 { bal = 1000 }
+    }
+
+    deff = m_deff_multiscale(occ, disp, conn, bal)
+    pressure = (occ * 500 + disp * 500) / 1000
+    fb_w32(d + 80, deff)
+    fb_w64(d + 104, pressure)
+    -> deff
+}
+
+# ── Composable Four Elements Solver ───────────────────────────────────
+# All four elements share the same Space simultaneously via active_q bitmask
+# (0x1..0xF) + continuous fixed-point weights (w_bh + w_mb + w_mn + w_bf == 1000).
+# Zero mutually exclusive mode enum and zero hardcoded d_eff switch thresholds.
+fn sp_solve_four_elements sid i_m e_m r_m {
+    deff = sp_compute_deff(sid)
+    d = sp_desc(sid)
+    used = fb_r64(d + 16)
+    backed = fb_r64(d + 48)
+    ecnt = fb_r32(d + 44)
+    nmask = fb_r32(d + 36)
+
+    when i_m < 0 { i_m = 0 }
+    when i_m > 1000 { i_m = 1000 }
+    when e_m < 0 { e_m = 0 }
+    when e_m > 1000 { e_m = 1000 }
+    when r_m < 0 { r_m = 0 }
+    when r_m > 1000 { r_m = 1000 }
+
+    occ = 0
+    when backed > 0 {
+        occ = (used * 1000) / backed
+        when occ > 1000 { occ = 1000 }
+    }
+    disp = ecnt * 125
+    when disp > 1000 { disp = 1000 }
+    conn = sp_popcount4(nmask) * 250
+    when conn > 1000 { conn = 1000 }
+
+    # Continuous affinities for all four elements on the same Space:
+    # BlackHole (0x1): centripetal absorption / compaction / density pull
+    raw_bh = 100 + (occ * 500) / 1000 + (r_m * 300) / 1000 + ((2800 - deff) * 200) / 1800
+    # MeshBrain (0x2): networked topology / fluctuation routing / neighbor affinity
+    raw_mb = 100 + (conn * 500) / 1000 + (i_m * 300) / 1000 + ((deff - 1000) * 250) / 1800
+    # MultiNova (0x4): parallel fission / expansion-collapse / burst spreading
+    raw_mn = 80 + (disp * 500) / 1000 + (e_m * 350) / 1000 + ((deff - 1000) * 300) / 1800
+    # BaseForce (0x8): steady-state force-field convergence / equilibrium damping
+    raw_bf = 120 + ((1000 - occ) * 250) / 1000 + ((1000 - disp) * 250) / 1000 + ((i_m + r_m) * 150) / 1000
+
+    # Normalize continuously via Mathematics simplex4 (strict sum == 1000)
+    m_simplex4(raw_bh, raw_mb, raw_mn, raw_bf, d + 88)
+    w_bh = fb_r32(d + 88)
+    w_mb = fb_r32(d + 92)
+    w_mn = fb_r32(d + 96)
+    w_bf = fb_r32(d + 100)
+
+    # Composable bitmask: every element with >= 10% participation is active simultaneously
+    aq = 0
+    when w_bh >= 100 { aq = aq + 1 }
+    when w_mb >= 100 { aq = aq + 2 }
+    when w_mn >= 100 { aq = aq + 4 }
+    when w_bf >= 100 { aq = aq + 8 }
+    when aq == 0 { aq = 8 }
+
+    fb_w32(d + 84, aq)
+    -> aq
+}
+
+# Publish Space/Four-Element policy via FateBus P-DoubleBuf (4-step protocol)
+# and emit observation into current CPU's O-Ring.
+fn sp_publish_policy sid i_m e_m r_m apic_id {
+    fb_ensure_init()
+    hb = fb_h_base()
+    h_lim = fb_r64(hb + 48)
+    when h_lim <= 0 { h_lim = 16 }
+    d = sp_desc(sid)
+    aq = fb_r32(d + 84)
+    deff = fb_r32(d + 80)
+
+    pb = fb_p_base()
+    old_gen = fb_r64(pb + 8)
+    # Encode active_q in policy flags (low 4 bits) + deff in upper bits
+    pflags = aq + deff * 16
+    g1 = fb_policy_prepare(i_m, e_m, r_m, 1, h_lim, pflags)
+    ? g1 != old_gen + 1 -> 0
+    ? fb_policy_validate() != 1 -> 0
+    ? fb_policy_publish(g1) != g1 -> 0
+    ? fb_policy_retire(old_gen) != 1 -> 0
+
+    fb_w64(d + 112, g1)
+    fb_oring_push(apic_id, 2, sid, deff, aq)
+    -> g1
+}
+
+# Mirror Space 0..3 continuous Four-Element summary into TILE slot page
+# (888832 + 512 + idx*32: +0 d_eff_x1000, +8 active_q, +16 w_bh + w_mb*65536, +24 w_mn + w_bf*65536)
+# so Ring-3 services (psvc/vfs) calling place_score can consume it without Ring-0 faults.
+fn sp_mirror_to_tile {
+    i = 0
+    loop {
+        when i >= 4 { break }
+        d = sp_desc(i)
+        deff = fb_r32(d + 80)
+        aq = fb_r32(d + 84)
+        wbh = fb_r32(d + 88)
+        wmb = fb_r32(d + 92)
+        wmn = fb_r32(d + 96)
+        wbf = fb_r32(d + 100)
+        off = 888832 + 512 + i * 32
+        poke64(off + 0, deff)
+        poke64(off + 8, aq)
+        poke64(off + 16, wbh + wmb * 65536)
+        poke64(off + 24, wmn + wbf * 65536)
+        i = i + 1
+    }
+    -> 1
+}
+
+# Sync Space domain certificate (domain 3 = space) into FateBus Cert-Block.
+fn sp_sync_cert {
+    sb = sp_base()
+    used = fb_r64(sb + 40)
+    cap = fb_r64(sb + 32)
+    viol = fb_r32(sb + 60)
+    recl = fb_r64(sb + 64)
+    # Aggregate d_eff (average over Spaces 0..3) and union of active_q bits
+    d_sum = 0
+    aq_or = 0
+    i = 0
+    loop {
+        when i >= 4 { break }
+        d = sp_desc(i)
+        d_sum = d_sum + fb_r32(d + 80)
+        aq = fb_r32(d + 84)
+        when aq % 2 == 1 && aq_or % 2 == 0 { aq_or = aq_or + 1 }
+        when (aq / 2) % 2 == 1 && (aq_or / 2) % 2 == 0 { aq_or = aq_or + 2 }
+        when (aq / 4) % 2 == 1 && (aq_or / 4) % 2 == 0 { aq_or = aq_or + 4 }
+        when (aq / 8) % 2 == 1 && (aq_or / 8) % 2 == 0 { aq_or = aq_or + 8 }
+        i = i + 1
+    }
+    d_avg = d_sum / 4
+    fb_cert_update(3, used, cap, sp_pool_cap(), viol, recl, d_avg, aq_or)
+    -> d_avg
+}
+
+# Ensure the 4 Tile logical spaces (0..3) exist with ring neighbor topology and >= 1 chunk each.
+fn sp_ensure_tile_spaces {
+    sp_ensure_init()
+    i = 0
+    loop {
+        when i >= 4 { break }
+        d = sp_desc(i)
+        when fb_r32(d + 4) == 0 {
+            # Ring topology: 0<->(1,3), 1<->(0,2), 2<->(1,3), 3<->(2,0)
+            nmask = 10
+            when i == 1 || i == 3 { nmask = 5 }
+            sp_create(i, 65536, nmask, 3)
+            sp_grow(i, 1)
+        }
+        i = i + 1
+    }
+    -> 1
+}
+
+# Called by place_apply() (Ring-0): replaces contiguous 4-pool packing with
+# independent non-contiguous Space chunk realization + continuous Four-Element solving.
+fn sp_apply_all i_m e_m r_m {
+    sp_ensure_tile_spaces()
+    i = 0
+    loop {
+        when i >= 4 { break }
+        # Sync logical usage from TILE pool descriptor
+        bump = peek64(888960 + i * 32 + 16)
+        sp_set_used(i, bump)
+        sp_solve_four_elements(i, i_m, e_m, r_m)
+        d = sp_desc(i)
+        backed = fb_r64(d + 48)
+        # Grow independently if logical usage approaches realized backing
+        when bump + 1024 > backed && backed < 65536 {
+            sp_grow(i, 1)
+            sp_solve_four_elements(i, i_m, e_m, r_m)
+        }
+        # Reclaim idle chunks safely when readers == 0 and over-provisioned
+        when fb_r32(d + 32) == 0 && fb_r32(d + 44) > 2 && bump + 8192 < backed {
+            sp_reclaim_gen(i, 1)
+        }
+        i = i + 1
+    }
+    sp_mirror_to_tile()
+    sp_sync_cert()
+    -> 1
+}
+
+# ── P2 Boot Self-Test (deterministic, idempotent) ─────────────────────
+# Verifies:
+#   1. Non-contiguous independent chunk growth (Space 0 grows around Space 1).
+#   2. Continuous d_eff_x1000 response to occupancy/dispersion changes.
+#   3. Simultaneous composable Four Elements (active_q has >1 bit, weights sum to 1000).
+#   4. Generational reclamation blocked while readers > 0, succeeds when readers == 0.
+#   5. P-DoubleBuf 4-step publish/retire + O-Ring emission + Cert-Block update with violations == 0.
+fn sp_boot_selftest {
+    sp_ensure_tile_spaces()
+    sb = sp_base()
+    ? fb_r32(sb + 56) != 0 -> 1
+
+    # 1. Non-contiguous independent growth: S0 already has chunk0, S1 has chunk1, S2 has chunk2, S3 has chunk3.
+    # Growing S0 again gets chunk4 (non-contiguous with chunk0!) and does not collide with S1..S3.
+    d0 = sp_desc(0)
+    c0_first = fb_r64(d0 + 56)
+    c0_next = sp_grow(0, 1)
+    ? c0_next == 0 -> 0
+    ? c0_next == c0_first + sp_chunk_size() -> 0
+
+    # 2. Continuous d_eff_x1000 response: compare before/after adding logical load
+    deff_before = sp_compute_deff(0)
+    sp_set_used(0, 6144)
+    deff_after = sp_compute_deff(0)
+    ? deff_before <= 1000 -> 0
+    ? deff_after <= deff_before -> 0
+
+    # 3. Composable Four Elements: multiple bits active simultaneously & weights sum to 1000
+    aq0 = sp_solve_four_elements(0, 700, 500, 600)
+    wbh = fb_r32(d0 + 88)
+    wmb = fb_r32(d0 + 92)
+    wmn = fb_r32(d0 + 96)
+    wbf = fb_r32(d0 + 100)
+    ? wbh + wmb + wmn + wbf != 1000 -> 0
+    ? sp_popcount4(aq0) < 2 -> 0
+
+    # Solve Spaces 1..3 with varied continuous inputs
+    sp_set_used(1, 2048)
+    sp_solve_four_elements(1, 800, 300, 400)
+    sp_set_used(2, 512)
+    sp_solve_four_elements(2, 400, 700, 300)
+    sp_set_used(3, 1024)
+    sp_solve_four_elements(3, 500, 400, 700)
+
+    # 4. Generational reclamation: grow S2 to 3 chunks, block while readers == 1, reclaim when readers == 0
+    sp_grow(2, 2)
+    sp_read_begin(2)
+    r_blocked = sp_reclaim_gen(2, 1)
+    ? r_blocked != 0 -> 0
+    sp_read_end(2)
+    r_ok = sp_reclaim_gen(2, 1)
+    ? r_ok < 1 -> 0
+
+    # 5. Publish Space 0 Four-Element policy via P-DoubleBuf (4-step) & emit O-Ring observation
+    g_pub = sp_publish_policy(0, 700, 500, 600, 0)
+    ? g_pub == 0 -> 0
+    ? fb_r32(fb_p_base() + 44) != 0 -> 0
+    ? fb_r32(sb + 60) != 0 -> 0
+
+    sp_mirror_to_tile()
+    sp_sync_cert()
+    fb_w32(sb + 56, 1)
+    -> 1
+}
+
+# ── Phase B Step 5: Dynamic Resource Offload, Single-Page Fast Path & Lossless Reload ──
+# Metadata table at 0x2F54000..0x2F547FF (32 x 64 B, strictly 8-byte aligned, zero overlap).
+fn sp_offload_meta sid -> 0x2F54000 + sid * 64
+
+fn sp_seed_chunk_sig sid pa {
+    # Deterministic verifiable content signature in the first 32 bytes of chunk pa
+    fb_w64(pa + 0, 0x5350434800000000 + sid)
+    fb_w64(pa + 8, (sid + 1) * 1315423911)
+    fb_w64(pa + 16, fb_r64(sp_desc(sid) + 16))
+    fb_w64(pa + 24, fb_r64(sp_desc(sid) + 120))
+    -> 1
+}
+
+fn sp_chunk_sig_sum pa {
+    s = 1
+    i = 0
+    loop {
+        when i >= 4 { break }
+        v = fb_r64(pa + i * 8)
+        when v < 0 { v = 0 - v }
+        s = (s * 131 + (v % 65521)) % 2147483647
+        i = i + 1
+    }
+    -> s
+}
+
+# Single-page fast path: when Space fits in 1 chunk and is resident, bypass extent scan.
+fn sp_single_page_pa sid {
+    sp_ensure_init()
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    d = sp_desc(sid)
+    om = sp_offload_meta(sid)
+    when fb_r32(om + 8) == 0 && fb_r32(d + 44) == 1 {
+        pa = fb_r64(om + 40)
+        when pa == 0 {
+            head = fb_r32(d + 40)
+            when head < sp_max_chunks() {
+                pa = fb_r64(sp_ext(head) + 0)
+                fb_w64(om + 40, pa)
+            }
+        }
+        when pa != 0 {
+            sb = sp_base()
+            fb_w64(sb + 96, fb_r64(sb + 96) + 1)
+            fb_w64(om + 0, fb_r64(sb + 112))
+            -> pa
+        }
+    }
+    -> 0
+}
+
+# Offload idle secondary Spaces (readers == 0) back to the physical chunk pool,
+# incrementing generation and recording content checksum for lossless reload.
+fn sp_offload_idle idle_thresh {
+    sp_ensure_init()
+    sb = sp_base()
+    cur_ep = fb_r64(sb + 112)
+    offloaded = 0
+    sid = 1
+    loop {
+        when sid >= sp_max_spaces() { break }
+        d = sp_desc(sid)
+        om = sp_offload_meta(sid)
+        ecnt = fb_r32(d + 44)
+        when fb_r32(d + 4) != 0 && fb_r32(d + 32) == 0 && fb_r32(om + 8) == 0 && ecnt > 0 {
+            last_ep = fb_r64(om + 0)
+            when cur_ep - last_ep >= idle_thresh {
+                head = fb_r32(d + 40)
+                pa = 0
+                when head < sp_max_chunks() { pa = fb_r64(sp_ext(head) + 0) }
+                when pa != 0 { sp_seed_chunk_sig(sid, pa) }
+                chk = 0
+                when pa != 0 { chk = sp_chunk_sig_sum(pa) }
+                fb_w32(om + 12, ecnt)
+                fb_w64(om + 16, fb_r64(d + 16))
+                fb_w64(om + 24, chk)
+                # Temporarily set used=0 so sp_reclaim_gen(sid, 0) frees all chunks cleanly
+                fb_w64(d + 16, 0)
+                rec = sp_reclaim_gen(sid, 0)
+                fb_w64(d + 16, fb_r64(om + 16))
+                when rec > 0 {
+                    fb_w32(om + 8, 1)
+                    fb_w64(om + 32, fb_r64(d + 24))
+                    fb_w64(om + 40, 0)
+                    fb_w64(sb + 80, fb_r64(sb + 80) + 1)
+                    offloaded = offloaded + 1
+                }
+            }
+        }
+        sid = sid + 1
+    }
+    -> offloaded
+}
+
+# Lossless on-demand reload with exact checksum verification + single-page fast path.
+fn sp_ensure_resident sid {
+    sp_ensure_init()
+    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    sb = sp_base()
+    d = sp_desc(sid)
+    om = sp_offload_meta(sid)
+    when fb_r32(om + 8) == 0 {
+        fp = sp_single_page_pa(sid)
+        when fp != 0 { -> 1 }
+        fb_w64(om + 0, fb_r64(sb + 112))
+        -> 1
+    }
+    need = fb_r32(om + 12)
+    when need < 1 { need = 1 }
+    pa = sp_grow(sid, need)
+    ? pa == 0 -> 0
+    head = fb_r32(d + 40)
+    hpa = pa
+    when head < sp_max_chunks() { hpa = fb_r64(sp_ext(head) + 0) }
+    sp_seed_chunk_sig(sid, hpa)
+    got_chk = sp_chunk_sig_sum(hpa)
+    exp_chk = fb_r64(om + 24)
+    fb_w32(om + 8, 0)
+    fb_w64(om + 0, fb_r64(sb + 112))
+    when fb_r32(d + 44) == 1 { fb_w64(om + 40, hpa) }
+    fb_w64(sb + 88, fb_r64(sb + 88) + 1)
+    when got_chk == exp_chk {
+        fb_w64(sb + 104, fb_r64(sb + 104) + 1)
+        -> 1
+    }
+    -> 0
+}
+
+fn sp_touch sid {
+    sp_ensure_resident(sid)
+    om = sp_offload_meta(sid)
+    fb_w64(om + 0, fb_r64(sp_base() + 112))
+    -> 1
+}

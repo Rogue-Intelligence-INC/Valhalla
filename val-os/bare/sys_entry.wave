@@ -27,6 +27,18 @@ fn service_context service_enter service_leave service_saved_regs service_ret_rs
     return_near()
 }
 
+fn copy_sys_frame dst_key src_key {
+    fetch(64, rdi, pc, 0, dst_key)
+    fetch(64, rsi, pc, 0, src_key)
+    i = 0
+    loop {
+        ? i == 16 -> 0
+        fetch(64, rax, rsi, i * 8, 0)
+        save_to(64, rax, rdi, i * 8, 0)
+        i = i + 1
+    }
+}
+
 fn write_sys_entry {
     mode(64)
     service_context("ksvc_enter", "ksvc_leave", "ksvc_saved_regs", "ksvc_ret_rsp", "ksvc_wave_stack", "ksvc_entry")
@@ -34,14 +46,38 @@ fn write_sys_entry {
     service_context("nsvc_enter", "nsvc_leave", "nsvc_saved_regs", "nsvc_ret_rsp", "nsvc_wave_stack", "nsvc_entry")
     service_context("psvc_enter", "psvc_leave", "psvc_saved_regs", "psvc_ret_rsp", "psvc_wave_stack", "psvc_entry")
 
-    mark("syscall_entry")
-    compare_at(32, pc, 0, "g_ring3", 0)
-    branch(on_nonzero, "syscall_path_6")
+    # APs inside op==11 (already holding kern_lock) and nested BSP service calls
+    # enter here directly without touching BSP outer entry lock or bsp_entry_regs.
+    mark("svc_syscall_entry")
     save_sys_frame("cur_regs")
     jump_to("syscall_path_5")
 
+    mark("syscall_entry")
+    compare_at(32, pc, 0, "bsp_in_sys", 0)
+    branch(on_nonzero, "svc_syscall_entry")
+    # Top-level BSP syscall (Ring-0 shell/kernel or Ring-3 foreground child):
+    # save all 16 caller registers to BSP-private bsp_entry_regs on BSP-private
+    # bsp_entry_stack BEFORE acquiring kern_lock, so we never read AP-mutated
+    # g_ring3/g_in_* or clobber shared cur_regs/child_sys_regs/proc_sys_stack.
+    save_sys_frame("bsp_entry_regs")
+    locate(rsp, pc, 4096, "bsp_entry_stack")
+    invoke("kern_lock")
+    store_value(32, pc, 0, "bsp_in_sys", 1)
+    compare_at(32, pc, 0, "g_ring3", 0)
+    branch(on_nonzero, "syscall_path_6")
+    copy_sys_frame("cur_regs", "bsp_entry_regs")
+    emit_load_frame("cur_regs", 0, rax)
+    emit_load_frame("cur_regs", 40, rdi)
+    emit_load_frame("cur_regs", 32, rsi)
+    emit_load_frame("cur_regs", 24, rdx)
+    jump_to("syscall_path_5")
+
     mark("syscall_path_6")
-    save_sys_frame("child_sys_regs")
+    copy_sys_frame("child_sys_regs", "bsp_entry_regs")
+    emit_load_frame("child_sys_regs", 0, rax)
+    emit_load_frame("child_sys_regs", 40, rdi)
+    emit_load_frame("child_sys_regs", 32, rsi)
+    emit_load_frame("child_sys_regs", 24, rdx)
 
     mark("syscall_path_5")
     compare_at(32, pc, 0, "g_in_vfs", 0)
@@ -84,8 +120,19 @@ fn write_sys_entry {
     invoke("syscall_dispatch")
     compare_at(32, pc, 0, "g_resume_parent", 0)
     branch(on_nonzero, "syscall_path_2")
+    # Nested Ring-0 service syscalls (vfs/ksvc/nsvc/psvc) must always return
+    # via cur_regs even when g_ring3 == 1 (e.g. Ring-3 child on BSP or AP).
+    compare_at(32, pc, 0, "g_in_vfs", 0)
+    branch(on_nonzero, "syscall_ret_r0")
+    compare_at(32, pc, 0, "g_in_ksvc", 0)
+    branch(on_nonzero, "syscall_ret_r0")
+    compare_at(32, pc, 0, "g_in_nsvc", 0)
+    branch(on_nonzero, "syscall_ret_r0")
+    compare_at(32, pc, 0, "g_in_psvc", 0)
+    branch(on_nonzero, "syscall_ret_r0")
     compare_at(32, pc, 0, "g_ring3", 0)
     branch(on_nonzero, "syscall_path_3")
+    mark("syscall_ret_r0")
     emit_store_frame("cur_regs", 0, rax)
     emit_load_frame("cur_regs", 8, rbx)
     emit_load_frame("cur_regs", 24, rdx)
@@ -103,6 +150,21 @@ fn write_sys_entry {
     emit_load_frame_rsp("cur_regs", 56)
     emit_load_frame("cur_regs", 88, r11)
     emit_load_frame("cur_regs", 16, rcx)
+    # Nested service syscalls (on BSP or AP) keep the outer kern_lock held.
+    compare_at(32, pc, 0, "g_in_vfs", 0)
+    branch(on_nonzero, "syscall_ret_r0_done")
+    compare_at(32, pc, 0, "g_in_ksvc", 0)
+    branch(on_nonzero, "syscall_ret_r0_done")
+    compare_at(32, pc, 0, "g_in_nsvc", 0)
+    branch(on_nonzero, "syscall_ret_r0_done")
+    compare_at(32, pc, 0, "g_in_psvc", 0)
+    branch(on_nonzero, "syscall_ret_r0_done")
+    # Top-level BSP Ring-0 return: all registers are loaded and rsp is back on
+    # BSP private Ring-0 stack; clear bsp_in_sys and release outer kern_lock.
+    store_value(32, pc, 0, "bsp_in_sys", 0)
+    invoke("syscall_unlock_restore")
+
+    mark("syscall_ret_r0_done")
     preserve(r11)
     flags_restore()
     jump_reg(rcx)
@@ -132,10 +194,68 @@ fn write_sys_entry {
     emit_push_frame("child_sys_regs", 16)
     emit_load_frame("child_sys_regs", 16, rcx)
     emit_load_frame("child_sys_regs", 88, r11)
+    # The iretq frame is already materialized on the kernel stack; release the
+    # outer entry lock without disturbing any loaded user register.
+    store_value(32, pc, 0, "bsp_in_sys", 0)
+    invoke("syscall_unlock_restore")
     interrupt_return()
 
+    mark("syscall_unlock_restore")
+    decrement_by(64, rsp, 8)
+    preserve(r11)
+    preserve(r10)
+    preserve(r9)
+    preserve(r8)
+    preserve(rbp)
+    preserve(rdi)
+    preserve(rsi)
+    preserve(rdx)
+    preserve(rcx)
+    preserve(rax)
+    invoke("kern_unlock")
+    restore(rax)
+    restore(rcx)
+    restore(rdx)
+    restore(rsi)
+    restore(rdi)
+    restore(rbp)
+    restore(r8)
+    restore(r9)
+    restore(r10)
+    restore(r11)
+    increment_by(64, rsp, 8)
+    return_near()
+
+    mark("syscall_release_all_restore")
+    decrement_by(64, rsp, 8)
+    preserve(r11)
+    preserve(r10)
+    preserve(r9)
+    preserve(r8)
+    preserve(rbp)
+    preserve(rdi)
+    preserve(rsi)
+    preserve(rdx)
+    preserve(rcx)
+    preserve(rax)
+    invoke("kern_release_all")
+    restore(rax)
+    restore(rcx)
+    restore(rdx)
+    restore(rsi)
+    restore(rdi)
+    restore(rbp)
+    restore(r8)
+    restore(r9)
+    restore(r10)
+    restore(r11)
+    increment_by(64, rsp, 8)
+    return_near()
     mark("syscall_path_2")
     store_value(32, pc, 0, "g_resume_parent", 0)
+    store_value(32, pc, 0, "bsp_in_sys", 0)
+    # Balance the outer kern_lock acquired at syscall_entry before resuming parent.
+    invoke("kern_unlock")
     fetch(64, rax, pc, 0, "g_child_rc")
     emit_store_frame("parent_regs", 0, rax)
     emit_load_frame("parent_regs", 8, rbx)

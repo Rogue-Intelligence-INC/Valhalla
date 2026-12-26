@@ -9,6 +9,31 @@ fn gn_set ctx index val { poke32(gn_ref(ctx, index) - 0x600000, val) }
 fn gn_slot off -> peek64(0xe0000 + off)
 fn gn_put off val { poke64(0xe0000 + off, val) }
 
+fn gn_gpu_lock ctx {
+    lk = gn_ref(ctx, 10)
+    loop {
+        when bare.cas32(lk, 0, 1) != 0 { -> 0 }
+        poke64(lk - 0x600000 + 8, peek64(lk - 0x600000 + 8) + 1)
+        bare.pause()
+    }
+}
+
+fn gn_gpu_unlock ctx {
+    lk = gn_ref(ctx, 10)
+    poke32(lk - 0x600000, 0)
+    -> 0
+}
+
+fn gn_pub_telemetry ctx {
+    gn_put(0xf0, gn_get(ctx, 14))
+    ts = gn_ref(ctx, 11) - 0x600000
+    gn_put(0x100, peek64(ts + 16))
+    gn_put(0x108, peek64(ts + 24))
+    lk = gn_ref(ctx, 10) - 0x600000
+    gn_put(0x110, peek64(lk + 8))
+    gn_put(0x118, peek64(ts + 40))
+}
+
 fn gn_pci_addr bus slot func off -> 0x80000000 + bus * 65536 + slot * 2048 + func * 256 + off / 4 * 4
 fn gn_pci_read bus slot func off {
     bare.out32(0xcf8, gn_pci_addr(bus, slot, func, off))
@@ -86,6 +111,7 @@ fn gn_publish ctx {
     gn_put(0xc0, display)
     gn_put(0xc8, caps)
     gn_put(0xd0, gl)
+    gn_pub_telemetry(ctx)
 }
 
 fn gn_nvidia ctx bus slot func {
@@ -109,7 +135,9 @@ fn gn_probe ctx {
     gn_set(ctx, 2, 1)
     gn_set(ctx, 3, 0)
     poke64(gn_ref(ctx, 4) - 0x600000, 0)
-    poke64(gn_ref(ctx, 11) - 0x600000 + 8, peek64(gn_ref(ctx, 12) - 0x600000) * 3)
+    to = peek64(gn_ref(ctx, 12) - 0x600000) / 2
+    when to < 50000000 { to = 50000000 }
+    poke64(gn_ref(ctx, 11) - 0x600000 + 8, to)
     job = gn_ref(ctx, 23)
     gn_job(job, 7, 1, 1, 0, 1, 0)
     when gn_transfer(ctx, 0, job, 0, 0, gn_ref(ctx, 24), gn_ref(ctx, 25)) != 0 {
@@ -218,6 +246,11 @@ fn gn_dispatch ctx {
     reply = gn_ref(ctx, 22)
     gn_job(job, work_op, n, local, rules, start, step)
     used = 0
+    req_min = gn_slot(0xf8)
+    when req_min >= 4 && req_min <= 4096 {
+        gn_set(ctx, 14, req_min)
+        gn_put(0xf8, 0)
+    }
     min_batch = gn_get(ctx, 14)
     device = gn_get(ctx, 3) && peek64(gn_ref(ctx, 11) - 0x600000) > 0 && gn_slot(0x48) != 0
     when device && min_batch > 0 && local > 0 && n >= min_batch {
@@ -252,6 +285,7 @@ fn gn_dispatch ctx {
     }
     gn_put(0x60, used)
     gn_put(0xe0, gn_elapsed(ctx, started))
+    gn_pub_telemetry(ctx)
     -> gn_slot(0x58)
 }
 
@@ -297,9 +331,9 @@ fn gpu_native op ctx a b c d e {
     }
     ? op == 2 -> gn_dispatch(ctx)
     when op == 3 {
-        bare.call(gn_ref(ctx, 26))
+        gn_gpu_lock(ctx)
         rc = gn_dispatch(ctx)
-        bare.call(gn_ref(ctx, 27))
+        gn_gpu_unlock(ctx)
         -> rc
     }
     when op == 4 {

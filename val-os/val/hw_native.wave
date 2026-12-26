@@ -352,6 +352,17 @@ fn hw_native ctx nr raw b c unused_f unused_g {
         -> bare.call(hn_ref(ctx, 50), op - 13, b, 0, 0)
     }
     ? op == 79 -> hn_idle(ctx)
+    when op == 90 {
+        ? peek32(0x2F0F000 - 0x600000) != 0x57434F4C -> 0 - 1
+        ? b < 0 || b > 1 -> 0 - 1
+        sd = 0x2F0F100 - 0x600000 + b * 128
+        ? peek32(sd + 0) != 2 -> 0 - 1
+        ? peek32(sd + 36) != 0 -> 0 - 1
+        ? peek32(sd + 40) != 1 -> 0 - 1
+        ca = peek64(sd + 8)
+        ? ca != 0x2F0F400 + b * 1024 -> 0 - 1
+        -> bare.call(ca, c)
+    }
     when op == 216 {
         ? b < 0 || b >= 9 -> 0 - 1
         -> bare.call(hn_ref(ctx, 81), b)

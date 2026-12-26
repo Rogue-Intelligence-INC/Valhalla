@@ -1,0 +1,133 @@
+# Val-OS Mathematics: Pure Deterministic Fixed-Point Operators (1000-scaled).
+# Lives at unused physical page 0x2F0E000..0x2F0EFFF inside [0x2F00000, 0x3000000).
+# Every 64-bit field is strictly 8-byte aligned.
+# Pure CPU operators live here so Ring-0 native static modules (e.g. tile_core via
+# val/space) stay tiny and never invoke Wave GPU intrinsics in early boot.
+# Real 0xE0000 GPU compute dispatch & self-optimization live in val/math_gpu.wave.
+
+use val/fate_bus
+
+fn m_base -> 0x2F0E000
+
+fn m_ensure_init {
+    mb = m_base()
+    ? fb_r32(mb) == 0x4D415448 -> 1
+    fb_w32(mb + 4, 2)
+    fb_w32(mb + 8, 0)
+    fb_w32(mb + 12, 0)
+    fb_w64(mb + 16, 0)
+    fb_w64(mb + 24, 0)
+    fb_w64(mb + 32, 0)
+    fb_w64(mb + 40, 0)
+    fb_w64(mb + 48, 0)
+    fb_w64(mb + 56, 0)
+    fb_w64(mb + 64, 0)
+    fb_w64(mb + 160, 0)
+    fb_w64(mb + 168, 0)
+    fb_w64(mb + 176, 0)
+    fb_w64(mb + 184, 0)
+    fb_w64(mb + 192, 0)
+    fb_w64(mb + 200, 0)
+    fb_w64(mb + 208, 0)
+    fb_w32(mb + 216, 4)
+    fb_w32(mb + 220, 0)
+    fb_w32(mb + 224, 0)
+    fb_w32(mb + 228, 0)
+    fb_w64(mb + 232, 0)
+    fb_w64(mb + 240, 0)
+    fb_w32(mb, 0x4D415448)
+    -> 1
+}
+
+# ── Scalar & Vector Fixed-Point Operators (1000-scaled) ───────────────
+fn m_clamp v lo hi {
+    when v < lo { -> lo }
+    when v > hi { -> hi }
+    -> v
+}
+
+fn m_abs v {
+    when v < 0 { -> 0 - v }
+    -> v
+}
+
+fn m_isqrt n {
+    ? n <= 0 -> 0
+    ? n == 1 -> 1
+    x = n
+    y = (x + 1) / 2
+    iter = 0
+    loop {
+        when y >= x || iter >= 64 { break }
+        x = y
+        y = (x + n / x) / 2
+        iter = iter + 1
+    }
+    -> x
+}
+
+fn m_dot4_raw a0 a1 a2 a3 b0 b1 b2 b3 -> a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3
+
+fn m_dot4 a0 a1 a2 a3 b0 b1 b2 b3 -> (a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3) / 1000
+
+fn m_l1_4 a0 a1 a2 a3 -> m_abs(a0) + m_abs(a1) + m_abs(a2) + m_abs(a3)
+
+fn m_l2_sq4 a0 a1 a2 a3 -> a0 * a0 + a1 * a1 + a2 * a2 + a3 * a3
+
+# Cosine similarity in [-1000, 1000]
+fn m_cos_sim4 a0 a1 a2 a3 b0 b1 b2 b3 {
+    dot = m_dot4_raw(a0, a1, a2, a3, b0, b1, b2, b3)
+    na = m_isqrt(m_l2_sq4(a0, a1, a2, a3))
+    nb = m_isqrt(m_l2_sq4(b0, b1, b2, b3))
+    denom = na * nb
+    ? denom <= 0 -> 0
+    -> m_clamp((dot * 1000) / denom, 0 - 1000, 1000)
+}
+
+# Continuous normalization of 4 non-negative raw affinities into (w0,w1,w2,w3)
+# strictly summing to 1000 (zero thresholding). Writes 4 x u32 at out_phys.
+fn m_simplex4 r0 r1 r2 r3 out_phys {
+    when r0 < 0 { r0 = 0 }
+    when r1 < 0 { r1 = 0 }
+    when r2 < 0 { r2 = 0 }
+    when r3 < 0 { r3 = 0 }
+    sum = r0 + r1 + r2 + r3
+    when sum <= 0 {
+        fb_w32(out_phys + 0, 250)
+        fb_w32(out_phys + 4, 250)
+        fb_w32(out_phys + 8, 250)
+        fb_w32(out_phys + 12, 250)
+        -> 1000
+    }
+    w0 = (r0 * 1000) / sum
+    w1 = (r1 * 1000) / sum
+    w2 = (r2 * 1000) / sum
+    w3 = 1000 - w0 - w1 - w2
+    fb_w32(out_phys + 0, w0)
+    fb_w32(out_phys + 4, w1)
+    fb_w32(out_phys + 8, w2)
+    fb_w32(out_phys + 12, w3)
+    -> w0 + w1 + w2 + w3
+}
+
+# Exponential moving average (alpha_milli in 0..1000)
+fn m_ema prev cur alpha_milli {
+    a = m_clamp(alpha_milli, 0, 1000)
+    -> (prev * (1000 - a) + cur * a) / 1000
+}
+
+# Continuous multi-scale effective dimension d_eff_x1000 in [1000, 2800]
+fn m_deff_multiscale occ disp conn bal {
+    o = m_clamp(occ, 0, 1000)
+    d = m_clamp(disp, 0, 1000)
+    c = m_clamp(conn, 0, 1000)
+    b = m_clamp(bal, 0, 1000)
+    -> m_clamp(1000 + (o * 400 + d * 500 + c * 600 + b * 300) / 1000, 1000, 2800)
+}
+
+# Bounded fixed-point gradient/ascent step
+fn m_grad_step cur grad lr_milli lo hi {
+    lr = m_clamp(lr_milli, 0, 1000)
+    delta = (grad * lr) / 1000
+    -> m_clamp(cur + delta, lo, hi)
+}

@@ -1,0 +1,343 @@
+# Val-OS Mathematics Real GPU Compute Dispatch & Self-Optimizing Loop.
+# Shares Mathematics physical state page 0x2F0E000..0x2F0EFFF (val/math.wave).
+# Runs in val.wave (NOT in Ring-0 static valkern.bin modules like tile_core).
+# Routes via val/fate_algebra.wave (unified_min_batch, ownership gate, independent
+# replay, abstain on small n=4 ops) and submits REAL batched workloads (n >= min_batch)
+# through Val-OS 0xE0000 GPU slot -> dedicated gpu_lock -> CUDA worker / fallback.
+
+use val/fate_algebra
+
+buf m_gpu_a 1024
+buf m_gpu_b 1024
+buf m_gpu_c 1024
+m_cur_shape = 1
+
+# Mode:
+#   0 = CPU-only fallback (force_disable or no GPU backend online)
+#   1 = Val-OS 0xE0000 GPU compute slot online (e.g. QEMU 1234:1111 backend 4)
+#   2 = Hardware CUDA GPU worker online (gpu_transport UART bridge, backend 2)
+fn m_backend_mode {
+    m_ensure_init()
+    fa_alg_ensure_init()
+    mb = m_base()
+    when fb_r64(mb + 192) != 0 {
+        fb_w32(mb + 8, 0)
+        -> 0
+    }
+    be = gpu.backend()
+    when be == 0 {
+        gpu.probe()
+        gpu on
+        be = gpu.backend()
+    }
+    ven = gpu.vendor()
+    caps = gpu.caps()
+    rdy = gpu.ready()
+    fb_w32(mb + 220, be)
+    fb_w32(mb + 224, ven)
+    fb_w32(mb + 228, caps)
+    fa_sync_min_batch()
+    mode = 0
+    when rdy != 0 {
+        mode = 2
+    } otherwise {
+        when be != 0 && caps != 0 {
+            mode = 1
+        }
+    }
+    fb_w32(mb + 8, mode)
+    -> mode
+}
+
+# Pure deterministic CPU reference dot product over arbitrary n-lane i64 buffers
+fn m_cpu_dot_buf a_buf b_buf n {
+    acc = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        acc = acc + peek64(a_buf + i * 8) * peek64(b_buf + i * 8)
+        i = i + 1
+    }
+    -> acc
+}
+
+# Capacity-aware real batched GPU dot product (n >= unified_min_batch, ZERO padding).
+# Executes ONE single gpu.dot RPC when algebra policy approves, verifies independent
+# CPU replay, and increments comp ONLY when device actually executed (gpu.used() != 0).
+fn m_dispatch_batch_dot a_buf b_buf n {
+    m_ensure_init()
+    fa_alg_ensure_init()
+    mb = m_base()
+    ab = fa_alg_base()
+
+    # Overflow guard before accumulation
+    when fa_buf_safe(a_buf, b_buf, n) == 0 {
+        fb_w64(mb + 16, fb_r64(mb + 16) + 1)
+        fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+        -> 0
+    }
+
+    mode = m_backend_mode()
+    when mode >= 1 && fa_should_offload(n, 2) == 1 {
+        fb_w64(mb + 24, fb_r64(mb + 24) + 1)
+        fb_w64(ab + 96, fb_r64(ab + 96) + 1)
+        raw = gpu.dot(a_buf, b_buf, n)
+        us = peek64(0xe0000 + 0xe0)
+        bus = peek64(0xe0000 + 0xe8)
+        fb_w64(mb + 184, us)
+        when gpu.used() != 0 {
+            fb_w64(mb + 160, fb_r64(mb + 160) + 1)
+            fb_w64(mb + 168, fb_r64(mb + 168) + 1)
+            fa_record_gpu_sample(us, bus, n)
+        } otherwise {
+            fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+        }
+        # Independent deterministic CPU replay gate
+        ref = m_cpu_dot_buf(a_buf, b_buf, n)
+        fb_w64(mb + 32, fb_r64(mb + 32) + 1)
+        when fa_verify_replay(raw, ref) == 0 {
+            fb_w64(mb + 40, fb_r64(mb + 40) + 1)
+            fb_w64(mb + 208, fb_r64(mb + 208) + 1)
+            fb_w64(mb + 192, 1)
+            fb_w32(mb + 12, 0)
+            fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+            -> ref
+        }
+        fb_w32(mb + 12, 1)
+        -> raw
+    }
+
+    fb_w64(mb + 16, fb_r64(mb + 16) + 1)
+    fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+    -> m_cpu_dot_buf(a_buf, b_buf, n)
+}
+
+# Real 16-candidate x 4-dim = 64-lane Voyager batch evaluation (1 GPU RPC, zero padding)
+fn m_run_voyager_batch w0 w1 w2 w3 t0 t1 t2 t3 {
+    c = 0
+    loop {
+        when c >= 16 { break }
+        off = c * 32
+        delta = (c - 8) * 10
+        cw0 = m_clamp(w0 + delta, 50, 800)
+        cw1 = m_clamp(w1 - delta / 2, 50, 800)
+        cw2 = m_clamp(w2 + (c % 4) * 15, 50, 800)
+        cw3 = m_clamp(w3 - (c % 3) * 10, 50, 800)
+        poke64(m_gpu_a + off + 0, cw0)
+        poke64(m_gpu_a + off + 8, cw1)
+        poke64(m_gpu_a + off + 16, cw2)
+        poke64(m_gpu_a + off + 24, cw3)
+        poke64(m_gpu_b + off + 0, t0)
+        poke64(m_gpu_b + off + 8, t1)
+        poke64(m_gpu_b + off + 16, t2)
+        poke64(m_gpu_b + off + 24, t3)
+        c = c + 1
+    }
+    -> m_dispatch_batch_dot(m_gpu_a, m_gpu_b, 64)
+}
+
+# Single 4-element raw dot: obeys FateAlgebra (abstains to CPU when 4 < unified_min_batch;
+# NEVER zero-pads to 64 lanes and NEVER splits into mul+sum).
+fn m_dispatch_vec4_dot_raw a0 a1 a2 a3 b0 b1 b2 b3 {
+    shape_id = m_cur_shape
+    m_ensure_init()
+    fa_alg_ensure_init()
+    mb = m_base()
+    when fa_vec4_safe(a0, a1, a2, a3, b0, b1, b2, b3) == 0 {
+        fb_w64(mb + 16, fb_r64(mb + 16) + 1)
+        fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+        -> 0
+    }
+    mode = m_backend_mode()
+    when mode >= 1 && fa_should_offload(4, shape_id) == 1 {
+        poke64(m_gpu_a + 0, a0)
+        poke64(m_gpu_a + 8, a1)
+        poke64(m_gpu_a + 16, a2)
+        poke64(m_gpu_a + 24, a3)
+        poke64(m_gpu_b + 0, b0)
+        poke64(m_gpu_b + 8, b1)
+        poke64(m_gpu_b + 16, b2)
+        poke64(m_gpu_b + 24, b3)
+        fb_w64(mb + 24, fb_r64(mb + 24) + 1)
+        raw = gpu.dot(m_gpu_a, m_gpu_b, 4)
+        us = peek64(0xe0000 + 0xe0)
+        bus = peek64(0xe0000 + 0xe8)
+        fb_w64(mb + 184, us)
+        when gpu.used() != 0 {
+            fb_w64(mb + 160, fb_r64(mb + 160) + 1)
+            fb_w64(mb + 168, fb_r64(mb + 168) + 1)
+            fa_record_gpu_sample(us, bus, 4)
+        } otherwise {
+            fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+        }
+        ref = m_dot4_raw(a0, a1, a2, a3, b0, b1, b2, b3)
+        fb_w64(mb + 32, fb_r64(mb + 32) + 1)
+        when fa_verify_replay(raw, ref) == 0 {
+            fb_w64(mb + 40, fb_r64(mb + 40) + 1)
+            fb_w64(mb + 208, fb_r64(mb + 208) + 1)
+            fb_w64(mb + 192, 1)
+            fb_w32(mb + 12, 0)
+            fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+            -> ref
+        }
+        fb_w32(mb + 12, 1)
+        -> raw
+    }
+    fb_w64(mb + 16, fb_r64(mb + 16) + 1)
+    fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+    -> m_dot4_raw(a0, a1, a2, a3, b0, b1, b2, b3)
+}
+
+fn m_dispatch_vec4_dot a0 a1 a2 a3 b0 b1 b2 b3 {
+    m_cur_shape = 1
+    -> m_dispatch_vec4_dot_raw(a0, a1, a2, a3, b0, b1, b2, b3) / 1000
+}
+
+# Dispatched continuous multi-scale d_eff_x1000 via unified algebra router
+fn m_dispatch_deff occ disp conn bal {
+    o = m_clamp(occ, 0, 1000)
+    d = m_clamp(disp, 0, 1000)
+    c = m_clamp(conn, 0, 1000)
+    b = m_clamp(bal, 0, 1000)
+    m_cur_shape = 4
+    delta = m_dispatch_vec4_dot_raw(o, d, c, b, 400, 500, 600, 300) / 1000
+    res = m_clamp(1000 + delta, 1000, 2800)
+    fb_w64(m_base() + 56, res)
+    -> res
+}
+
+# Merged Voyager relational cosine score: single dot path (NO mul+sum 2-RPC split!)
+fn m_dispatch_cos_sim4 a0 a1 a2 a3 b0 b1 b2 b3 {
+    m_cur_shape = 3
+    dot = m_dispatch_vec4_dot_raw(a0, a1, a2, a3, b0, b1, b2, b3)
+    na = m_isqrt(m_l2_sq4(a0, a1, a2, a3))
+    nb = m_isqrt(m_l2_sq4(b0, b1, b2, b3))
+    denom = na * nb
+    ? denom <= 0 -> 0
+    -> m_clamp((dot * 1000) / denom, 0 - 1000, 1000)
+}
+
+# Sync Mathematics/GPU certificate (domain 8 = math_gpu) into FateBus Cert-Block
+fn m_sync_cert {
+    m_ensure_init()
+    mb = m_base()
+    gdisp = fb_r64(mb + 24)
+    gcomp = fb_r64(mb + 160)
+    mism = fb_r64(mb + 40)
+    rbs = fb_r64(mb + 208)
+    deff = fb_r64(mb + 56)
+    mode = fb_r32(mb + 8)
+    fb_cert_update(8, gcomp, gdisp, 65536, mism, rbs, deff, mode)
+    -> gcomp
+}
+
+# ── Mathematics/GPU Closed-Loop Cyclic Self-Optimization ──────────────
+# Obeys FateAlgebra dispatch policy (never forces padded n=4 COM2 RPCs).
+fn m_self_optimize {
+    m_ensure_init()
+    fa_alg_ensure_init()
+    mb = m_base()
+    ab = fa_alg_base()
+    mode = m_backend_mode()
+    fa_sync_min_batch()
+
+    last_us = fb_r64(mb + 184)
+    ema = fb_r64(mb + 232)
+    when ema == 0 { ema = last_us * 1000 }
+    ema = m_ema(ema, last_us * 1000, 300)
+    fb_w64(mb + 232, ema)
+
+    # Check if anomaly or mismatch requires protective rollback
+    when fb_r64(mb + 40) != 0 {
+        fb_w32(mb + 12, 0)
+    } otherwise {
+        when mode >= 1 {
+            anom = fb_r64(ab + 56)
+            rc = fb_r64(ab + 88)
+            when rc >= 4 && anom > 900 {
+                fb_w64(mb + 208, fb_r64(mb + 208) + 1)
+            } otherwise {
+                fb_w64(mb + 240, fb_r64(mb + 240) + 1)
+            }
+            fb_w32(mb + 12, 1)
+        } otherwise {
+            fb_w64(mb + 176, fb_r64(mb + 176) + 1)
+        }
+    }
+
+    fb_w64(mb + 200, fb_r64(mb + 200) + 1)
+    m_sync_cert()
+    -> fb_r32(mb + 12)
+}
+
+# Explicit CPU fallback verification (verifies both n=4 and n=64 batch under force_disable)
+fn m_test_fallback {
+    m_ensure_init()
+    fa_alg_ensure_init()
+    mb = m_base()
+    prev_dis = fb_r64(mb + 192)
+    fb_before = fb_r64(mb + 176)
+    fb_w64(mb + 192, 1)
+    ref4 = m_dot4(300, 250, 200, 250, 400, 200, 150, 250)
+    got4 = m_dispatch_vec4_dot(300, 250, 200, 250, 400, 200, 150, 250)
+    b_got = m_run_voyager_batch(250, 250, 250, 250, 300, 250, 200, 250)
+    b_ref = m_cpu_dot_buf(m_gpu_a, m_gpu_b, 64)
+    fb_after = fb_r64(mb + 176)
+    fb_w64(mb + 192, prev_dis)
+    m_backend_mode()
+    fb_w64(mb + 32, fb_r64(mb + 32) + 2)
+    when got4 != ref4 || b_got != b_ref || fb_after <= fb_before {
+        fb_w64(mb + 40, fb_r64(mb + 40) + 1)
+        -> 0
+    }
+    -> 1
+}
+
+# Deterministic CPU vs GPU-dispatch equivalence self-test (idempotent)
+fn m_equiv_selftest {
+    m_ensure_init()
+    fa_alg_ensure_init()
+    mb = m_base()
+    ? fb_r32(mb + 12) != 0 -> 1
+
+    mism = 0
+    ref_dot = m_dot4(300, 250, 200, 250, 400, 200, 150, 250)
+    disp_dot = m_dispatch_vec4_dot(300, 250, 200, 250, 400, 200, 150, 250)
+    when ref_dot != disp_dot { mism = mism + 1 }
+
+    cs_self = m_cos_sim4(300, 250, 200, 250, 300, 250, 200, 250)
+    cs_mix  = m_cos_sim4(300, 250, 200, 250, 150, 350, 250, 250)
+    cs_disp = m_dispatch_cos_sim4(300, 250, 200, 250, 150, 350, 250, 250)
+    when cs_self < 995 || cs_self > 1000 { mism = mism + 1 }
+    when cs_mix < 0 || cs_mix > 1000 { mism = mism + 1 }
+    when cs_disp != cs_mix { mism = mism + 1 }
+
+    ssum = m_simplex4(310, 420, 270, 500, mb + 128)
+    when ssum != 1000 { mism = mism + 1 }
+
+    d1 = m_deff_multiscale(200, 250, 500, 250)
+    d2 = m_deff_multiscale(600, 500, 500, 250)
+    d2_disp = m_dispatch_deff(600, 500, 500, 250)
+    when d1 <= 1000 || d2 <= d1 || d2 > 2800 { mism = mism + 1 }
+    when d2_disp != d2 { mism = mism + 1 }
+
+    # Real 64-lane batch equivalence test (executes on RTX 4090 when CUDA online)
+    b_disp = m_run_voyager_batch(250, 250, 250, 250, 300, 250, 200, 250)
+    b_ref  = m_cpu_dot_buf(m_gpu_a, m_gpu_b, 64)
+    when b_disp != b_ref { mism = mism + 1 }
+
+    when m_test_fallback() != 1 { mism = mism + 1 }
+
+    fb_w64(mb + 32, fb_r64(mb + 32) + 6)
+    fb_w64(mb + 40, fb_r64(mb + 40) + mism)
+    fb_w64(mb + 48, cs_mix)
+    fb_w64(mb + 56, d2)
+    fb_w64(mb + 64, ssum)
+    when mism == 0 {
+        fb_w32(mb + 12, 1)
+        m_sync_cert()
+        -> 1
+    }
+    m_sync_cert()
+    -> 0
+}

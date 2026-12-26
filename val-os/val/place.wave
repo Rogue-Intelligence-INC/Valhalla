@@ -1,4 +1,5 @@
 # Fate placement. Four pools use the same score. None of them is the fallback.
+use val/space
 
 fn place_free idx {
     size = peek64(888960 + idx * 32 + 8)
@@ -37,15 +38,18 @@ fn place_score idx need hits {
     when peek64(884776) == 1 {
         when idx >= 2 { score = score + 40 }
     }
-    mode = peek32(0x1213020)
-    when mode < 1 { mode = 2 }
-    when mode == 1 {
-        when idx == 3 { score = score + 80 }
-        when idx == 0 { score = score + 20 }
-    }
-    when mode == 3 {
-        when idx == 1 { score = score + 80 }
-        when idx == 2 { score = score + 40 }
+    # Continuous Four-Element + d_eff weighting mirrored on TILE page (+512),
+    # replacing hardcoded mutually exclusive mode == 1 / mode == 3 switches.
+    moff = 888832 + 512 + idx * 32
+    deff = peek64(moff + 0)
+    when deff >= 1000 {
+        w01 = peek64(moff + 16)
+        w23 = peek64(moff + 24)
+        wbh = w01 - (w01 / 65536) * 65536
+        wmb = w01 / 65536
+        wmn = w23 - (w23 / 65536) * 65536
+        wbf = w23 / 65536
+        score = score + (wbh * (4 - idx) + wmb * (idx + 1) + wmn * (idx + 2) + wbf * 2) / 40 + (deff - 1000) / 40
     }
     -> score
 }
@@ -109,57 +113,19 @@ fn place_medium hits writes {
     -> m
 }
 
+# Space-backed placement: breaks the old contiguous 4-pool bump packing so
+# logical spaces 0..3 grow independently via disjoint 4 KiB physical chunks,
+# solve continuous d_eff_x1000 + composable Four Elements, and reclaim when readers == 0.
 fn place_apply {
-    start = peek64(888960)
-    end = peek64(888960 + 96) + peek64(888960 + 96 + 8)
-    ? start == 0 -> 0
-    ? end <= start -> 0
-    span = end - start
-    mode = peek32(0x1213020)
-    when mode < 1 { mode = 2 }
-    b0 = start
-    acc = 0
-    idx = 1
-    loop {
-        when idx >= 4 { break }
-        share = 25
-        prev = idx - 1
-        when mode == 1 {
-            share = 15
-            when prev == 0 { share = 40 }
-            when prev == 3 { share = 30 }
-        }
-        when mode == 3 {
-            share = 20
-            when prev == 0 { share = 15 }
-            when prev == 1 { share = 35 }
-            when prev == 2 { share = 30 }
-        }
-        acc = acc + share
-        want = start + span * acc / 100
-        want = want - (want - (want / 16) * 16)
-        lo = peek64(888960 + prev * 32) + peek64(888960 + prev * 32 + 16)
-        hi = end
-        when peek64(888960 + idx * 32 + 16) > 0 { hi = peek64(888960 + idx * 32) }
-        when want < lo { want = lo }
-        when want > hi { want = hi }
-        when idx == 1 { b1 = want }
-        when idx == 2 { b2 = want }
-        when idx == 3 { b3 = want }
-        idx = idx + 1
+    fi = fate.i()
+    fe = fate.e()
+    fr = fate.r()
+    when fi == 0 && fe == 0 && fr == 0 {
+        fi = 700
+        fe = 500
+        fr = 600
     }
-    when b1 < b0 { b1 = b0 }
-    when b2 < b1 { b2 = b1 }
-    when b3 < b2 { b3 = b2 }
-    ? end < b3 -> 0
-    poke64(888960, b0)
-    poke64(888960 + 8, b1 - b0)
-    poke64(888960 + 32, b1)
-    poke64(888960 + 40, b2 - b1)
-    poke64(888960 + 64, b2)
-    poke64(888960 + 72, b3 - b2)
-    poke64(888960 + 96, b3)
-    poke64(888960 + 104, end - b3)
+    sp_apply_all(fi, fe, fr)
     poke64(888912, 4)
     -> 1
 }

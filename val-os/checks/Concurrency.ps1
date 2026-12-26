@@ -55,7 +55,7 @@ function Invoke-CheckConcurrency {
         if (-not (Wait-CheckPromptCount $s 36 60000 $mark)) { throw "concurrency batch launch did not return" }
 
         # Interleave readers (jobs/ps/file ops) with the running AP children.
-        $readers = @("jobs", "ps", "cat /hello.wave", "grep Hello /hello.wave", "fate_cert", "jobs", "ps") -join "`n"
+        $readers = @("jobs", "ps", "cat /gates/hello.wave", "grep Hello /gates/hello.wave", "fate_cert", "jobs", "ps") -join "`n"
         $readers += "`n"
         $mark = Start-CheckRaw $s $readers
         if (-not (Wait-CheckPromptCount $s 7 30000 $mark)) { throw "concurrency reader batch did not return" }

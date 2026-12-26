@@ -1,0 +1,136 @@
+# Val-OS Native Wave Equation Library (Pure Deterministic Fixed-Point, Zero Heap).
+# Lives in out/val.wave (NOT compiled into Ring-0 valkern.bin).
+# Rewrites core classification/anomaly/break-even rules from Voyager Known Equation
+# Library and PassiveMathematicalLibrary for runtime OS scheduling & offload decisions.
+#
+# Sequence class codes:
+#   0 = EQ_UNKNOWN
+#   1 = EQ_CONST
+#   2 = EQ_LINEAR        (constant 1st finite difference)
+#   3 = EQ_QUAD          (constant 2nd finite difference)
+#   4 = EQ_PERIODIC      (alternating 1st-diff sign / oscillation)
+#   5 = EQ_MONOTONE_UP
+#   6 = EQ_MONOTONE_DOWN
+
+use val/math
+
+fn eq_classify_seq ring_phys count {
+    ? count < 3 -> 0
+    n = count
+    when n > 8 { n = 8 }
+
+    # Compute mean magnitude for 5% tolerance band (minimum 2)
+    sum_abs = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        sum_abs = sum_abs + m_abs(fb_r64(ring_phys + i * 8))
+        i = i + 1
+    }
+    tol = sum_abs / (n * 20)
+    when tol < 2 { tol = 2 }
+
+    # Check constant sequence
+    v0 = fb_r64(ring_phys)
+    all_const = 1
+    i = 1
+    loop {
+        when i >= n { break }
+        when m_abs(fb_r64(ring_phys + i * 8) - v0) > tol { all_const = 0 }
+        i = i + 1
+    }
+    when all_const == 1 { -> 1 }
+
+    # Check 1st finite differences: linear, monotone, periodic
+    d0 = fb_r64(ring_phys + 8) - v0
+    all_lin = 1
+    all_up = 1
+    all_dn = 1
+    alt_ok = 1
+    prev_d = d0
+    when d0 < 0 { all_up = 0 }
+    when d0 > 0 { all_dn = 0 }
+    i = 1
+    loop {
+        when i + 1 >= n { break }
+        di = fb_r64(ring_phys + (i + 1) * 8) - fb_r64(ring_phys + i * 8)
+        when m_abs(di - d0) > tol { all_lin = 0 }
+        when di < 0 { all_up = 0 }
+        when di > 0 { all_dn = 0 }
+        # Alternating sign test for oscillation
+        when (prev_d >= 0 && di >= 0) || (prev_d <= 0 && di <= 0) { alt_ok = 0 }
+        prev_d = di
+        i = i + 1
+    }
+    when all_lin == 1 { -> 2 }
+
+    # Check 2nd finite differences for quadratic (needs >= 4 samples)
+    when n >= 4 {
+        dd0 = (fb_r64(ring_phys + 16) - fb_r64(ring_phys + 8)) - d0
+        all_quad = 1
+        i = 1
+        loop {
+            when i + 2 >= n { break }
+            d_a = fb_r64(ring_phys + (i + 1) * 8) - fb_r64(ring_phys + i * 8)
+            d_b = fb_r64(ring_phys + (i + 2) * 8) - fb_r64(ring_phys + (i + 1) * 8)
+            ddi = d_b - d_a
+            when m_abs(ddi - dd0) > tol { all_quad = 0 }
+            i = i + 1
+        }
+        when all_quad == 1 { -> 3 }
+    }
+
+    when alt_ok == 1 { -> 4 }
+    when all_up == 1 { -> 5 }
+    when all_dn == 1 { -> 6 }
+    -> 0
+}
+
+# Fixed-point variance anomaly score in [0, 1000]
+fn eq_variance_anomaly ring_phys count thresh {
+    ? count < 2 || thresh <= 0 -> 0
+    n = count
+    when n > 16 { n = 16 }
+
+    sum = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        sum = sum + fb_r64(ring_phys + i * 8)
+        i = i + 1
+    }
+    mean = sum / n
+
+    # Scale down differences if large to prevent i64 overflow during squaring
+    scale = 1
+    when m_abs(mean) > 1000000 { scale = 16 }
+    vsum = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        diff = (fb_r64(ring_phys + i * 8) - mean) / scale
+        when m_abs(diff) > 100000000 { diff = 100000000 }
+        vsum = vsum + diff * diff
+        i = i + 1
+    }
+    var = vsum / n
+    eff_th = thresh / (scale * scale)
+    when eff_th < 1 { eff_th = 1 }
+    -> m_clamp((var * 1000) / eff_th, 0, 1000)
+}
+
+# Deterministic fixed-point linear predictor
+fn eq_predict_linear x0 y0 x1 y1 x {
+    ? x1 == x0 -> y0
+    -> y0 + ((y1 - y0) * (x - x0)) / (x1 - x0)
+}
+
+# Deterministic fixed-point break-even batch size n*:
+#   t_bridge_us * 1000 + n * t_gpu_per_lane_ns < n * t_cpu_per_lane_ns
+fn eq_breakeven_n t_bridge_us t_gpu_per_lane_ns t_cpu_per_lane_ns {
+    ? t_bridge_us <= 0 -> 4
+    ? t_cpu_per_lane_ns <= t_gpu_per_lane_ns -> 65536
+    diff = t_cpu_per_lane_ns - t_gpu_per_lane_ns
+    n_star = (t_bridge_us * 1000) / diff + 1
+    -> m_clamp(n_star, 4, 65536)
+}

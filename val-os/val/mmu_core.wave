@@ -102,8 +102,15 @@ fn vm_view state code data user {
     when rec != 0 { pd = vm_read(rec + 32) }
     flags = 0x83
     when user {
-        when rec == 0 { vm_split_stack(state) }
+        when rec == 0 {
+            vm_split_stack(state)
+            when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), data + 0x1A0000) }
+        }
         flags = 0x87
+    } otherwise {
+        when rec == 0 {
+            when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), 0x8d0000) }
+        }
     }
     vm_write(pd + 16, vm_large(code) + flags)
     vm_write(pd + 24, vm_large(data) + flags)

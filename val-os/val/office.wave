@@ -3,6 +3,14 @@
 use val/fs
 use val/gpu
 use val/user
+use val/fate_app
+
+fn office_fate_pace blocks {
+    fa_register(32)
+    b = fa_budget(6, blocks)
+    fa_emit(6, blocks, b)
+    -> b
+}
 
 fn val_office cmd a b {
     when cmd == 1 {

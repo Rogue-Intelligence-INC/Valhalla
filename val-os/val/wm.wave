@@ -1,5 +1,14 @@
 # Val window manager. Z-order, focus, drag, resize, minimize, and desktop icons.
 
+use val/fate_app
+
+fn wm_fate_priority win_cnt {
+    fa_register(2)
+    b = fa_budget(2, win_cnt)
+    fa_emit(2, win_cnt, b)
+    -> b
+}
+
 fn val_wm cmd a b {
     when cmd == 1 {
         sw = peek32(desk_win + 68)

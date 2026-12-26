@@ -2,6 +2,14 @@
 
 use val/gpu
 use val/hw
+use val/fate_app
+
+fn rend_fate_budget work {
+    fa_register(1)
+    b = fa_budget(1, work)
+    fa_emit(1, work, b)
+    -> b
+}
 
 fn val_rend cmd a b {
     when cmd == 1 {

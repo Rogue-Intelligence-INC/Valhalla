@@ -6,6 +6,87 @@ use val/adapt
 use val/cpu
 use val/kernel
 use val/bt
+use val/fate_app
+use val/fate_global
+use val/task_wal
+
+fn shell_fate_bind {
+    fa_register(8)
+    b = fa_budget(4, 4)
+    fa_emit(4, 4, b)
+    -> b
+}
+
+fn do_fatebus {
+    shell_fate_bind()
+    fa_sync_cert()
+    sub = 0
+    when first_arg() < line_n {
+        copy_from(first_arg(), arg)
+        when peek(arg) == 102 && peek(arg + 1) == 97 && peek(arg + 2) == 108 {
+            ok = m_test_fallback()
+            out "MathGPU fallback_test="
+            out ok
+            out "\n"
+        }
+        when peek(arg) == 119 && peek(arg + 1) == 97 && peek(arg + 2) == 108 {
+            tw_status_print()
+            sub = 1
+        }
+        when peek(arg) == 111 && peek(arg + 1) == 102 && peek(arg + 2) == 102 {
+            tw_offload_exercise()
+            sub = 1
+        }
+        when peek(arg) == 99 && peek(arg + 1) == 114 && peek(arg + 2) == 97 {
+            fadp_crashsim_arm()
+            sub = 1
+        }
+        when peek(arg) == 114 && peek(arg + 1) == 101 && peek(arg + 2) == 112 {
+            vg_offline_replay()
+            sub = 1
+        }
+        when peek(arg) == 117 && peek(arg + 1) == 105 {
+            p2 = skip_space(skip_word(first_arg()))
+            when p2 < line_n {
+                copy_from(p2, arg2)
+                when peek(arg2) == 102 && peek(arg2 + 1) == 114 {
+                    fa_freeze()
+                }
+                when peek(arg2) == 116 && peek(arg2 + 1) == 104 {
+                    fa_thaw()
+                }
+                when peek(arg2) == 102 && peek(arg2 + 1) == 111 {
+                    fa_ui_focus_set(5)
+                }
+            } otherwise {
+                fa_freeze()
+            }
+            sub = 1
+        }
+        when peek(arg) == 116 && peek(arg + 1) == 97 && peek(arg + 2) == 115 {
+            p2 = skip_space(skip_word(first_arg()))
+            when p2 < line_n {
+                copy_from(p2, arg2)
+                when peek(arg2) == 115 && peek(arg2 + 1) == 116 && peek(arg2 + 3) == 114 {
+                    tw_task_start_demo()
+                }
+                when peek(arg2) == 115 && peek(arg2 + 1) == 116 && peek(arg2 + 2) == 101 {
+                    tw_task_step_demo()
+                }
+                when peek(arg2) == 115 && peek(arg2 + 1) == 116 && peek(arg2 + 3) == 116 {
+                    tw_status_print()
+                }
+            } otherwise {
+                tw_status_print()
+            }
+            sub = 1
+        }
+    }
+    when sub == 0 {
+        fg_status_print()
+        tw_status_print()
+    }
+}
 
 buf line 256
 buf arg 256
@@ -711,6 +792,10 @@ fn dispatch {
     }
     when cmd_is("net") {
         do_net()
+        took = 1
+    }
+    when cmd_is("fatebus") {
+        do_fatebus()
         took = 1
     }
     when cmd_is("ping") {

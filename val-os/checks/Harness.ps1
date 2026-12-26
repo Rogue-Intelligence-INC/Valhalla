@@ -132,7 +132,8 @@ function Start-CheckSessionOnce {
             }
         }
 
-        $arguments += @("-boot", "c", "-m", "128", "-vga", "std")
+        $mem = if ($options.Memory) { [string]$options.Memory } else { "128" }
+        $arguments += @("-boot", "c", "-m", $mem, "-vga", "std")
         if ($options.Smp) { $arguments += @("-smp", [string]$options.Smp) }
         $arguments += @(
             "-chardev", "socket,id=serial0,host=127.0.0.1,port=$($session.SerialPort),server=on,wait=on",

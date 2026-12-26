@@ -1,8 +1,185 @@
 # Val-OS transport for the existing Wave CUDA worker. The worker owns CUDA.
-# Addresses received at the native entry are already validated by the caller.
+# Supports Virtio-Serial PCI (1af4:1003) DMA virtqueue ring (tr=2, zero PIO)
+# with transparent fallback to COM2 16550 UART (tr=1).
+# State block layout (64 bytes, 8-byte aligned):
+#   +0  ready (-2=absent, -1=needs resync, 0=unprobed, 1=online)
+#   +8  timeout_ticks (~500 ms)
+#   +16 resync_cnt
+#   +24 err_cnt
+#   +32 consec_err
+#   +40 transport_mode (0=none, 1=com2, 2=vring)
+#   +48 vring_iobase
+# Virtio-Serial DMA RAM (free 40 KiB in [0x2F56000, 0x2F60000), zero overlap):
+#   0x2F56000..0x2F58FFF  RX virtqueue (Q0, PFN 0x2F56)
+#   0x2F59000..0x2F5BFFF  TX virtqueue (Q1, PFN 0x2F59)
+#   0x2F5FF00..0x2F5FF3F  vring metadata (rx/tx qsz, used_off, avail, used)
 
 unified {
     i: 0.8
+}
+
+fn gpu_r16 a -> peek(a) + peek(a + 1) * 256
+fn gpu_w16 a v {
+    poke(a, v % 256)
+    poke(a + 1, v / 256 % 256)
+}
+
+fn gpu_zero phys bytes {
+    p = phys - 0x600000
+    e = p + bytes
+    loop {
+        ? p >= e -> 0
+        poke64(p, 0)
+        p = p + 8
+    }
+}
+
+fn gpu_vring_find {
+    slot = 0
+    loop {
+        ? slot >= 32 -> 0
+        func = 0
+        loop {
+            when func >= 8 { break }
+            addr = 0x80000000 + slot * 2048 + func * 256
+            bare.out32(0xcf8, addr)
+            id = bare.in32(0xcfc)
+            when id == 0xffffffff {
+                when func == 0 { break }
+            } otherwise {
+                when id == 0x10031af4 {
+                    bare.out32(0xcf8, addr + 4)
+                    cmd = bare.in32(0xcfc)
+                    when cmd % 2 == 0 { cmd = cmd + 1 }
+                    when cmd / 4 % 2 == 0 { cmd = cmd + 4 }
+                    bare.out32(0xcf8, addr + 4)
+                    bare.out32(0xcfc, cmd)
+                    bare.out32(0xcf8, addr + 16)
+                    bar0 = bare.in32(0xcfc)
+                    when bar0 % 2 == 1 { -> bar0 - bar0 % 4 }
+                }
+            }
+            func = func + 1
+        }
+        slot = slot + 1
+    }
+}
+
+fn gpu_vring_setup_q io qidx phys meta {
+    bare.out16(io + 14, qidx)
+    qsz = bare.in16(io + 12)
+    ? qsz == 0 || qsz > 256 -> 0
+    gpu_zero(phys, 12288)
+    bare.out32(io + 8, phys / 4096)
+    uoff = (qsz * 16 + 6 + qsz * 2 + 4095) / 4096 * 4096
+    poke64(meta, qsz)
+    poke64(meta + 8, uoff)
+    poke64(meta + 16, 0)
+    poke64(meta + 24, 0)
+    -> 1
+}
+
+fn gpu_vring_init io {
+    bare.out8(io + 18, 0)
+    bare.out8(io + 18, 3)
+    hf = bare.in32(io)
+    bare.out32(io + 4, 0)
+    m = 0x2F5FF00 - 0x600000
+    ? gpu_vring_setup_q(io, 0, 0x2F56000, m) == 0 -> 0
+    ? gpu_vring_setup_q(io, 1, 0x2F59000, m + 32) == 0 -> 0
+    bare.out8(io + 18, 7)
+    -> 1
+}
+
+fn gpu_vring_desc q idx addr len flags next {
+    d = q + idx * 16
+    poke64(d, addr)
+    poke32(d + 8, len)
+    gpu_w16(d + 12, flags)
+    gpu_w16(d + 14, next)
+}
+
+fn gpu_vring_tx io job a b size deadline {
+    q = 0x2F59000 - 0x600000
+    m = 0x2F5FF00 - 0x600000 + 32
+    qsz = peek64(m)
+    uoff = peek64(m + 8)
+    av = peek64(m + 16)
+    lu = peek64(m + 24)
+    has_a = a != 0 && size > 0
+    has_b = b != 0 && size > 0
+    f0 = 0
+    when has_a || has_b { f0 = 1 }
+    gpu_vring_desc(q, 0, job, 40, f0, 1)
+    di = 1
+    when has_a {
+        fa = 0
+        when has_b { fa = 1 }
+        gpu_vring_desc(q, di, a, size, fa, di + 1)
+        di = di + 1
+    }
+    when has_b {
+        gpu_vring_desc(q, di, b, size, 0, 0)
+    }
+    ab = q + qsz * 16
+    gpu_w16(ab + 4 + (av % qsz) * 2, 0)
+    av = (av + 1) % 65536
+    gpu_w16(ab + 2, av)
+    poke64(m + 16, av)
+    bare.out16(io + 16, 1)
+    loop {
+        cur = gpu_r16(q + uoff + 2)
+        when cur != lu {
+            poke64(m + 24, cur)
+            -> 1
+        }
+        ? bare.tsc() >= deadline -> 0
+        bare.pause()
+    }
+}
+
+fn gpu_vring_rx io dst need deadline {
+    q = 0x2F56000 - 0x600000
+    m = 0x2F5FF00 - 0x600000
+    qsz = peek64(m)
+    uoff = peek64(m + 8)
+    av = peek64(m + 16)
+    lu = peek64(m + 24)
+    got = 0
+    loop {
+        ? got >= need -> 1
+        gpu_vring_desc(q, 0, dst + got, need - got, 2, 0)
+        ab = q + qsz * 16
+        gpu_w16(ab + 4 + (av % qsz) * 2, 0)
+        av = (av + 1) % 65536
+        gpu_w16(ab + 2, av)
+        poke64(m + 16, av)
+        bare.out16(io + 16, 0)
+        loop {
+            cur = gpu_r16(q + uoff + 2)
+            when cur != lu { break }
+            ? bare.tsc() >= deadline -> 0
+            bare.pause()
+        }
+        elen = peek32(q + uoff + 4 + (lu % qsz) * 8 + 4)
+        lu = (lu + 1) % 65536
+        poke64(m + 24, lu)
+        got = got + elen
+    }
+}
+
+fn gpu_vring_exchange io job a b c reply deadline {
+    jp = job - 0x600000
+    rp = reply - 0x600000
+    width = 8
+    when peek32(jp + 8) == 9 { width = 4 }
+    size = peek32(jp + 12) * width
+    ? gpu_vring_tx(io, job, a, b, size, deadline) == 0 -> 0 - 1
+    ? gpu_vring_rx(io, reply, 48, deadline) == 0 -> 0 - 1
+    ? peek64(rp) != 0x5255504745564157 -> 0 - 1
+    ? peek32(rp + 8) != 1 -> 0
+    ? c != 0 && gpu_vring_rx(io, c, size, deadline) == 0 -> 0 - 1
+    -> peek32(rp + 12) == 1
 }
 
 fn gpu_fw_u32 {
@@ -39,7 +216,6 @@ fn gpu_uart_enabled {
         third = gpu_fw_u32()
         fourth = gpu_fw_u32()
         fifth = gpu_fw_u32()
-        # NUL-terminated fw_cfg item name opt/val-os/wave-gpu.
         ? first == 0x6f70742f && second == 0x76616c2d && third == 0x6f732f77 && fourth == 0x6176652d && fifth == 0x67707500 -> 1
         gpu_fw_discard(36)
         entry = entry + 1
@@ -54,6 +230,17 @@ fn gpu_uart_init {
     bare.out8(0x2f9, 0)
     bare.out8(0x2fb, 0x03)
     bare.out8(0x2fa, 0x07)
+}
+
+fn gpu_uart_drain {
+    i = 0
+    loop {
+        ? i >= 2048 -> i
+        status = bare.in8(0x2fd)
+        ? status % 2 == 0 -> i
+        discarded = bare.in8(0x2f8)
+        i = i + 1
+    }
 }
 
 fn gpu_uart_wait bit deadline {
@@ -93,7 +280,6 @@ fn gpu_uart_exchange job a b c reply deadline {
     ? a != 0 && gpu_uart_write(a - 0x600000, size, deadline) == 0 -> 0 - 1
     ? b != 0 && gpu_uart_write(b - 0x600000, size, deadline) == 0 -> 0 - 1
     ? gpu_uart_read(reply, 48, deadline) == 0 -> 0 - 1
-    # Reply magic WAVEGPUR, read as a little-endian integer.
     ? peek64(reply) != 0x5255504745564157 -> 0 - 1
     ? peek32(reply + 8) != 1 -> 0
     ? c != 0 && gpu_uart_read(c - 0x600000, size, deadline) == 0 -> 0 - 1
@@ -101,28 +287,62 @@ fn gpu_uart_exchange job a b c reply deadline {
 }
 
 fn gpu_transport mode state job a b c reply {
-    state = state - 0x600000
-    job = job - 0x600000
-    reply = reply - 0x600000
-    ready = peek64(state)
+    sp = state - 0x600000
+    jp = job - 0x600000
+    rp = reply - 0x600000
+    ready = peek64(sp)
     when mode == 0 {
-        ? ready != 0 -> ready > 0
-        # Keep the channel disabled unless the worker returns the probe value.
-        poke64(state, 0 - 1)
-        ? gpu_uart_enabled() == 0 -> 0
-        gpu_uart_init()
+        ? ready == 1 -> 1
+        ? ready == 0 - 2 -> 0
+        when ready == 0 {
+            io = gpu_vring_find()
+            when io != 0 && gpu_vring_init(io) != 0 {
+                poke64(sp + 40, 2)
+                poke64(sp + 48, io)
+            } otherwise {
+                when gpu_uart_enabled() == 0 {
+                    poke64(sp + 40, 0)
+                    poke64(sp, 0 - 2)
+                    -> 0
+                }
+                poke64(sp + 40, 1)
+                gpu_uart_init()
+                gpu_uart_drain()
+            }
+        } otherwise {
+            ? peek64(sp + 32) >= 4 -> 0
+            poke64(sp + 16, peek64(sp + 16) + 1)
+            when peek64(sp + 40) == 2 {
+                gpu_vring_init(peek64(sp + 48))
+            } otherwise {
+                gpu_uart_init()
+                gpu_uart_drain()
+            }
+        }
+        poke64(sp, 0 - 1)
     } otherwise {
         ? ready <= 0 -> 0
     }
-    result = gpu_uart_exchange(job, a, b, c, reply, bare.tsc() + peek64(state + 8))
+    tr = peek64(sp + 40)
+    dl = bare.tsc() + peek64(sp + 8)
+    result = 0 - 1
+    when tr == 2 {
+        result = gpu_vring_exchange(peek64(sp + 48), job, a, b, c, reply, dl)
+    } otherwise {
+        result = gpu_uart_exchange(jp, a, b, c, rp, dl)
+    }
     when result < 0 {
-        # A partial frame cannot be resumed on this byte stream.
-        poke64(state, 0 - 1)
+        poke64(sp + 24, peek64(sp + 24) + 1)
+        poke64(sp + 32, peek64(sp + 32) + 1)
+        when tr != 2 { gpu_uart_drain() }
+        poke64(sp, 0 - 1)
         -> 0
     }
     when mode == 0 {
-        ? result == 0 || peek64(c - 0x600000) != peek64(job + 24) -> 0
-        poke64(state, 1)
+        ? result == 0 || peek64(c - 0x600000) != peek64(jp + 24) -> 0
+        poke64(sp, 1)
     }
+    poke64(sp + 32, 0)
     -> result
 }
+

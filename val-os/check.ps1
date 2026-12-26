@@ -90,7 +90,7 @@ $registry = @(
     @{
         Name = "concurrency"; File = "Concurrency.ps1"; Function = "Invoke-CheckConcurrency"
         DependsOn = @(); StateFrom = $null; Publish = $false; PublishAux = $false
-        Options = @{ Smp = 4 }
+        Options = @{ Smp = 4; Memory = 512 }
     }
 )
 

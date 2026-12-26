@@ -5,6 +5,10 @@
 
 use val/store
 use val/place
+use val/voyager
+use val/collapse
+use val/fate_app
+use val/fate_global
 use val/why
 use val/sess
 use val/driver
@@ -12,6 +16,7 @@ use val/adapt
 use val/svc
 use val/dev
 use val/fs
+use val/task_wal
 
 val_mode = 2
 val_batch = 1
@@ -109,6 +114,7 @@ fn val_adapt {
         poke32(0x1213008, peek32(0x1213008) + 1)
         out "gate hold\n"
     }
+    fg_step(1)
 }
 
 fn val_large {
@@ -281,26 +287,52 @@ fn k_selftest {
     -> bad
 }
 fn k_pub {
-    base = 888832 + 1280
-    id = 0
-    loop {
-        when id >= 7 { break }
-        g = k_gen(id, 0 - 1)
-        when g >= 0 {
-            poke64(base + id * 16, id)
-            poke64(base + id * 16 + 8, g)
-        }
-        id = id + 1
-    }
-    poke64(888832 + 1024, base)
+    b = 888832 + 1280
+    poke64(b + 0, 0)
+    poke64(b + 8, k_gen(0, 0 - 1))
+    poke64(b + 16, 1)
+    poke64(b + 24, k_gen(1, 0 - 1))
+    poke64(b + 32, 2)
+    poke64(b + 40, k_gen(2, 0 - 1))
+    poke64(b + 48, 3)
+    poke64(b + 56, k_gen(3, 0 - 1))
+    poke64(b + 64, 4)
+    poke64(b + 72, k_gen(4, 0 - 1))
+    poke64(b + 80, 5)
+    poke64(b + 88, k_gen(5, 0 - 1))
+    poke64(b + 96, 6)
+    poke64(b + 104, k_gen(6, 0 - 1))
+    poke64(888832 + 1024, b)
     poke64(888832 + 1176, 1)
     -> 0
 }
+fn fa_boot_selftest {
+    fa_init()
+    ab = fa_app_base()
+    ? fb_r32(ab + 12) != 0 -> 1
+    b1 = rend_fate_budget(16)
+    b2 = wm_fate_priority(4)
+    b3 = desk_fate_refresh()
+    b4 = shell_fate_bind()
+    b5 = web_fate_pace(12)
+    b6 = office_fate_pace(8)
+    ? b1 <= 0 || b2 <= 0 || b3 <= 0 || b4 <= 0 || b5 <= 0 || b6 <= 0 -> 0
+    ? fb_r32(ab + 8) != 63 -> 0
+    ? fb_r64(ab + 24) < 6 -> 0
+    ? fb_r32(ab + 16) != 0 -> 0
+    fa_sync_cert()
+    fb_w32(ab + 12, 1)
+    -> 1
+}
+
 fn val_boot {
     out "Val-OS\n"
     out "Fate Engine initializing...\n"
     poke32(0x1213020, val_mode)
     place_apply()
+    vg_boot_selftest()
+    wc_boot_selftest()
+    fa_boot_selftest()
     val_fate_boot(1)
     when k_selftest() == 0 { out "S1 ok\n" }
     when k_selftest() != 0 { out "S1 bad\n" }
@@ -308,12 +340,23 @@ fn val_boot {
     when peek64(888832 + 1024) != 0 { out "S2 pub ok\n" }
     when peek64(888832 + 1024) == 0 { out "S2 pub bad\n" }
     why_boot()
+    when peek64(888832 + 1024) != 0 { out "P2 ok\n" } otherwise { out "P2 bad\n" }
     val_set_mode(val_mode)
+    when peek64(888832 + 1024) != 0 { out "P3 ok\n" } otherwise { out "P3 bad\n" }
+    tw_boot_reconcile()
+    fg_boot_complete()
+    fadp_capture_good_and_save()
     out "System ready\n"
 }
 
 fn val_boot_quiet {
     val_fate_boot(0)
+    k_pub()
+    when peek64(888832 + 1024) != 0 { out "P1 ok\n" } otherwise { out "P1 bad\n" }
     why_boot()
     val_set_mode(val_mode)
+    when peek64(888832 + 1024) != 0 { out "P2 ok\n" } otherwise { out "P2 bad\n" }
+    tw_boot_reconcile()
+    fg_boot_complete()
+    fadp_capture_good_and_save()
 }

@@ -41,6 +41,8 @@
 # Proc record fields: pid0 ppid4 uid8 caps12 state16 pool20
 # code_phys24 mem_phys32 exit_status40 core48.
 
+use val/fate_bus
+
 unified {
     i: 0.8
 }
@@ -653,14 +655,53 @@ fn pr_ram {
     kb = pr_cmos(48) + pr_cmos(49) * 256
     blk = pr_cmos(52) + pr_cmos(53) * 256
     bytes = 1048576 + kb * 1024
-    # CMOS 0x48/0x49 saturates at 65535 KB for machines above 64 MB;
-    # 0x52/0x53 reports 64 KB blocks above 16 MB and must not be added to it.
+    # CMOS 0x30/0x31 (decimal 48/49) saturates at 65535 KB for machines above 64 MB;
+    # 0x34/0x35 (decimal 52/53) reports 64 KB blocks above 16 MB and must not be added to it.
     when kb == 65535 { bytes = 16777216 + blk * 65536 }
     ? bytes < 67108864 + 4194304 -> 67108864 + 4194304
     -> bytes
 }
+# ── 探测代数 H：不交区间划分 + 认证事实块 ───────────────────────
+# M = [0,1MB) ⊎ [1MB, 1MB+kb*1KB)        (kb < 65535)
+#   = [0,16MB) ⊎ [16MB, 16MB+blk*64KB)   (kb == 65535, saturated)
+# 两支互斥且穷尽，故“不同表示绝不相加”是定义性真。认证结果落在共享块
+# 12560..12619, the single source of every resource bound B; Fate only orders inside this bound.
+# H certification block layout (every 64-bit field 8-byte aligned, no overlap; 12548/12552 core counts sit below 12556):
+#   12560 u32 magic 0x56414C48   12564 u32 flags (reserved, written 0)
+#   12568 u64 ram_end            12576 u64 floor
+#   12584 u64 tile_budget        12592 u64 ram_limit (exclusive bound lim)
+#   12600 u32 certify fallback count   12604 u32 commit-point bound violations
+#   12608 u32 certify generation       12612 u32 firmware CPU count snapshot (12548)
+#   12616 u32 allocated core count snapshot (12552)
+fn pr_h_certify state {
+    kb = pr_cmos(48) + pr_cmos(49) * 256
+    blk = pr_cmos(52) + pr_cmos(53) * 256
+    lo = 1048576
+    hi = 1048576 + kb * 1024
+    when kb == 65535 {
+        lo = 16777216
+        hi = 16777216 + blk * 65536
+    }
+    floor = 67108864 + 4194304
+    ceiling = 16777216 + 65535 * 65536
+    bad = 0
+    when lo != 1048576 { when lo != 16777216 { bad = 1 } }
+    when hi <= lo || hi > ceiling || hi < floor { bad = 1 }
+    # Populate decentralized FateBus H-Block from BIOS E820 (with CMOS
+    # disjoint-union fallback) and keep P0 12560..12619 compat block in sync.
+    -> fb_h_certify(hi, bad)
+}
+fn pr_ram_end {
+    ? peek32(12560) == 0x56414C48 -> peek64(12568)
+    -> pr_ram()
+}
+fn pr_bound_violation {
+    poke32(12604, peek32(12604) + 1)
+    fb_h_record_violation()
+    -> 0
+}
 fn pr_ram_limit state {
-    ram = pr_ram()
+    ram = pr_ram_end()
     base = pr_at(state + 168)
     stride = pr_at(state + 176)
     memoff = pr_at(state + 184)
@@ -670,7 +711,27 @@ fn pr_ram_limit state {
     # slot 1 occupies [base, base + memoff + membytes); slot 0 is the
     # kernel-backed bootstrap process.  Thus an exact fit permits two rows.
     ? ram < needed -> 1
-    -> (ram - needed) / stride + 2
+    # lim is the exclusive upper bound: admitted user slots are 1..lim-1, and
+    # pr_alloc rejects slot >= lim. Slot s occupies
+    # [base + (s-1)*stride, base + (s-1)*stride + memoff + membytes).
+    # max valid s = floor((ram - needed)/stride) + 1, so lim = that + 1.
+    # 128 MiB: needed = 0x4300000, floor(0x3D00000/0x400000) = 15,
+    # max valid s = 16 (ends at 0x7F00000), lim = 17; slot 17 starts at 0x8000000.
+    lim = (ram - needed) / stride + 2
+    # Commit-point projection: check the last admitted slot s = lim - 1,
+    # whose area is base + (lim - 2) * stride.
+    loop {
+        when lim <= 2 { break }
+        area = base + (lim - 2) * stride
+        when area + memoff + membytes <= ram { break }
+        lim = lim - 1
+    }
+    when lim < 1 { lim = 1 }
+    fb_h_set_ram_limit(lim)
+    fb_h_refresh_cpus()
+    fb_boot_selftest(lim)
+    fb_cert_register(1, lim, lim)
+    -> lim
 }
 fn pr_boot_table state {
     block = pr_block(state)
@@ -687,6 +748,7 @@ fn pr_boot_table state {
         poke64(p, 0)
         p = p + 8
     }
+    pr_h_certify(state)
     lim = pr_ram_limit(state)
     cap = pr_proccap(state)
     when lim > cap { lim = cap }
@@ -728,16 +790,25 @@ fn pr_pick_core state {
     -> 0
 }
 fn pr_alloc state {
+    pass = 0
     slot = 1
     loop {
         lim = pr_s32(state, 21)
         when slot >= lim {
-            ? pr_grow_proc(state) != 0 -> 0 - 1
-            lim = pr_s32(state, 21)
-            ? slot >= lim -> 0 - 1
+            when pass == 0 {
+                when pr_grow_proc(state) == 0 {
+                    lim = pr_s32(state, 21)
+                } otherwise {
+                    pass = 1
+                    slot = 1
+                }
+                ? slot >= lim -> 0 - 1
+            } otherwise {
+                -> 0 - 1
+            }
         }
         st = pr_f32(state, slot, 16)
-        when st == 0 || st == 3 {
+        when st == 0 || (pass != 0 && st == 3) {
             rec = pr_proc(state, slot) - 0x600000
             i = 0
             idx = pr_pstride(state)
@@ -759,6 +830,11 @@ fn pr_alloc state {
             pr_f32_put(state, slot, 20, pool)
             pr_f32_put(state, slot, 48, pr_pick_core(state))
             area = pr_at(state + 168) + (slot - 1) * pr_at(state + 176)
+            # Commit-point guard: never publish a region outside certified H.
+            when area + pr_at(state + 184) + pr_at(state + 192) > pr_ram_end() {
+                pr_bound_violation()
+                -> 0 - 1
+            }
             pr_f64_put(state, slot, 24, area)
             pr_f64_put(state, slot, 32, area + pr_at(state + 184))
             poke(pr_read(state, 8) + slot - 0x600000, 0)
@@ -798,6 +874,7 @@ fn pr_nest_restore state {
     pr_s32_put(state, 19, 0)
     pr_copy(pr_read(state, 34), pr_read(state, 33), 128)
     when pr_s32(state, 25) != 0 {
+        bare.call(pr_read(state, 61))
         pr_suspend(state)
         bare.call(pr_read(state, 47))
         pr_resume(state)
@@ -865,9 +942,16 @@ fn pr_on_tick state frame {
     slice = pr_s32(state, 22) + 1
     pr_s32_put(state, 22, slice)
     when slice < pr_slice(state) { -> 0 }
+    bare.call(pr_read(state, 61))
+    cur = pr_s32(state, 16)
+    when cur <= 0 || pr_s32(state, 17) == 0 {
+        bare.call(pr_read(state, 62))
+        -> 0
+    }
     pr_save_frame_fields(state, cur, frame)
     pr_preempt(state)
     when pr_s32(state, 25) != 0 {
+        bare.call(pr_read(state, 61))
         pr_suspend(state)
         bare.call(pr_read(state, 47))
         pr_resume(state)
@@ -961,14 +1045,7 @@ fn pr_watch_tick state {
                 pr_putc(65)
                 pr_putc(84)
                 pr_putc(67)
-                pr_putc(72)
-                pr_putc(68)
-                pr_putc(79)
-                pr_putc(71)
-                pr_putc(13)
-                pr_putc(13)
-                pr_putc(10)
-            }
+                    }
         }
     }
     -> 0
@@ -1321,16 +1398,18 @@ fn pr_exec state pathp argvp bg {
         bare.call(pr_read(state, 44))
         bare.call(pr_read(state, 57), core, slot)
         when bg != 0 {
-            bare.call(pr_read(state, 62))
             -> pid
         }
         loop {
             st = pr_f32(state, slot, 16)
-            when st == 3 { -> pid }
-            when st == 4 { -> pid }
+            when st == 3 || st == 4 {
+                pr_copy(pr_read(state, 34), pr_read(state, 33), 128)
+                -> pid
+            }
             bare.call(pr_read(state, 62))
             pr_suspend(state)
             bare.wait_irq()
+            bare.call(pr_read(state, 61))
             bare.call(pr_read(state, 61))
             pr_resume(state)
         }
@@ -1445,7 +1524,8 @@ fn proc_core_impl op state a b c d e {
         poke32(state + 248 - 0x600000, 0)
         poke64(state + 256 - 0x600000, 0)
         buckets = 64
-        when peek32(12548 - 0x600000) > buckets { buckets = peek32(12548 - 0x600000) }
+        pr_h_certify(state)
+        when peek32(12548) > buckets { buckets = peek32(12548) }
         when buckets < 8 { buckets = 8 }
         when buckets % 2 != 0 { buckets = buckets + 1 }
         vb = bare.call(pr_at(state + 72), buckets * 8, 8)
@@ -1575,8 +1655,18 @@ fn pr_resume state {
     pr_enter(state)
     -> 0
 }
+fn pr_h_cert op {
+    ? op == 40 -> peek32(12560)
+    ? op == 41 -> peek64(12568)
+    ? op == 42 -> peek32(12600)
+    ? op == 43 -> peek32(12604)
+    ? op == 44 -> peek64(12592)
+    ? op == 45 -> peek32(12608)
+    -> 0
+}
 fn proc_core op state a b c d e {
     ? op == 20 -> proc_core_impl(op, state, a, b, c, d, e)
+    ? op >= 40 && op <= 45 -> pr_h_cert(op)
     pr_reap(state)
     pr_writer_acquire(state)
     pr_enter(state)

@@ -13,6 +13,14 @@ use val/rend
 use val/usb
 use val/bt
 use val/office
+use val/fate_app
+
+fn desk_fate_refresh {
+    fa_register(4)
+    b = fa_budget(3, 8)
+    fa_emit(3, 8, b)
+    -> b
+}
 use val/web
 use val/proc
 

@@ -1,0 +1,275 @@
+# Val-OS Fate-2 Unified App-Layer Facade (WM / Render / Desk / Shell / Web / Office).
+# Lives at unused physical window 0x2F0FC00..0x2F0FFFF (top 1 KiB of 0x2F0F000..0x2F0FFFF,
+# strictly after Wave Collapse Slot 1 Code Buffer 0x2F0F800..0x2F0FBFF). Zero overlap.
+#
+# Subsystem bitmask (bound_mask -> 0x3F when all 6 bind):
+#   0x01 (id 1): rend    0x02 (id 2): wm      0x04 (id 3): desk
+#   0x08 (id 4): shell   0x10 (id 5): web     0x20 (id 6): office
+
+use val/collapse
+
+fn fa_app_base -> 0x2F0FC00
+fn fa_sub_slot id -> 0x2F0FC40 + (id - 1) * 32
+fn fa_opt_base -> 0x2F0FD00
+
+fn fa_pop6 mask {
+    c = 0
+    when mask % 2 == 1 { c = c + 1 }
+    when (mask / 2) % 2 == 1 { c = c + 1 }
+    when (mask / 4) % 2 == 1 { c = c + 1 }
+    when (mask / 8) % 2 == 1 { c = c + 1 }
+    when (mask / 16) % 2 == 1 { c = c + 1 }
+    when (mask / 32) % 2 == 1 { c = c + 1 }
+    -> c
+}
+
+fn fa_init {
+    wc_ensure_init()
+    ab = fa_app_base()
+    ? fb_r32(ab) == 0x46415050 -> 1
+
+    fb_w32(ab + 4, 1)
+    fb_w32(ab + 8, 0)
+    fb_w32(ab + 12, 0)
+    fb_w32(ab + 16, 0)
+    fb_w32(ab + 20, 0)
+    fb_w64(ab + 24, 0)
+    fb_w64(ab + 32, 0)
+    fb_w64(ab + 40, 0)
+    fb_w64(ab + 48, 1000)
+    fb_w32(ab + 56, 15)
+    fb_w32(ab + 60, 0)
+
+    i = 1
+    loop {
+        when i > 6 { break }
+        s = fa_sub_slot(i)
+        fb_w64(s + 0, 0)
+        fb_w64(s + 8, 0)
+        fb_w64(s + 16, 0)
+        fb_w64(s + 24, 0)
+        i = i + 1
+    }
+
+    f2 = fa_opt_base()
+    fb_w64(f2 + 0, 0)
+    fb_w64(f2 + 8, 0)
+    fb_w64(f2 + 16, 0)
+    fb_w64(f2 + 24, 0)
+    fb_w32(f2 + 32, 60)
+    fb_w32(f2 + 36, 4)
+    fb_w32(f2 + 40, 4)
+    fb_w32(f2 + 44, 0)
+
+    fb_w32(ab, 0x46415050)
+    -> 1
+}
+
+fn fa_register subsys_bit {
+    fa_init()
+    ab = fa_app_base()
+    m = fb_r32(ab + 8)
+    when subsys_bit == 1 && m % 2 == 0 { m = m + 1 }
+    when subsys_bit == 2 && (m / 2) % 2 == 0 { m = m + 2 }
+    when subsys_bit == 4 && (m / 4) % 2 == 0 { m = m + 4 }
+    when subsys_bit == 8 && (m / 8) % 2 == 0 { m = m + 8 }
+    when subsys_bit == 16 && (m / 16) % 2 == 0 { m = m + 16 }
+    when subsys_bit == 32 && (m / 32) % 2 == 0 { m = m + 32 }
+    fb_w32(ab + 8, m)
+    fb_w32(ab + 20, fa_pop6(m))
+    -> m
+}
+
+# Unified Fate-2 adaptive budget: combines Voyager verified specialization,
+# Space continuous d_eff_x1000 + Four-Element weights, and W^X-verified Wave Collapse fast-path.
+fn fa_budget subsys_id base_units {
+    fa_init()
+    ? subsys_id < 1 || subsys_id > 6 -> base_units
+    when base_units < 1 { base_units = 1 }
+    ab = fa_app_base()
+    inc = vg_incumbent()
+    d0 = sp_desc(0)
+
+    deff = fb_r32(d0 + 80)
+    aq = fb_r32(d0 + 84)
+    wbh = fb_r32(d0 + 88)
+    wmb = fb_r32(d0 + 92)
+    wmn = fb_r32(d0 + 96)
+    wbf = fb_r32(d0 + 100)
+    when deff < 1000 { deff = 1000 }
+
+    bk = fb_r32(inc + 16)
+    pk = fb_r32(inc + 20)
+    sk = fb_r32(inc + 24)
+    qk = fb_r32(inc + 28)
+    when bk < 1 { bk = 4 }
+    when pk < 1 { pk = 2 }
+    when sk < 8 { sk = 40 }
+    when qk < 1 { qk = 4 }
+
+    # Execute W^X-verified Wave Collapse native fast-path when active slot is ready
+    fast = base_units * bk + pk * 16 + qk
+    when fb_r32(wc_base() + 8) <= 1 {
+        rc = wc_exec_active(base_units)
+        when rc > 0 {
+            fast = rc
+            fb_w64(ab + 24, fb_r64(ab + 24) + 1)
+        }
+    }
+
+    # Continuous Four-Element + d_eff modulation per subsystem
+    wmix = (wbh + wmb + wmn + wbf) / 4
+    when subsys_id == 1 { wmix = (wmn * 2 + wbf + wmb) / 4 }
+    when subsys_id == 2 { wmix = (wmb * 2 + wbh + wbf) / 4 }
+    when subsys_id == 3 { wmix = (wbf * 2 + wmb + wbh) / 4 }
+    when subsys_id == 4 { wmix = (wbh * 2 + wbf + wmb) / 4 }
+    when subsys_id == 5 { wmix = (wmn * 2 + wmb + wbf) / 4 }
+    when subsys_id == 6 { wmix = (wbh * 2 + wmn + wbf) / 4 }
+
+    budget = (fast * (1000 + wmix) / 1000) * deff / 1500
+    when budget < base_units { budget = base_units }
+
+    s = fa_sub_slot(subsys_id)
+    fb_w64(s + 0, budget)
+    fb_w64(s + 8, fb_r64(s + 8) + 1)
+    fb_w64(ab + 40, fb_r64(fb_p_base() + 8))
+    fb_w64(ab + 48, deff)
+    fb_w32(ab + 56, aq)
+    -> budget
+}
+
+fn fa_emit subsys_id metric_a metric_b {
+    fa_init()
+    ? subsys_id < 1 || subsys_id > 6 -> 0
+    ab = fa_app_base()
+    s = fa_sub_slot(subsys_id)
+    fb_w64(s + 16, metric_a)
+    fb_w64(s + 24, metric_b)
+    fb_w64(ab + 32, fb_r64(ab + 32) + 1)
+    fb_oring_push(0, 5, subsys_id, metric_a, metric_b)
+    -> 1
+}
+
+# Fate-2 UI/App-layer closed-loop cyclic self-optimization:
+# Observes live P-DoubleBuf policy, Space d_eff, Wave Collapse active slot, and UI
+# subsystem activity; proposes bounded (frame_hint, batch_hint, cache_hint), verifies
+# envelope & non-regression, commits or rolls back, and emits Fate-2 O-Ring telemetry.
+fn fa_self_optimize {
+    fa_init()
+    ab = fa_app_base()
+    f2 = fa_opt_base()
+
+    # Observe live P-DoubleBuf active generation cleanly with reader bracketing
+    psa = fb_policy_read_begin()
+    pgen = fb_r64(psa + 0)
+    pi = fb_r64(psa + 8)
+    pe = fb_r64(psa + 16)
+    pr = fb_r64(psa + 24)
+    fb_policy_read_end()
+
+    deff = fb_r32(sp_desc(0) + 80)
+    when deff < 1000 { deff = 1000 }
+
+    old_frame = fb_r32(f2 + 32)
+    old_batch = fb_r32(f2 + 36)
+    old_cache = fb_r32(f2 + 40)
+
+    # Propose bounded UI hints from live policy & Space effective dimension
+    cand_frame = m_clamp(30 + (pi * 60) / 1000 + (deff - 1000) / 60, 16, 120)
+    cand_batch = m_clamp(2 + (pe * 12) / 1000, 1, 32)
+    cand_cache = m_clamp(2 + (pr * 10) / 1000, 1, 16)
+
+    # Re-evaluate active collapsed fast-path budget for shell/UI
+    b_live = fa_budget(4, cand_batch)
+
+    ok = 1
+    when cand_frame < 16 || cand_frame > 120 { ok = 0 }
+    when cand_batch < 1 || cand_batch > 32 { ok = 0 }
+    when cand_cache < 1 || cand_cache > 16 { ok = 0 }
+    when b_live <= 0 || fb_r32(ab + 16) != 0 { ok = 0 }
+
+    score = cand_frame * 4 + b_live * 2 + cand_cache * 15
+    prev_score = fb_r64(f2 + 24)
+    prev_pgen = fb_r32(f2 + 44)
+
+    when ok == 1 && (prev_score == 0 || pgen != prev_pgen || score + 40 >= prev_score) {
+        fb_w32(f2 + 32, cand_frame)
+        fb_w32(f2 + 36, cand_batch)
+        fb_w32(f2 + 40, cand_cache)
+        fb_w32(f2 + 44, pgen)
+        fb_w64(f2 + 24, score)
+        fb_w64(f2 + 8, fb_r64(f2 + 8) + 1)
+    } otherwise {
+        # Safe rollback to previous certified UI hints
+        fb_w32(f2 + 32, old_frame)
+        fb_w32(f2 + 36, old_batch)
+        fb_w32(f2 + 40, old_cache)
+        fb_w64(f2 + 16, fb_r64(f2 + 16) + 1)
+    }
+
+    fb_w64(f2 + 0, fb_r64(f2 + 0) + 1)
+    fa_emit(4, fb_r32(f2 + 32), b_live)
+    fa_sync_cert()
+    -> fb_r64(f2 + 0)
+}
+
+fn fa_sync_cert {
+    fa_init()
+    ab = fa_app_base()
+    cnt = fb_r32(ab + 20)
+    viol = fb_r32(ab + 16)
+    ccalls = fb_r64(ab + 24)
+    deff = fb_r64(ab + 48)
+    aq = fb_r32(ab + 56)
+    fb_cert_update(6, cnt, 6, 6, viol, ccalls, deff, aq)
+    -> cnt
+}
+
+fn fa_status_print {
+    fa_init()
+    hb = fb_h_base()
+    pb = fb_p_base()
+    sb = sp_base()
+    vb = vg_base()
+    wb = wc_base()
+    ab = fa_app_base()
+    out "FateBus H ram_end="
+    out fb_r64(hb + 16)
+    out " cpus="
+    out fb_r32(hb + 68)
+    out " P gen="
+    out fb_r64(pb + 8)
+    out " viol="
+    out fb_r32(pb + 44)
+    out "
+Space d_eff="
+    out fb_r32(sp_desc(0) + 80)
+    out " active_q="
+    out fb_r32(sp_desc(0) + 84)
+    out " reclaims="
+    out fb_r64(sb + 64)
+    out "
+Voyager score="
+    out fb_r64(vb + 56)
+    out " gen="
+    out fb_r64(vb + 16)
+    out " rollbacks="
+    out fb_r64(vb + 40)
+    out "
+Collapse gen="
+    out fb_r64(wb + 16)
+    out " exec="
+    out fb_r64(wb + 80)
+    out " rejected="
+    out fb_r64(wb + 56)
+    out "
+Fate-2 mask="
+    out fb_r32(ab + 8)
+    out " collapse_calls="
+    out fb_r64(ab + 24)
+    out " viol="
+    out fb_r32(ab + 16)
+    out "
+"
+    -> 0
+}

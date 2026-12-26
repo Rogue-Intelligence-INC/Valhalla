@@ -5,6 +5,7 @@ use val/hw
 use val/dev
 use val/fs
 use val/proc
+use val/collapse
 
 buf ad_mem 4352
 
@@ -153,6 +154,7 @@ fn val_adapt_scan verbose {
             }
             poke32(rec + 12, bar)
             poke32(rec + 28, id)
+            wc_adapt_bind(14, vendor, device)
             when verbose {
                 out "UNK "
                 dev_hex8(bus)

@@ -3,6 +3,8 @@
 # memory window, exactly as the former C implementation did.
 # Called through the wave_tile_dispatch thunk with op 0.
 
+use val/space
+
 unified {
     i: 0.8
 }
@@ -13,6 +15,72 @@ fn tl_put off value {
 }
 fn fa off -> peek64(884736 + off)
 fn tl_pool idx field -> tl(128 + idx * 32 + field)
+
+# ── Tile 可行域（由 H 导出的预算，而非写死池大小）────────────────
+# D = 四池对 [start, cap) 的动态不交划分；K = 界内 + 相邻池不重叠；
+# F = 有界有序选择，Fate 向量只改序不改 K；提交点 C = bump/used 写入。
+fn tl_budget {
+    ? peek32(12560) != 0x56414C48 -> 0
+    -> peek64(12584)
+}
+fn tl_violation {
+    tl_put(328, tl(328) + 1)
+    -> 0
+}
+fn tl_certify {
+    cap = tl_budget()
+    ? cap == 0 -> 0
+    tl_put(344, cap)
+    i = 0
+    loop {
+        when i >= 4 { break }
+        base = tl_pool(i, 0)
+        psize = tl_pool(i, 8)
+        bump = tl_pool(i, 16)
+        when base < cap {
+            when base + psize > cap {
+                room = cap - base
+                room = room - room % 8
+                when bump <= room {
+                    tl_put(128 + i * 32 + 8, room)
+                } otherwise {
+                    tl_put(128 + i * 32 + 8, bump)
+                    tl_violation()
+                }
+            }
+        } otherwise {
+            when bump > 0 { tl_violation() }
+            tl_put(128 + i * 32 + 8, 0)
+        }
+        i = i + 1
+    }
+    sp_boot_selftest()
+    fi = tl(104)
+    fe = tl(112)
+    frv = tl(120)
+    when fi == 0 && fe == 0 && frv == 0 {
+        fi = 700
+        fe = 500
+        frv = 600
+    }
+    t_used = 0
+    j = 0
+    loop {
+        when j >= 4 { break }
+        pb = tl_pool(j, 16)
+        t_used = t_used + pb
+        when pb > fb_r64(sp_desc(j) + 16) { sp_set_used(j, pb) }
+        sp_solve_four_elements(j, fi, fe, frv)
+        j = j + 1
+    }
+    sp_mirror_to_tile()
+    d_avg = sp_sync_cert()
+    sb = sp_base()
+    recl = fb_r64(sb + 64)
+    aq_tile = fb_r32(sp_desc(0) + 84)
+    fb_cert_update(2, t_used, cap, 847872, tl(328), recl, d_avg, aq_tile)
+    -> 0
+}
 
 # ---- S1 生成核：Decl(声明) / G_f(读 S 生成) / C_f(生成阶段校验) ----
 # Decl 独立为一张表：id -> family。不再由播种处的常量赋值分支代替。
@@ -82,6 +150,8 @@ fn tl_selftest {
 }
 
 fn tl_refresh {
+    # Clamp pool descriptors to the certified Tile budget from H before publishing totals.
+    tl_certify()
     used = 0
     total = 0
     i = 0
@@ -168,7 +238,20 @@ fn tl_score idx need hits {
     mix = tl(104) * (idx + 1) + tl(112) * (idx + 2) + tl(120) * (idx + 4)
     mix = mix + fa(48) * (idx + 3) + hits * (idx + 5)
     mix = mix % 251
-    -> 1000 + fit / 64 + mix
+    # Continuous Four-Element + d_eff weighting mirrored on TILE page (+512)
+    moff = 512 + idx * 32
+    deff = tl(moff + 0)
+    w01 = tl(moff + 16)
+    w23 = tl(moff + 24)
+    qbias = 0
+    when deff >= 1000 {
+        wbh = w01 % 65536
+        wmb = w01 / 65536
+        wmn = w23 % 65536
+        wbf = w23 / 65536
+        qbias = (wbh * (4 - idx) + wmb * (idx + 1) + wmn * (idx + 2) + wbf * 2) / 40 + (deff - 1000) / 40
+    }
+    -> 1000 + fit / 64 + mix + qbias
 }
 
 fn tl_select need {
@@ -214,7 +297,10 @@ fn tl_alloc idx size {
     base = tl_pool(idx, 0)
     psize = tl_pool(idx, 8)
     bump = tl_pool(idx, 16)
-    ? bump + size > psize -> 0
+    when bump + size > psize {
+        sp_grow(idx, 1)
+        -> 0
+    }
     tl_put(128 + idx * 32 + 16, bump + size)
     tl_put(128 + idx * 32 + 24, tl_pool(idx, 24) + size)
     tl_refresh()

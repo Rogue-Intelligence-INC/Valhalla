@@ -1,0 +1,1161 @@
+# Val-OS Phase B: Multi-Sector Task WAL, Adaptive Persistence, Crash Self-Healing & Hardware Re-Binding.
+# Compiled into out/val.wave (NOT into Ring-0 valkern.bin).
+#
+# Physical resident state inside free window of FateGlobal page (0x2F03000..0x2F03FFF):
+#   0x2F03400..0x2F035FF  Task WAL State (magic 0x5457414C "TWAL", 8-byte aligned)
+#   0x2F03600..0x2F037FF  Adaptive/Heal/Rebind State (magic 0x46414450 "FADP", 8-byte aligned)
+#     +256..+383          16-entry Candidate Blacklist (16 x u64)
+# Zero overlap with FateGlobal header (+0..+167) or 64 O-Ring cursors (+0x100..+0x2FF).
+
+use val/fate_global
+use val/fs
+use val/cpu
+use val/dev
+
+fn tw_base -> 0x2F03400
+fn fadp_base -> 0x2F03600
+
+buf tw_buf_a 1024
+buf tw_buf_b 1024
+buf tw_io_buf 1024
+buf tw_crash_buf 64
+
+# ── Standard Adler32 Checksum ─────────────────────────────────────────
+fn tw_adler32 addr n {
+    a = 1
+    b = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        a = (a + peek(addr + i)) % 65521
+        b = (b + a) % 65521
+        i = i + 1
+    }
+    -> a + b * 65536
+}
+
+fn tw_zero_buf addr n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(addr + i, 0)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn tw_ensure_dir {
+    when platform.probe() == 3 {
+        syscall.mkdir("/var", 493)
+        syscall.mkdir("/var/fate", 493)
+        syscall.hw(28, "/var", 511)
+        syscall.hw(28, "/var/fate", 511)
+        syscall.hw(28, "/var/crash", 438)
+    } otherwise {
+        vfs_mkdir("/var")
+        vfs_mkdir("/var/fate")
+    }
+    -> 0
+}
+
+# ── Deterministic H-Block Hardware Fingerprint ────────────────────────
+fn tw_hw_fp {
+    fb_ensure_init()
+    plat = platform.probe()
+    cpus = cpu_count()
+    when cpus < 1 { cpus = 1 }
+    gbe = gpu.backend()
+    gven = gpu.vendor()
+    devs = dev_count()
+    -> plat + cpus * 16 + gbe * 4096 + gven * 65536 + devs * 1099511627776
+}
+
+# ── Task WAL Initialization (idempotent) ──────────────────────────────
+fn tw_init {
+    fg_ensure_init()
+    tb = tw_base()
+    ? fb_r32(tb) == 0x5457414C -> 1
+    fb_w32(tb + 4, 1)
+    fb_w64(tb + 8, 0)
+    fb_w64(tb + 16, 0)
+    fb_w32(tb + 24, 0)
+    fb_w32(tb + 28, 0)
+    fb_w64(tb + 32, 0)
+    fb_w64(tb + 40, 0)
+    fb_w64(tb + 48, 0)
+    fb_w64(tb + 56, 0)
+    fb_w64(tb + 64, 0)
+    fb_w64(tb + 72, tw_hw_fp())
+    fb_w64(tb + 80, fb_r64(fb_p_base() + 8))
+    fb_w64(tb + 88, 0)
+    fb_w64(tb + 96, 0)
+    fb_w64(tb + 104, 0)
+    fb_w64(tb + 112, 0)
+    fb_w64(tb + 120, 0)
+    fb_w32(tb, 0x5457414C)
+    -> 1
+}
+
+# ── Adaptive / Heal / Rebind Initialization (idempotent) ──────────────
+fn fadp_init {
+    fg_ensure_init()
+    ab = fadp_base()
+    ? fb_r32(ab) == 0x46414450 -> 1
+    fb_w32(ab + 4, 1)
+    fb_w64(ab + 8, 0)
+    fb_w64(ab + 16, 0)
+    fb_w64(ab + 24, 0)
+    fb_w64(ab + 32, 0)
+    fb_w32(ab + 40, 0)
+    fb_w32(ab + 44, 0)
+    fb_w64(ab + 48, 0)
+    fb_w64(ab + 56, 0)
+    fb_w64(ab + 64, 0)
+    fb_w64(ab + 72, tw_hw_fp())
+    fb_w64(ab + 80, 0)
+    fb_w32(ab + 88, 700)
+    fb_w32(ab + 92, 300)
+    fb_w32(ab + 96, 500)
+    fb_w32(ab + 100, 15)
+    fb_w32(ab + 104, 250)
+    fb_w32(ab + 108, 250)
+    fb_w32(ab + 112, 250)
+    fb_w32(ab + 116, 250)
+    fb_w32(ab + 120, 4)
+    fb_w32(ab + 124, 2)
+    fb_w32(ab + 128, 40)
+    fb_w32(ab + 132, 4)
+    fb_w64(ab + 136, 0)
+    fb_w64(ab + 144, 0)
+    fb_w64(ab + 152, 0)
+    i = 0
+    loop {
+        when i >= 16 { break }
+        fb_w64(ab + 256 + i * 8, 0)
+        i = i + 1
+    }
+    fb_w32(ab, 0x46414450)
+    -> 1
+}
+
+# ── Multi-Sector Single-Commit WAL Persist (A/B Double-Buffered, 1024 B) ──
+fn tw_persist {
+    tw_init()
+    tw_ensure_dir()
+    tb = tw_base()
+    seq = fb_r64(tb + 8) + 1
+    fb_w64(tb + 8, seq)
+    slot = seq % 2
+    fb_w32(tb + 28, slot)
+
+    tw_zero_buf(tw_io_buf, 1024)
+    poke32(tw_io_buf + 0, 0x5457414C)
+    poke32(tw_io_buf + 4, 1)
+    poke64(tw_io_buf + 8, seq)
+    poke64(tw_io_buf + 16, fb_r64(tb + 16))
+    poke32(tw_io_buf + 24, fb_r32(tb + 24))
+    poke32(tw_io_buf + 28, slot)
+    poke64(tw_io_buf + 32, fb_r64(tb + 32))
+    poke64(tw_io_buf + 40, fb_r64(tb + 40))
+    poke64(tw_io_buf + 48, fb_r64(tb + 48))
+    poke64(tw_io_buf + 56, fb_r64(tb + 56))
+    poke64(tw_io_buf + 64, fb_r64(tb + 64))
+    poke64(tw_io_buf + 72, fb_r64(tb + 72))
+    poke64(tw_io_buf + 80, fb_r64(tb + 80))
+    chk = tw_adler32(tw_io_buf, 1020)
+    poke32(tw_io_buf + 1020, chk)
+    fb_w64(tb + 120, chk)
+
+    rc = 1
+    when slot == 0 {
+        rc = vfs_put("/var/fate/wal_a.bin", tw_io_buf, 1024)
+        when platform.probe() == 3 { syscall.hw(28, "/var/fate/wal_a.bin", 438) }
+    } otherwise {
+        rc = vfs_put("/var/fate/wal_b.bin", tw_io_buf, 1024)
+        when platform.probe() == 3 { syscall.hw(28, "/var/fate/wal_b.bin", 438) }
+    }
+    -> rc
+}
+
+fn tw_validate_buf addr {
+    ? peek32(addr + 0) != 0x5457414C -> 0
+    ? peek32(addr + 4) != 1 -> 0
+    got = peek32(addr + 1020)
+    exp = tw_adler32(addr, 1020)
+    ? got != exp -> 0
+    -> 1
+}
+
+fn tw_begin task_id total_steps space_ref {
+    tw_init()
+    tb = tw_base()
+    fb_w64(tb + 16, task_id)
+    fb_w32(tb + 24, 1)
+    fb_w64(tb + 32, 0)
+    fb_w64(tb + 40, total_steps)
+    fb_w64(tb + 48, 0)
+    fb_w64(tb + 56, space_ref)
+    fb_w64(tb + 64, task_id * 100000)
+    fb_w64(tb + 72, tw_hw_fp())
+    fb_w64(tb + 80, fb_r64(fb_p_base() + 8))
+    tw_persist()
+    -> fb_r64(tb + 8)
+}
+
+fn tw_checkpoint step_gen progress_acc io_key {
+    tw_init()
+    tb = tw_base()
+    # Strict idempotency deduplication: ignore already-committed step/key
+    when io_key <= fb_r64(tb + 64) && step_gen <= fb_r64(tb + 32) {
+        fb_w64(tb + 104, fb_r64(tb + 104) + 1)
+        -> 0
+    }
+    fb_w64(tb + 32, step_gen)
+    fb_w64(tb + 48, progress_acc)
+    fb_w64(tb + 64, io_key)
+    fb_w64(tb + 80, fb_r64(fb_p_base() + 8))
+    tw_persist()
+    -> 1
+}
+
+fn tw_step_work task_id step_num {
+    tw_init()
+    tb = tw_base()
+    io_key = task_id * 100000 + step_num
+    delta = task_id * 31 + step_num * 17 + (step_num * step_num) % 97
+    new_acc = fb_r64(tb + 48) + delta
+    -> tw_checkpoint(step_num, new_acc, io_key)
+}
+
+fn tw_complete {
+    tw_init()
+    tb = tw_base()
+    fb_w32(tb + 24, 3)
+    fb_w64(tb + 80, fb_r64(fb_p_base() + 8))
+    tw_persist()
+    -> fb_r64(tb + 8)
+}
+
+# Idempotent replay on boot: validates both A/B slots, ignores torn writes, picks highest commit_seq
+fn tw_replay {
+    tw_init()
+    tb = tw_base()
+    tw_zero_buf(tw_buf_a, 1024)
+    tw_zero_buf(tw_buf_b, 1024)
+    na = vfs_get("/var/fate/wal_a.bin", tw_buf_a, 1024)
+    nb = vfs_get("/var/fate/wal_b.bin", tw_buf_b, 1024)
+    oka = 0
+    okb = 0
+    when na == 1024 {
+        oka = tw_validate_buf(tw_buf_a)
+        when oka == 0 { fb_w64(tb + 112, fb_r64(tb + 112) + 1) }
+    } otherwise {
+        when na > 0 { fb_w64(tb + 112, fb_r64(tb + 112) + 1) }
+    }
+    when nb == 1024 {
+        okb = tw_validate_buf(tw_buf_b)
+        when okb == 0 { fb_w64(tb + 112, fb_r64(tb + 112) + 1) }
+    } otherwise {
+        when nb > 0 { fb_w64(tb + 112, fb_r64(tb + 112) + 1) }
+    }
+    ? oka == 0 && okb == 0 -> 0
+
+    best = tw_buf_a
+    when oka == 0 {
+        best = tw_buf_b
+    } otherwise {
+        when okb == 1 && peek64(tw_buf_b + 8) > peek64(tw_buf_a + 8) {
+            best = tw_buf_b
+        }
+    }
+
+    fb_w64(tb + 8, peek64(best + 8))
+    fb_w64(tb + 16, peek64(best + 16))
+    fb_w32(tb + 24, peek32(best + 24))
+    fb_w32(tb + 28, peek32(best + 28))
+    fb_w64(tb + 32, peek64(best + 32))
+    fb_w64(tb + 40, peek64(best + 40))
+    fb_w64(tb + 48, peek64(best + 48))
+    fb_w64(tb + 56, peek64(best + 56))
+    fb_w64(tb + 64, peek64(best + 64))
+    fb_w64(tb + 72, peek64(best + 72))
+    fb_w64(tb + 80, peek64(best + 80))
+    fb_w64(tb + 120, peek32(best + 1020))
+    fb_w64(tb + 88, fb_r64(tb + 88) + 1)
+
+    st = fb_r32(tb + 24)
+    ? st == 1 -> 1
+    -> 2
+}
+
+# Automatic power-loss task continuation from exact committed checkpoint
+fn tw_auto_continue {
+    tw_init()
+    tb = tw_base()
+    st = fb_r32(tb + 24)
+    ? st != 1 -> 0
+    tid = fb_r64(tb + 16)
+    cur = fb_r64(tb + 32)
+    tot = fb_r64(tb + 40)
+    when cur >= tot {
+        tw_complete()
+        -> 0
+    }
+    out "[FateWAL] resumed task="
+    out tid
+    out " from step="
+    out cur
+    out " to "
+    out tot
+    out " acc="
+    out fb_r64(tb + 48)
+    out "\n"
+
+    # Exercise idempotency guard on already-committed step cur before continuing
+    when cur > 0 {
+        tw_checkpoint(cur, fb_r64(tb + 48), tid * 100000 + cur)
+    }
+
+    s = cur + 1
+    loop {
+        when s > tot { break }
+        did = tw_step_work(tid, s)
+        when did != 0 {
+            fb_w64(tb + 96, fb_r64(tb + 96) + 1)
+        }
+        s = s + 1
+    }
+    tw_complete()
+    out "[FateWAL] completed task="
+    out tid
+    out " steps="
+    out tot
+    out " acc="
+    out fb_r64(tb + 48)
+    out " seq="
+    out fb_r64(tb + 8)
+    out " dedup="
+    out fb_r64(tb + 104)
+    out "\n"
+    -> 1
+}
+
+# ── Candidate Blacklist Helper (0x2F03600 + 256) ──────────────────────
+fn fadp_blacklist_add sig {
+    fadp_init()
+    ? sig == 0 -> 0
+    ab = fadp_base()
+    cnt = fb_r32(ab + 44)
+    when cnt > 16 { cnt = 16 }
+    i = 0
+    loop {
+        when i >= cnt { break }
+        when fb_r64(ab + 256 + i * 8) == sig { -> 0 }
+        i = i + 1
+    }
+    when cnt < 16 {
+        fb_w64(ab + 256 + cnt * 8, sig)
+        fb_w32(ab + 44, cnt + 1)
+        -> 1
+    }
+    # Ring overwrite oldest slot if full
+    fb_w64(ab + 256, sig)
+    -> 1
+}
+
+# ── Adaptive Memory Snapshot Persist (A/B Double-Buffered, 1024 B) ────
+fn fadp_save {
+    fadp_init()
+    tw_ensure_dir()
+    ab = fadp_base()
+    alg = fa_alg_base()
+    inc = vg_incumbent()
+    vb = vg_base()
+
+    seq = fb_r64(ab + 8) + 1
+    fb_w64(ab + 8, seq)
+    slot = seq % 2
+
+    tw_zero_buf(tw_io_buf, 1024)
+    poke32(tw_io_buf + 0, 0x46414450)
+    poke32(tw_io_buf + 4, 1)
+    poke64(tw_io_buf + 8, seq)
+    poke64(tw_io_buf + 16, fb_r64(ab + 72))
+
+    # FateAlgebraMeta learned parameters (+24..+79)
+    poke64(tw_io_buf + 24, fb_r64(alg + 8))
+    poke64(tw_io_buf + 32, fb_r64(alg + 16))
+    poke64(tw_io_buf + 40, fb_r64(alg + 24))
+    poke64(tw_io_buf + 48, fb_r64(alg + 32))
+    poke64(tw_io_buf + 56, fb_r64(alg + 40))
+    poke64(tw_io_buf + 64, fb_r64(alg + 72))
+    poke64(tw_io_buf + 72, fb_r64(alg + 80))
+
+    # Voyager incumbent parameters (+80..+127)
+    poke32(tw_io_buf + 80, fb_r32(inc + 0))
+    poke32(tw_io_buf + 84, fb_r32(inc + 4))
+    poke32(tw_io_buf + 88, fb_r32(inc + 8))
+    poke32(tw_io_buf + 92, fb_r32(inc + 12))
+    poke32(tw_io_buf + 96, fb_r32(inc + 16))
+    poke32(tw_io_buf + 100, fb_r32(inc + 20))
+    poke32(tw_io_buf + 104, fb_r32(inc + 24))
+    poke32(tw_io_buf + 108, fb_r32(inc + 28))
+    poke64(tw_io_buf + 112, fb_r64(vb + 56))
+    poke64(tw_io_buf + 120, fb_r64(vb + 16))
+
+    # P-DoubleBuf last_known_good + self-healing state (+128..+247)
+    poke64(tw_io_buf + 128, fb_r64(ab + 32))
+    poke32(tw_io_buf + 136, fb_r32(ab + 40))
+    poke32(tw_io_buf + 140, fb_r32(ab + 44))
+    poke64(tw_io_buf + 144, fb_r64(ab + 48))
+    poke64(tw_io_buf + 152, fb_r64(ab + 56))
+    poke64(tw_io_buf + 160, fb_r64(ab + 80))
+    poke32(tw_io_buf + 168, fb_r32(ab + 88))
+    poke32(tw_io_buf + 172, fb_r32(ab + 92))
+    poke32(tw_io_buf + 176, fb_r32(ab + 96))
+    poke32(tw_io_buf + 180, fb_r32(ab + 100))
+    poke32(tw_io_buf + 184, fb_r32(ab + 104))
+    poke32(tw_io_buf + 188, fb_r32(ab + 108))
+    poke32(tw_io_buf + 192, fb_r32(ab + 112))
+    poke32(tw_io_buf + 196, fb_r32(ab + 116))
+    poke32(tw_io_buf + 200, fb_r32(ab + 120))
+    poke32(tw_io_buf + 204, fb_r32(ab + 124))
+    poke32(tw_io_buf + 208, fb_r32(ab + 128))
+    poke32(tw_io_buf + 212, fb_r32(ab + 132))
+    poke64(tw_io_buf + 216, fb_r64(ab + 136))
+    poke64(tw_io_buf + 224, fb_r64(ab + 144))
+    poke64(tw_io_buf + 232, fb_r64(ab + 152))
+
+    # Candidate blacklist (+256..+383)
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(tw_io_buf + 256 + i * 8, fb_r64(ab + 256 + i * 8))
+        i = i + 1
+    }
+
+    chk = tw_adler32(tw_io_buf, 1020)
+    poke32(tw_io_buf + 1020, chk)
+
+    rc = 1
+    when slot == 0 {
+        rc = vfs_put("/var/fate/adapt_a.bin", tw_io_buf, 1024)
+        when platform.probe() == 3 { syscall.hw(28, "/var/fate/adapt_a.bin", 438) }
+    } otherwise {
+        rc = vfs_put("/var/fate/adapt_b.bin", tw_io_buf, 1024)
+        when platform.probe() == 3 { syscall.hw(28, "/var/fate/adapt_b.bin", 438) }
+    }
+    when rc == 0 {
+        fb_w64(ab + 24, fb_r64(ab + 24) + 1)
+    }
+    -> rc
+}
+
+fn fadp_validate_buf addr {
+    ? peek32(addr + 0) != 0x46414450 -> 0
+    ? peek32(addr + 4) != 1 -> 0
+    ? peek32(addr + 1020) != tw_adler32(addr, 1020) -> 0
+    -> 1
+}
+
+# Capture verified viol==0 last_good state and persist adaptive memory
+fn fadp_capture_good_and_save {
+    fadp_init()
+    ab = fadp_base()
+    gb = fg_base()
+    pb = fb_p_base()
+    inc = vg_incumbent()
+    vb = vg_base()
+
+    # Only update last_good when P-DoubleBuf has zero violations
+    when fb_r32(pb + 44) == 0 {
+        fb_w64(ab + 32, fb_r64(pb + 8))
+        fb_w32(ab + 40, 0)
+        fb_w32(ab + 88, fb_r32(gb + 136))
+        fb_w32(ab + 92, fb_r32(gb + 140))
+        fb_w32(ab + 96, fb_r32(gb + 144))
+        fb_w32(ab + 100, fb_r32(sp_desc(0) + 84))
+        fb_w32(ab + 104, fb_r32(inc + 0))
+        fb_w32(ab + 108, fb_r32(inc + 4))
+        fb_w32(ab + 112, fb_r32(inc + 8))
+        fb_w32(ab + 116, fb_r32(inc + 12))
+        fb_w32(ab + 120, fb_r32(inc + 16))
+        fb_w32(ab + 124, fb_r32(inc + 20))
+        fb_w32(ab + 128, fb_r32(inc + 24))
+        fb_w32(ab + 132, fb_r32(inc + 28))
+        fb_w64(ab + 136, fb_r64(vb + 56))
+    }
+    fb_w64(ab + 72, tw_hw_fp())
+    -> fadp_save()
+}
+
+fn fadp_clear_crash_marker {
+    poke(tw_crash_buf + 0, 110)
+    poke(tw_crash_buf + 1, 111)
+    poke(tw_crash_buf + 2, 32)
+    poke(tw_crash_buf + 3, 99)
+    poke(tw_crash_buf + 4, 114)
+    poke(tw_crash_buf + 5, 97)
+    poke(tw_crash_buf + 6, 115)
+    poke(tw_crash_buf + 7, 104)
+    poke(tw_crash_buf + 8, 10)
+    vfs_put("/var/crash", tw_crash_buf, 9)
+    when platform.probe() == 3 { syscall.hw(28, "/var/crash", 438) }
+    -> 0
+}
+
+fn fadp_check_crash_marker {
+    tw_zero_buf(tw_crash_buf, 64)
+    n = vfs_get("/var/crash", tw_crash_buf, 60)
+    ? n <= 0 -> 0
+    # Clean marker is "no crash" (110, 111, 32)
+    when peek(tw_crash_buf + 0) == 110 && peek(tw_crash_buf + 1) == 111 && peek(tw_crash_buf + 2) == 32 {
+        -> 0
+    }
+    -> 1
+}
+
+# ── Unified Boot Reconciler (Step 4 WAL + Step 5 Persist/Offload + Step 6 Heal/Rebind) ──
+fn tw_boot_reconcile {
+    tw_init()
+    fadp_init()
+    tw_ensure_dir()
+
+    ab = fadp_base()
+    alg = fa_alg_base()
+    inc = vg_incumbent()
+    vb = vg_base()
+    curr_fp = tw_hw_fp()
+    fb_w64(ab + 72, curr_fp)
+
+    # 1. Load A/B Adaptive Memory Snapshot
+    tw_zero_buf(tw_buf_a, 1024)
+    tw_zero_buf(tw_buf_b, 1024)
+    na = vfs_get("/var/fate/adapt_a.bin", tw_buf_a, 1024)
+    nb = vfs_get("/var/fate/adapt_b.bin", tw_buf_b, 1024)
+    oka = 0
+    okb = 0
+    when na == 1024 { oka = fadp_validate_buf(tw_buf_a) }
+    when nb == 1024 { okb = fadp_validate_buf(tw_buf_b) }
+
+    when oka == 1 || okb == 1 {
+        best = tw_buf_a
+        when oka == 0 {
+            best = tw_buf_b
+        } otherwise {
+            when okb == 1 && peek64(tw_buf_b + 8) > peek64(tw_buf_a + 8) {
+                best = tw_buf_b
+            }
+        }
+
+        fb_w64(ab + 8, peek64(best + 8))
+        prev_fp = peek64(best + 16)
+        fb_w64(ab + 64, prev_fp)
+        fb_w64(ab + 32, peek64(best + 128))
+        pend = peek32(best + 136)
+        fb_w32(ab + 40, pend)
+        bl_cnt = peek32(best + 140)
+        when bl_cnt > 16 { bl_cnt = 16 }
+        fb_w32(ab + 44, bl_cnt)
+        pend_sig = peek64(best + 144)
+        fb_w64(ab + 48, pend_sig)
+        fb_w64(ab + 56, peek64(best + 152))
+        fb_w64(ab + 80, peek64(best + 160))
+        fb_w32(ab + 88, peek32(best + 168))
+        fb_w32(ab + 92, peek32(best + 172))
+        fb_w32(ab + 96, peek32(best + 176))
+        fb_w32(ab + 100, peek32(best + 180))
+        fb_w32(ab + 104, peek32(best + 184))
+        fb_w32(ab + 108, peek32(best + 188))
+        fb_w32(ab + 112, peek32(best + 192))
+        fb_w32(ab + 116, peek32(best + 196))
+        fb_w32(ab + 120, peek32(best + 200))
+        fb_w32(ab + 124, peek32(best + 204))
+        fb_w32(ab + 128, peek32(best + 208))
+        fb_w32(ab + 132, peek32(best + 212))
+        fb_w64(ab + 136, peek64(best + 216))
+        bad_gen = peek64(best + 224)
+        fb_w64(ab + 144, bad_gen)
+        fb_w64(ab + 152, peek64(best + 232))
+
+        i = 0
+        loop {
+            when i >= 16 { break }
+            fb_w64(ab + 256 + i * 8, peek64(best + 256 + i * 8))
+            i = i + 1
+        }
+
+        # 2. Step 6a: Crash Self-Healing Rollback
+        healed = 0
+        when pend != 0 && fadp_check_crash_marker() != 0 {
+            fadp_blacklist_add(pend_sig)
+            fb_w32(ab + 40, 0)
+            fb_w64(ab + 56, fb_r64(ab + 56) + 1)
+            fb_w64(ab + 152, pend_sig)
+
+            # Roll back Voyager incumbent to verified last_good tuple
+            fb_w32(inc + 0, fb_r32(ab + 104))
+            fb_w32(inc + 4, fb_r32(ab + 108))
+            fb_w32(inc + 8, fb_r32(ab + 112))
+            fb_w32(inc + 12, fb_r32(ab + 116))
+            fb_w32(inc + 16, fb_r32(ab + 120))
+            fb_w32(inc + 20, fb_r32(ab + 124))
+            fb_w32(inc + 24, fb_r32(ab + 128))
+            fb_w32(inc + 28, fb_r32(ab + 132))
+            fb_w64(vb + 56, fb_r64(ab + 136))
+
+            # Roll back P-DoubleBuf atomically via 4-step protocol (viol stays 0)
+            pb = fb_p_base()
+            old_g = fb_r64(pb + 8)
+            h_lim = fb_r64(fb_h_base() + 48)
+            when h_lim <= 0 { h_lim = 16 }
+            g1 = fb_policy_prepare(fb_r32(ab + 88), fb_r32(ab + 92), fb_r32(ab + 96), 4, h_lim, fb_r32(ab + 100))
+            when g1 == old_g + 1 && fb_policy_validate() == 1 && fb_policy_publish(g1) == g1 {
+                fb_policy_retire(old_g)
+            }
+            fadp_clear_crash_marker()
+            healed = 1
+
+            out "[FateHeal] rolled back gen="
+            out bad_gen
+            out " -> last_good="
+            out fb_r64(ab + 32)
+            out " blacklisted="
+            out pend_sig
+            out " rollbacks="
+            out fb_r64(ab + 56)
+            out "\n"
+        }
+
+        # 3. Step 6b: Live Hardware Re-Binding (H-Block fingerprint diff)
+        when prev_fp != 0 && prev_fp != curr_fp {
+            # Preserve Space descriptors + Task WAL; reset hw-specific MathGPU EMA & Collapse cache
+            fb_w64(alg + 16, 0)
+            fb_w64(alg + 24, 0)
+            fb_w64(alg + 32, 64)
+            fb_w64(alg + 88, 0)
+            fa_set_min_batch(64)
+            m_backend_mode()
+            wc_offload_idle(10, 0)
+            wc_ensure_resident(10)
+            fb_w64(ab + 80, fb_r64(ab + 80) + 1)
+
+            out "[FateRebind] hw_fp changed "
+            out prev_fp
+            out " -> "
+            out curr_fp
+            out " preserved Space+WAL rebinds="
+            out fb_r64(ab + 80)
+            out "\n"
+        } otherwise {
+            # 4. Step 5: Restore learned Adaptive Memory on same hardware
+            t_cpu = peek64(best + 24)
+            when t_cpu >= 10 { fb_w64(alg + 8, t_cpu) }
+            fb_w64(alg + 16, peek64(best + 32))
+            fb_w64(alg + 24, peek64(best + 40))
+            bn = peek64(best + 48)
+            when bn >= 4 && bn <= 4096 { fb_w64(alg + 32, bn) }
+            mb_v = peek64(best + 56)
+            when mb_v >= 4 && mb_v <= 4096 { fa_set_min_batch(mb_v) }
+            fb_w64(alg + 72, peek64(best + 64))
+            fb_w64(alg + 80, peek64(best + 72))
+
+            when healed == 0 {
+                w0 = peek32(best + 80)
+                w1 = peek32(best + 84)
+                w2 = peek32(best + 88)
+                w3 = peek32(best + 92)
+                when w0 + w1 + w2 + w3 == 1000 {
+                    fb_w32(inc + 0, w0)
+                    fb_w32(inc + 4, w1)
+                    fb_w32(inc + 8, w2)
+                    fb_w32(inc + 12, w3)
+                    fb_w32(inc + 16, peek32(best + 96))
+                    fb_w32(inc + 20, peek32(best + 100))
+                    fb_w32(inc + 24, peek32(best + 104))
+                    fb_w32(inc + 28, peek32(best + 108))
+                    sc = peek64(best + 112)
+                    when sc > fb_r64(vb + 56) { fb_w64(vb + 56, sc) }
+                }
+            }
+            fb_w64(ab + 16, fb_r64(ab + 16) + 1)
+
+            out "[FatePersist] restored adapt_seq="
+            out fb_r64(ab + 8)
+            out " min_batch="
+            out fb_r64(alg + 40)
+            out " n*="
+            out fb_r64(alg + 32)
+            out " vg_score="
+            out fb_r64(vb + 56)
+            out " last_good="
+            out fb_r64(ab + 32)
+            out "\n"
+        }
+    }
+
+    # 5. Step 4-5: Replay Task WAL & auto-continue unfinished RUNNING task
+    r = tw_replay()
+    when r == 1 {
+        tw_auto_continue()
+    }
+
+    # 6. Step 5: Exercise Dynamic Resource Offload + lossless on-demand reload + single-page fast path
+    sp_offload_idle(0)
+    sp_ensure_resident(1)
+    sp_single_page_pa(1)
+    fa_thaw()
+    -> 1
+}
+
+# ── Shell Helpers for fatebus subcommands ─────────────────────────────
+fn tw_task_start_demo {
+    tw_init()
+    tw_begin(101, 20, 1)
+    s = 1
+    loop {
+        when s > 8 { break }
+        tw_step_work(101, s)
+        s = s + 1
+    }
+    tb = tw_base()
+    out "[FateWAL] started task="
+    out fb_r64(tb + 16)
+    out " step="
+    out fb_r64(tb + 32)
+    out "/"
+    out fb_r64(tb + 40)
+    out " acc="
+    out fb_r64(tb + 48)
+    out " seq="
+    out fb_r64(tb + 8)
+    out "\n"
+    -> 1
+}
+
+fn tw_task_step_demo {
+    tw_init()
+    tb = tw_base()
+    st = fb_r32(tb + 24)
+    ? st != 1 -> 0
+    tid = fb_r64(tb + 16)
+    cur = fb_r64(tb + 32)
+    tot = fb_r64(tb + 40)
+    when cur < tot {
+        tw_step_work(tid, cur + 1)
+        when cur + 1 >= tot { tw_complete() }
+    } otherwise {
+        tw_complete()
+    }
+    out "[FateWAL] stepped task="
+    out tid
+    out " step="
+    out fb_r64(tb + 32)
+    out "/"
+    out tot
+    out " state="
+    out fb_r32(tb + 24)
+    out " acc="
+    out fb_r64(tb + 48)
+    out "\n"
+    -> 1
+}
+
+fn fadp_crashsim_arm {
+    fadp_init()
+    ab = fadp_base()
+    pb = fb_p_base()
+    cur_g = fb_r64(pb + 8)
+    bad_g = cur_g + 1
+    bad_sig = 0xBAD00001
+    fb_w32(ab + 40, 1)
+    fb_w64(ab + 48, bad_sig)
+    fb_w64(ab + 144, bad_g)
+    fadp_save()
+
+    # Write synthetic crash marker to /var/crash (does not start with "no ")
+    tw_zero_buf(tw_crash_buf, 64)
+    poke(tw_crash_buf + 0, 67)
+    poke(tw_crash_buf + 1, 82)
+    poke(tw_crash_buf + 2, 65)
+    poke(tw_crash_buf + 3, 83)
+    poke(tw_crash_buf + 4, 72)
+    poke(tw_crash_buf + 5, 32)
+    poke(tw_crash_buf + 6, 83)
+    poke(tw_crash_buf + 7, 73)
+    poke(tw_crash_buf + 8, 77)
+    poke(tw_crash_buf + 9, 10)
+    vfs_put("/var/crash", tw_crash_buf, 10)
+
+    out "[FateHeal] crashsim armed bad_gen="
+    out bad_g
+    out " bad_sig="
+    out bad_sig
+    out " last_good="
+    out fb_r64(ab + 32)
+    out "\n"
+    -> 1
+}
+
+fn tw_offload_exercise {
+    sb = sp_base()
+    cur_ep = fb_r64(sb + 112)
+    off = sp_offload_idle(0)
+    rel = sp_ensure_resident(1)
+    fp = sp_single_page_pa(1)
+    wc_offload_idle(cur_ep + 10, 0)
+    wc_ensure_resident(cur_ep + 10)
+    out "[FateOffload] off="
+    out off
+    out " reload_ok="
+    out rel
+    out " fastpath_pa="
+    out fp
+    out " total_off="
+    out fb_r64(sb + 80)
+    out " total_rel="
+    out fb_r64(sb + 88)
+    out " verified="
+    out fb_r64(sb + 104)
+    out " fp_hits="
+    out fb_r64(sb + 96)
+    out "\n"
+    -> 1
+}
+
+fn tw_status_print {
+    tw_init()
+    fadp_init()
+    tb = tw_base()
+    ab = fadp_base()
+    sb = sp_base()
+    wb = wc_base()
+
+    out "TaskWAL seq="
+    out fb_r64(tb + 8)
+    out " task="
+    out fb_r64(tb + 16)
+    out " state="
+    out fb_r32(tb + 24)
+    out " step="
+    out fb_r64(tb + 32)
+    out "/"
+    out fb_r64(tb + 40)
+    out " acc="
+    out fb_r64(tb + 48)
+    out " replays="
+    out fb_r64(tb + 88)
+    out " resumed="
+    out fb_r64(tb + 96)
+    out " dedup="
+    out fb_r64(tb + 104)
+    out " torn="
+    out fb_r64(tb + 112)
+    out "\n"
+
+    out "Offload sp_off="
+    out fb_r64(sb + 80)
+    out " sp_rel="
+    out fb_r64(sb + 88)
+    out " sp_ver="
+    out fb_r64(sb + 104)
+    out " fp_hits="
+    out fb_r64(sb + 96)
+    out " wc_off="
+    out fb_r32(wb + 124)
+    out " wc_rel="
+    out fb_r64(wb + 128)
+    out "\n"
+
+    out "Persist seq="
+    out fb_r64(ab + 8)
+    out " loads="
+    out fb_r64(ab + 16)
+    out " saves="
+    out fb_r64(ab + 24)
+    out " last_good="
+    out fb_r64(ab + 32)
+    out " pending="
+    out fb_r32(ab + 40)
+    out " Heal rb="
+    out fb_r64(ab + 56)
+    out " bl="
+    out fb_r32(ab + 44)
+    out " Rebind="
+    out fb_r64(ab + 80)
+    out " fp="
+    out fb_r64(ab + 72)
+    out "\n"
+        um = fa_ui_meta()
+    fab = fa_app_base()
+    rm = vg_replay_meta()
+    out "FateUI seq="
+    out fb_r64(um + 0)
+    out " freezes="
+    out fb_r64(um + 8)
+    out " thaws="
+    out fb_r64(um + 16)
+    out " mask="
+    out fb_r32(fab + 8)
+    out " focus="
+    out fb_r32(fab + 12)
+    out " lgen="
+    out fb_r64(um + 32)
+    out "
+VoyagerReplay runs="
+    out fb_r64(rm + 0)
+    out " wins="
+    out fb_r64(rm + 8)
+    out " cls="
+    out fb_r64(rm + 16)
+    out " anom="
+    out fb_r64(rm + 24)
+    out "
+"
+    -> 0
+}
+
+
+# ======================================================================
+# Phase C2: Fate-2 Workspace Freeze / Thaw Across Hard Power-Off
+# Uses 0x2F0FD80..0x2F0FDFF (free tail inside Fate-2 window 0x2F0FC00..0x2F0FFFF)
+# and A/B double-buffered VFS snapshots /var/fate/ui_a.bin, /var/fate/ui_b.bin.
+# ======================================================================
+fn fa_ui_meta -> 0x2F0FD80
+
+fn fa_ui_focus_set tag {
+    fa_init()
+    ab = fa_app_base()
+    um = fa_ui_meta()
+    fb_w32(ab + 12, tag)
+    fb_w32(um + 28, tag)
+    fb_w64(um + 32, fb_r64(um + 32) + 1)
+    out "[FateUI] focus="
+    out tag
+    out " mask="
+    out fb_r32(ab + 8)
+    out " lgen="
+    out fb_r64(um + 32)
+    out "\n"
+    -> 1
+}
+
+fn fa_freeze {
+    fa_init()
+    tw_ensure_dir()
+    ab = fa_app_base()
+    f2 = fa_opt_base()
+    um = fa_ui_meta()
+
+    seq = fb_r64(um + 0) + 1
+    fb_w64(um + 0, seq)
+    fb_w64(um + 8, fb_r64(um + 8) + 1)
+    fb_w32(um + 24, fb_r32(ab + 8))
+    when fb_r32(ab + 12) == 0 { fb_w32(ab + 12, 4) }
+    fb_w32(um + 28, fb_r32(ab + 12))
+    fb_w64(um + 32, fb_r64(um + 32) + 1)
+
+    tw_zero_buf(tw_io_buf, 1024)
+    poke32(tw_io_buf + 0, 0x46554932)
+    poke32(tw_io_buf + 4, 1)
+    poke64(tw_io_buf + 8, seq)
+    poke32(tw_io_buf + 16, fb_r32(ab + 8))
+    poke32(tw_io_buf + 20, fb_r32(ab + 12))
+    poke64(tw_io_buf + 24, fb_r64(um + 32))
+
+    # Verbatim 512-byte snapshot of 0x2F0FC00..0x2F0FDFF into +64..+575
+    i = 0
+    loop {
+        when i >= 64 { break }
+        poke64(tw_io_buf + 64 + i * 8, fb_r64(ab + i * 8))
+        i = i + 1
+    }
+
+    cs = tw_adler32(tw_io_buf, 1020)
+    poke32(tw_io_buf + 1020, cs)
+
+    when seq % 2 == 0 {
+        vfs_put("/var/fate/ui_a.bin", tw_io_buf, 1024)
+        when platform.probe() == 3 { syscall.hw(28, "/var/fate/ui_a.bin", 438) }
+    } otherwise {
+        vfs_put("/var/fate/ui_b.bin", tw_io_buf, 1024)
+        when platform.probe() == 3 { syscall.hw(28, "/var/fate/ui_b.bin", 438) }
+    }
+
+    fa_sync_cert()
+    out "[FateUI] frozen ui_seq="
+    out seq
+    out " mask="
+    out fb_r32(ab + 8)
+    out " focus="
+    out fb_r32(ab + 12)
+    out " frame="
+    out fb_r32(f2 + 32)
+    out " batch="
+    out fb_r32(f2 + 36)
+    out " cache="
+    out fb_r32(f2 + 40)
+    out " lgen="
+    out fb_r64(um + 32)
+    out "\n"
+    -> seq
+}
+
+fn fa_ui_validate buf {
+    ? peek32(buf + 0) != 0x46554932 -> 0
+    ? peek32(buf + 1020) != tw_adler32(buf, 1020) -> 0
+    -> 1
+}
+
+fn fa_thaw {
+    fa_init()
+    tw_ensure_dir()
+    tw_zero_buf(tw_buf_a, 1024)
+    tw_zero_buf(tw_buf_b, 1024)
+    na = vfs_get("/var/fate/ui_a.bin", tw_buf_a, 1024)
+    nb = vfs_get("/var/fate/ui_b.bin", tw_buf_b, 1024)
+    oka = 0
+    okb = 0
+    when na == 1024 { oka = fa_ui_validate(tw_buf_a) }
+    when nb == 1024 { okb = fa_ui_validate(tw_buf_b) }
+    ? oka == 0 && okb == 0 -> 0
+
+    best = tw_buf_a
+    when oka == 0 {
+        best = tw_buf_b
+    } otherwise {
+        when okb == 1 && peek64(tw_buf_b + 8) > peek64(tw_buf_a + 8) {
+            best = tw_buf_b
+        }
+    }
+
+    ab = fa_app_base()
+    f2 = fa_opt_base()
+    um = fa_ui_meta()
+    prev_thaws = fb_r64(um + 16)
+
+    # Restore 512-byte Fate-2 workspace state from +64..+575
+    i = 0
+    loop {
+        when i >= 64 { break }
+        fb_w64(ab + i * 8, peek64(best + 64 + i * 8))
+        i = i + 1
+    }
+    # Preserve/advance thaw counter and recompute bound_cnt cleanly
+    fb_w32(ab + 20, fa_pop6(fb_r32(ab + 8)))
+    fb_w64(um + 16, prev_thaws + 1)
+    fa_sync_cert()
+
+    out "[FateUI] thawed ui_seq="
+    out fb_r64(um + 0)
+    out " mask="
+    out fb_r32(ab + 8)
+    out " focus="
+    out fb_r32(ab + 12)
+    out " frame="
+    out fb_r32(f2 + 32)
+    out " batch="
+    out fb_r32(f2 + 36)
+    out " cache="
+    out fb_r32(f2 + 40)
+    out " lgen="
+    out fb_r64(um + 32)
+    out " thaws="
+    out fb_r64(um + 16)
+    out "\n"
+    -> 1
+}
+
+# ======================================================================
+# Phase C3: Offline Voyager WAL Replay Optimization
+# Metadata at 0x2F0C100..0x2F0C13F (free inside Voyager window 0x2F0C000..0x2F0DFFF).
+# ======================================================================
+fn vg_replay_meta -> 0x2F0C100
+
+fn vg_offline_replay {
+    vg_ensure_init()
+    fa_alg_ensure_init()
+    tw_init()
+    fadp_init()
+
+    rm = vg_replay_meta()
+    vb = vg_base()
+    inc = vg_incumbent()
+    alg = fa_alg_base()
+    tb = tw_base()
+
+    before_sc = fb_r64(vb + 56)
+    deff = fb_r32(sp_desc(0) + 80)
+    when deff < 1000 { deff = 1000 }
+
+    # 1. Read persisted/live latency ring & classify via val/eq_lib.wave
+    rcnt = fb_r64(alg + 88)
+    seq_cls = 0
+    anom = 0
+    when rcnt >= 3 { seq_cls = eq_classify_seq(fa_alg_ring(), rcnt) }
+    when rcnt >= 2 { anom = eq_variance_anomaly(fa_alg_ring(), rcnt, 250000) }
+
+    # 2. Target profile from Space + WAL step density + EqLib stability
+    d0 = sp_desc(0)
+    t0 = fb_r32(d0 + 88)
+    t1 = fb_r32(d0 + 92)
+    t2 = fb_r32(d0 + 96)
+    t3 = fb_r32(d0 + 100)
+    wal_steps = fb_r64(tb + 32)
+    # Bias toward stability (BaseForce) when anomaly is elevated, or throughput when calm
+    when anom >= 500 {
+        t3 = m_clamp(t3 + 80, 100, 700)
+    } otherwise {
+        when wal_steps > 0 { t2 = m_clamp(t2 + 40, 100, 700) }
+    }
+
+    t_bk = m_clamp(4 + (deff - 1000) / 55 + wal_steps / 8, 1, 64)
+    t_pk = m_clamp(2 + (deff - 1000) / 95, 1, 32)
+    t_sk = m_clamp(46 - (deff - 1000) / 60, 8, 200)
+    t_qk = m_clamp(4 + (deff - 1000) / 48, 1, 64)
+
+    # 3. Evaluate 4 bounded deterministic replay candidates via P-DoubleBuf + Gate 0 blacklist
+    wins = 0
+    k = 0
+    loop {
+        when k >= 4 { break }
+        lr = 350 + k * 200
+        nw0 = m_grad_step(fb_r32(inc + 0), t0 - fb_r32(inc + 0), lr, 100, 700)
+        nw1 = m_grad_step(fb_r32(inc + 4), t1 - fb_r32(inc + 4), lr, 100, 700)
+        nw2 = m_grad_step(fb_r32(inc + 8), t2 - fb_r32(inc + 8), lr, 100, 700)
+        nw3 = m_grad_step(fb_r32(inc + 12), t3 - fb_r32(inc + 12), lr, 100, 700)
+        m_simplex4(nw0, nw1, nw2, nw3, vg_candidate())
+        cbk = m_grad_step(fb_r32(inc + 16), t_bk - fb_r32(inc + 16), lr, 1, 64)
+        cpk = m_grad_step(fb_r32(inc + 20), t_pk - fb_r32(inc + 20), lr, 1, 32)
+        csk = m_grad_step(fb_r32(inc + 24), t_sk - fb_r32(inc + 24), lr, 8, 200)
+        cqk = m_grad_step(fb_r32(inc + 28), t_qk - fb_r32(inc + 28), lr, 1, 64)
+        vg_stage_k(cbk, cpk, csk, cqk)
+        when vg_try_staged(deff, 0) != 0 { wins = wins + 1 }
+        k = k + 1
+    }
+
+    after_sc = fb_r64(vb + 56)
+    fb_w64(rm + 0, fb_r64(rm + 0) + 1)
+    when wins > 0 {
+        fb_w64(rm + 8, fb_r64(rm + 8) + wins)
+        fadp_save()
+    }
+    fb_w64(rm + 16, seq_cls)
+    fb_w64(rm + 24, anom)
+    vg_sync_cert()
+
+    out "[VoyagerReplay] runs="
+    out fb_r64(rm + 0)
+    out " wins="
+    out fb_r64(rm + 8)
+    out " cls="
+    out seq_cls
+    out " anom="
+    out anom
+    out " score="
+    out before_sc
+    out " -> "
+    out after_sc
+    out "\n"
+    -> wins
+}
