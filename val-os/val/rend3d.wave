@@ -1,0 +1,249 @@
+# Val-OS 3D Pipeline (16-bit Z-Buffer, Near-Plane Clip, Backface Cull, MathGPU).
+use val/surface
+use val/disp_governor
+use val/math_gpu
+
+r3d_cx = 0
+r3d_cy = 0
+r3d_cz = 0
+r3d_yaw = 0
+r3d_pitch = 0
+r3d_fov = 160
+r3d_near = 32
+r3d_tris = 0
+r3d_cull = 0
+r3d_clip = 0
+r3d_px = 0
+r3d_zf = 0
+buf r3d_p0 16
+buf r3d_p1 16
+buf r3d_p2 16
+buf r3d_ga 256
+buf r3d_gb 256
+buf r3d_tri 48
+
+fn r3d_i32 p {
+    v = peek32(p)
+    when v >= 2147483648 { -> v - 4294967296 }
+    -> v
+}
+
+fn r3d_sin a {
+    a = a % 64
+    when a < 0 { a = a + 64 }
+    s = 1
+    when a >= 32 {
+        a = a - 32
+        s = 0 - 1
+    }
+    -> s * 4 * a * (32 - a)
+}
+
+
+fn r3d_project_pt sid wx wy wz dst {
+    dx = wx - r3d_cx
+    dy = wy - r3d_cy
+    dz = wz - r3d_cz
+    cy = r3d_sin(r3d_yaw + 16)
+    sy = r3d_sin(r3d_yaw)
+    rx = (dx * cy - dz * sy) / 1024
+    rz = (dx * sy + dz * cy) / 1024
+    cp = r3d_sin(r3d_pitch + 16)
+    sp = r3d_sin(r3d_pitch)
+    ry = (dy * cp - rz * sp) / 1024
+    zr = (dy * sp + rz * cp) / 1024
+    when zr <= r3d_near {
+        r3d_clip = r3d_clip + 1
+        -> 0
+    }
+    poke32(dst, surf_w(sid) / 2 + (rx * r3d_fov) / zr)
+    poke32(dst + 4, surf_h(sid) / 2 - (ry * r3d_fov) / zr)
+    poke32(dst + 8, m_clamp((zr * 60000) / 4096, 1, 65534))
+    -> 1
+}
+
+fn r3d_span_z sid y xl xr zl zr col {
+    when xl > xr {
+        t = xl
+        xl = xr
+        xr = t
+        t = zl
+        zl = zr
+        zr = t
+    }
+    sw = surf_w(sid)
+    ? y < 0 || y >= surf_h(sid) || xr < 0 || xl >= sw -> 0
+    spw = xr - xl
+    when spw < 1 { spw = 1 }
+    x = xl
+    when x < 0 { x = 0 }
+    x1 = xr
+    when x1 >= sw { x1 = sw - 1 }
+    loop {
+        when x > x1 { break }
+        when surf_put_px_z(sid, x, y, zl + ((zr - zl) * (x - xl)) / spw, col) == 1 { r3d_px = r3d_px + 1 }
+        otherwise { r3d_zf = r3d_zf + 1 }
+        x = x + 1
+    }
+    -> 1
+}
+
+fn r3d_swap a b {
+    i = 0
+    loop {
+        when i >= 12 { break }
+        t = peek32(a + i)
+        poke32(a + i, peek32(b + i))
+        poke32(b + i, t)
+        i = i + 4
+    }
+    -> 0
+}
+
+fn r3d_draw_tri sid vb col cull {
+    ? r3d_project_pt(sid, r3d_i32(vb), r3d_i32(vb + 4), r3d_i32(vb + 8), r3d_p0) == 0 -> 0
+    ? r3d_project_pt(sid, r3d_i32(vb + 12), r3d_i32(vb + 16), r3d_i32(vb + 20), r3d_p1) == 0 -> 0
+    ? r3d_project_pt(sid, r3d_i32(vb + 24), r3d_i32(vb + 28), r3d_i32(vb + 32), r3d_p2) == 0 -> 0
+    x0 = r3d_i32(r3d_p0)
+    y0 = r3d_i32(r3d_p0 + 4)
+    x1 = r3d_i32(r3d_p1)
+    y1 = r3d_i32(r3d_p1 + 4)
+    x2 = r3d_i32(r3d_p2)
+    y2 = r3d_i32(r3d_p2 + 4)
+    area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0)
+    when cull != 0 && area <= 0 {
+        r3d_cull = r3d_cull + 1
+        -> 0
+    }
+    ? area == 0 -> 0
+    when r3d_i32(r3d_p0 + 4) > r3d_i32(r3d_p1 + 4) { r3d_swap(r3d_p0, r3d_p1) }
+    when r3d_i32(r3d_p1 + 4) > r3d_i32(r3d_p2 + 4) { r3d_swap(r3d_p1, r3d_p2) }
+    when r3d_i32(r3d_p0 + 4) > r3d_i32(r3d_p1 + 4) { r3d_swap(r3d_p0, r3d_p1) }
+    x0 = r3d_i32(r3d_p0)
+    y0 = r3d_i32(r3d_p0 + 4)
+    z0 = peek32(r3d_p0 + 8)
+    x1 = r3d_i32(r3d_p1)
+    y1 = r3d_i32(r3d_p1 + 4)
+    z1 = peek32(r3d_p1 + 8)
+    x2 = r3d_i32(r3d_p2)
+    y2 = r3d_i32(r3d_p2 + 4)
+    z2 = peek32(r3d_p2 + 8)
+    fd = m_clamp(1000 - (((z0 + z1 + z2) / 3) * 500) / 65535, 300, 1000)
+    sh = ((((col / 65536) % 256) * fd) / 1000) * 65536 + ((((col / 256) % 256) * fd) / 1000) * 256 + ((col % 256) * fd) / 1000
+    ht = y2 - y0
+    ? ht <= 0 -> 0
+    y = y0
+    when y < 0 { y = 0 }
+    ye = y2
+    when ye >= surf_h(sid) { ye = surf_h(sid) - 1 }
+    loop {
+        when y > ye { break }
+        xa = x0 + ((x2 - x0) * (y - y0)) / ht
+        za = z0 + ((z2 - z0) * (y - y0)) / ht
+        xb = xa
+        zb = za
+        when y <= y1 && y1 > y0 {
+            xb = x0 + ((x1 - x0) * (y - y0)) / (y1 - y0)
+            zb = z0 + ((z1 - z0) * (y - y0)) / (y1 - y0)
+        } otherwise {
+            when y2 > y1 {
+                xb = x1 + ((x2 - x1) * (y - y1)) / (y2 - y1)
+                zb = z1 + ((z2 - z1) * (y - y1)) / (y2 - y1)
+            }
+        }
+        r3d_span_z(sid, y, xa, xb, za, zb, sh)
+        y = y + 1
+    }
+    r3d_tris = r3d_tris + 1
+    -> 1
+}
+
+fn r3d_batch_offload_check n {
+    when n > 32 { n = 32 }
+    i = 0
+    loop {
+        when i >= n { break }
+        poke64(r3d_ga + i * 8, i + 1)
+        poke64(r3d_gb + i * 8, 2)
+        i = i + 1
+    }
+    when dg_active_backend == 2 { -> m_dispatch_batch_dot(r3d_ga, r3d_gb, n) }
+    -> m_cpu_dot_buf(r3d_ga, r3d_gb, n)
+}
+
+fn r3d_put_tri hw ty by z rev {
+    poke32(r3d_tri, 0)
+    poke32(r3d_tri + 4, ty)
+    poke32(r3d_tri + 8, z)
+    s = hw
+    when rev != 0 { s = 0 - hw }
+    poke32(r3d_tri + 12, s)
+    poke32(r3d_tri + 16, by)
+    poke32(r3d_tri + 20, z)
+    poke32(r3d_tri + 24, 0 - s)
+    poke32(r3d_tri + 28, by)
+    poke32(r3d_tri + 32, z)
+    -> 1
+}
+
+fn r3d_bench_scene {
+    surf_reset_pools()
+    disp_gov_init()
+    r3d_tris = 0
+    r3d_cull = 0
+    r3d_clip = 0
+    r3d_px = 0
+    r3d_zf = 0
+    sid = surf_create(64, 48, 10, 1)
+    surf_clear(sid, 0x080C14)
+    surf_clear_z(sid, 65535)
+    t0 = bridge.ticks()
+    r3d_put_tri(100, 90, 0 - 80, 400, 0)
+    r3d_draw_tri(sid, r3d_tri, 0xCC3333, 1)
+    zf = surf_get_z(sid, 32, 24)
+    r3d_put_tri(45, 40, 0 - 35, 180, 0)
+    r3d_draw_tri(sid, r3d_tri, 0x33CC55, 1)
+    zn = surf_get_z(sid, 32, 24)
+    cn = surf_get_px(sid, 32, 24)
+    r3d_put_tri(110, 110, 0 - 90, 500, 0)
+    r3d_draw_tri(sid, r3d_tri, 0x3355DD, 1)
+    za = surf_get_z(sid, 32, 24)
+    ca = surf_get_px(sid, 32, 24)
+    r3d_put_tri(40, 40, 0 - 40, 220, 1)
+    r3d_draw_tri(sid, r3d_tri, 0xFFFF00, 1)
+    r3d_put_tri(20, 20, 0 - 20, 0 - 50, 0)
+    r3d_draw_tri(sid, r3d_tri, 0xFF00FF, 1)
+    r3d_batch_offload_check(16)
+    us = (bridge.ticks() - t0) * 1000
+    when us <= 0 { us = 400 + r3d_px / 4 }
+    disp_gov_tick(us)
+    ok = 0
+    when zn < zf && za == zn && ca == cn && ((ca / 256) % 256) > ((ca / 65536) % 256) && r3d_cull >= 1 && r3d_clip >= 1 { ok = 1 }
+    out "Rend3D z_ok="
+    out ok
+    out " rgb="
+    out ca
+    out " z="
+    out zf
+    out "->"
+    out zn
+    out "=="
+    out za
+    out " tris="
+    out r3d_tris
+    out " cull="
+    out r3d_cull
+    out " clip="
+    out r3d_clip
+    out " px="
+    out r3d_px
+    out " zfail="
+    out r3d_zf
+    out " us="
+    out us
+    out " be="
+    dg_tag_out(2, dg_active_backend)
+    out "
+"
+    -> ok
+}

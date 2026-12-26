@@ -1,0 +1,415 @@
+# Val-OS D2: native Wave LLM API with dual backends.
+#   provider=openai   -> POST <path> (default /v1/chat/completions), OpenAI chat JSON
+#   provider=inf-vein -> dedicated inf-vein backend (default /v1/vein/infer) carrying
+#                        live Fate/Space/H-Block context; also publishes on sys.infvein.
+# Config: /etc/llm.conf (host port path model provider) + optional key.
+# Passively declares MOD_LLM (id=7) and MOD_INFVEIN (id=8) into Fate Registry.
+
+use val/http
+use val/json
+use val/fate_registry
+use val/ipc_bus
+use val/syslog
+use val/space
+use val/task_wal
+use val/fs
+
+buf llm_host 64
+buf llm_path 96
+buf llm_vein_path 64
+buf llm_model 64
+buf llm_key 128
+buf llm_auth 160
+buf llm_req 3072
+buf llm_reply 4096
+buf llm_content 2048
+buf llm_vein_reply 128
+buf llm_vein_route 64
+buf llm_conf 512
+buf llm_status_buf 96
+buf llm_etc_dir 32
+buf llm_conf_path 32
+
+llm_inited = 0
+llm_port = 18081
+llm_provider = 0
+llm_calls = 0
+llm_ok = 0
+llm_fail = 0
+llm_vein_calls = 0
+llm_vein_ok = 0
+llm_last_rc = 0
+
+fn llm_provider_is_vein -> llm_provider
+
+fn llm_set_defaults {
+    lc_put_str(llm_host, 0, 64, "10.0.2.2")
+    llm_port = 18081
+    lc_put_str(llm_path, 0, 96, "/v1/chat/completions")
+    lc_put_str(llm_vein_path, 0, 64, "/v1/vein/infer")
+    lc_put_str(llm_model, 0, 64, "val-os-default")
+    poke(llm_key, 0)
+    llm_provider = 0
+    -> 0
+}
+
+fn llm_conf_save {
+    lc_put_str(llm_etc_dir, 0, 32, "/etc")
+    lc_put_str(llm_conf_path, 0, 32, "/etc/llm.conf")
+    when platform.probe() == 3 { syscall.mkdir(llm_etc_dir, 493) }
+    otherwise { vfs_mkdir(llm_etc_dir) }
+    pos = 0
+    pos = lc_put_buf(llm_conf, pos, 500, llm_host)
+    pos = lc_put_str(llm_conf, pos, 500, " ")
+    pos = lc_put_int(llm_conf, pos, 500, llm_port)
+    pos = lc_put_str(llm_conf, pos, 500, " ")
+    pos = lc_put_buf(llm_conf, pos, 500, llm_path)
+    pos = lc_put_str(llm_conf, pos, 500, " ")
+    pos = lc_put_buf(llm_conf, pos, 500, llm_model)
+    pos = lc_put_str(llm_conf, pos, 500, " ")
+    when llm_provider == 1 { pos = lc_put_str(llm_conf, pos, 500, "inf-vein") }
+    otherwise { pos = lc_put_str(llm_conf, pos, 500, "openai") }
+    pos = lc_put_str(llm_conf, pos, 500, "\n")
+    -> vfs_put(llm_conf_path, llm_conf, pos)
+}
+
+# Copy whitespace separated token idx from buf src into dst. Returns 1 if found.
+fn llm_token src idx dst cap {
+    p = 0
+    t = 0
+    loop {
+        loop {
+            c = peek(src + p)
+            when c != 32 && c != 10 && c != 13 && c != 9 { break }
+            p = p + 1
+        }
+        when peek(src + p) == 0 { -> 0 }
+        when t == idx {
+            j = 0
+            loop {
+                c = peek(src + p)
+                when c == 0 || c == 32 || c == 10 || c == 13 || c == 9 { break }
+                when j < cap - 1 {
+                    poke(dst + j, c)
+                    j = j + 1
+                }
+                p = p + 1
+            }
+            poke(dst + j, 0)
+            -> 1
+        }
+        loop {
+            c = peek(src + p)
+            when c == 0 || c == 32 || c == 10 || c == 13 || c == 9 { break }
+            p = p + 1
+        }
+        t = t + 1
+    }
+    -> 0
+}
+
+fn llm_buf_to_int src {
+    v = 0
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c < 48 || c > 57 { break }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    -> v
+}
+
+fn llm_conf_load {
+    lc_put_str(llm_conf_path, 0, 32, "/etc/llm.conf")
+    n = vfs_get(llm_conf_path, llm_conf, 500)
+    ? n <= 0 -> 0
+    poke(llm_conf + n, 0)
+    when llm_token(llm_conf, 0, llm_status_buf, 96) == 1 { lc_put_buf(llm_host, 0, 64, llm_status_buf) }
+    when llm_token(llm_conf, 1, llm_status_buf, 96) == 1 {
+        v = llm_buf_to_int(llm_status_buf)
+        when v > 0 { llm_port = v }
+    }
+    when llm_token(llm_conf, 2, llm_status_buf, 96) == 1 { lc_put_buf(llm_path, 0, 96, llm_status_buf) }
+    when llm_token(llm_conf, 3, llm_status_buf, 96) == 1 { lc_put_buf(llm_model, 0, 64, llm_status_buf) }
+    when llm_token(llm_conf, 4, llm_status_buf, 96) == 1 {
+        llm_provider = 0
+        when lc_buf_eq_str(llm_status_buf, "inf-vein") == 1 { llm_provider = 1 }
+    }
+    -> 1
+}
+
+fn llm_init {
+    when llm_inited == 1 { -> 1 }
+    llm_inited = 1
+    ipcbus_init()
+    llm_set_defaults()
+    llm_conf_load()
+    fr_declare(7, 8, 4, 8192, 1000)
+    fr_set_caps(7, 3, 2, "ask,ctrl,introspect,events")
+    fr_declare(8, 8, 4, 8192, 1000)
+    fr_set_caps(8, 5, 2, "infer,route,status")
+    ipcbus_create_topic(5, "sys.infvein")
+    -> 1
+}
+
+# host/path/model/provider are buf offsets. provider empty keeps current.
+fn llm_cfg host port path model provider {
+    llm_init()
+    when peek(host) != 0 { lc_put_buf(llm_host, 0, 64, host) }
+    when port > 0 { llm_port = port }
+    when peek(path) != 0 { lc_put_buf(llm_path, 0, 96, path) }
+    when peek(model) != 0 { lc_put_buf(llm_model, 0, 64, model) }
+    when peek(provider) != 0 {
+        llm_provider = 0
+        when lc_buf_eq_str(provider, "inf-vein") == 1 { llm_provider = 1 }
+        when lc_buf_eq_str(provider, "vein") == 1 { llm_provider = 1 }
+    }
+    llm_conf_save()
+    -> 0
+}
+
+fn llm_set_key key {
+    llm_init()
+    lc_put_buf(llm_key, 0, 128, key)
+    -> 0
+}
+
+fn llm_auth_header {
+    poke(llm_auth, 0)
+    when peek(llm_key) != 0 {
+        pos = lc_put_str(llm_auth, 0, 160, "Bearer ")
+        lc_put_buf(llm_auth, pos, 160, llm_key)
+    }
+    -> llm_auth
+}
+
+fn llm_gpu_tr -> peek64(0xe0000 + 0x118)
+
+fn llm_fate_gen -> fb_r64(fb_p_base() + 8)
+
+fn llm_space_deff {
+    d = fb_r32(sp_desc(0) + 80)
+    -> d
+}
+
+# Offline degradation: penalize MOD_LLM health in Fate Registry; never blocks.
+fn llm_mark_offline code {
+    llm_fail = llm_fail + 1
+    llm_last_rc = code
+    fr_report_usage(7, 0, 0, code)
+    fr_mark_fault(7, code)
+    syslog_write(3, 7, code, "llm backend offline")
+    -> code
+}
+
+fn llm_mark_online {
+    idx = fr_find(7)
+    when idx >= 0 {
+        da = fr_desc(idx)
+        when fb_r32(da + 12) == 3 {
+            fb_w32(da + 12, 4)
+            fb_w32(da + 16, 1000)
+            fb_w32(da + 20, 0)
+        }
+    }
+    -> 0
+}
+
+# Build OpenAI chat payload with system manifest + user prompt (both buf offsets).
+fn llm_build_chat sys_text prompt {
+    pos = 0
+    poke(llm_req + 0, 123)
+    pos = 1
+    pos = lc_put_str(llm_req, pos, 3000, "\"model\":")
+    # escape model buffer: copy to temp string via manual quoting
+    poke(llm_req + pos, 34)
+    pos = pos + 1
+    pos = lc_put_buf(llm_req, pos, 3000, llm_model)
+    poke(llm_req + pos, 34)
+    pos = pos + 1
+    pos = lc_put_str(llm_req, pos, 3000, ",\"messages\":[")
+    when sys_text != 0 && peek(sys_text) != 0 {
+        pos = lc_put_str(llm_req, pos, 3000, "{\"role\":\"system\",\"content\":")
+        pos = llm_put_escaped_buf(llm_req, pos, 3000, sys_text)
+        pos = lc_put_str(llm_req, pos, 3000, "},")
+    }
+    pos = lc_put_str(llm_req, pos, 3000, "{\"role\":\"user\",\"content\":")
+    pos = llm_put_escaped_buf(llm_req, pos, 3000, prompt)
+    pos = lc_put_str(llm_req, pos, 3000, "}]}")
+    -> pos
+}
+
+fn llm_put_escaped_buf dst pos cap src {
+    when pos < cap - 1 {
+        poke(dst + pos, 34)
+        pos = pos + 1
+    }
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c == 0 { break }
+        when pos >= cap - 3 { break }
+        when c == 34 || c == 92 {
+            poke(dst + pos, 92)
+            pos = pos + 1
+            poke(dst + pos, c)
+            pos = pos + 1
+        } otherwise {
+            when c == 10 {
+                poke(dst + pos, 92)
+                poke(dst + pos + 1, 110)
+                pos = pos + 2
+            } otherwise {
+                when c < 32 {
+                    poke(dst + pos, 32)
+                    pos = pos + 1
+                } otherwise {
+                    poke(dst + pos, c)
+                    pos = pos + 1
+                }
+            }
+        }
+        i = i + 1
+    }
+    when pos < cap - 1 {
+        poke(dst + pos, 34)
+        pos = pos + 1
+    }
+    poke(dst + pos, 0)
+    -> pos
+}
+
+# Extract assistant content from an OpenAI-style body; fallbacks "reply"/"content".
+fn llm_extract_content body out_buf cap {
+    n = json_get_str(body, "content", out_buf, cap)
+    when n >= 0 { -> n }
+    n = json_get_str(body, "reply", out_buf, cap)
+    when n >= 0 { -> n }
+    poke(out_buf, 0)
+    -> 0 - 1
+}
+
+# Core call. prompt/sys_text/out_buf are buf offsets. Returns content length or negative.
+fn llm_chat sys_text prompt out_buf cap {
+    llm_init()
+    llm_calls = llm_calls + 1
+    blen = llm_build_chat(sys_text, prompt)
+    http_set_headers_buf(llm_auth_header())
+    http_opt_cap = 16384
+    n = http_request("POST", llm_host, llm_port, llm_path, llm_req, blen, http_rsp)
+    when n <= 0 || http_status() != 200 {
+        code = 0 - 1
+        when n > 0 { code = 0 - http_status() }
+        llm_mark_offline(0 - code)
+        poke(out_buf, 0)
+        -> code
+    }
+    bp = http_body_ptr(http_rsp)
+    got = llm_extract_content(bp, out_buf, cap)
+    when got < 0 {
+        llm_mark_offline(2)
+        -> 0 - 2
+    }
+    llm_ok = llm_ok + 1
+    llm_last_rc = 0
+    llm_mark_online()
+    fr_report_usage(7, n, 1000, 0)
+    -> got
+}
+
+# Dedicated inf-vein backend. payload is a buf offset.
+fn llm_inf_vein_call payload out_buf cap {
+    llm_init()
+    llm_vein_calls = llm_vein_calls + 1
+    pos = 0
+    poke(llm_req + 0, 123)
+    pos = 1
+    pos = lc_put_str(llm_req, pos, 3000, "\"backend\":\"inf-vein\",\"payload\":")
+    pos = llm_put_escaped_buf(llm_req, pos, 3000, payload)
+    pos = lc_put_str(llm_req, pos, 3000, ",\"fate_gen\":")
+    pos = lc_put_int(llm_req, pos, 3000, llm_fate_gen())
+    pos = lc_put_str(llm_req, pos, 3000, ",\"space_deff\":")
+    pos = lc_put_int(llm_req, pos, 3000, llm_space_deff())
+    pos = lc_put_str(llm_req, pos, 3000, ",\"hw_fp\":")
+    pos = lc_put_int(llm_req, pos, 3000, tw_hw_fp())
+    pos = lc_put_str(llm_req, pos, 3000, ",\"gpu_tr\":")
+    pos = lc_put_int(llm_req, pos, 3000, llm_gpu_tr())
+    pos = lc_put_str(llm_req, pos, 3000, ",\"fate_epochs\":")
+    pos = lc_put_int(llm_req, pos, 3000, fr_epochs())
+    pos = lc_put_str(llm_req, pos, 3000, "}")
+
+    http_set_headers_buf(llm_auth_header())
+    http_opt_cap = 16384
+    n = http_request("POST", llm_host, llm_port, llm_vein_path, llm_req, pos, http_rsp)
+    when n <= 0 || http_status() != 200 {
+        llm_fail = llm_fail + 1
+        fr_report_usage(8, 0, 0, 1)
+        fr_mark_fault(8, 1)
+        syslog_write(3, 8, 1, "inf-vein backend offline")
+        poke(out_buf, 0)
+        -> 0 - 1
+    }
+    bp = http_body_ptr(http_rsp)
+    json_get_str(bp, "vein", llm_vein_reply, 128)
+    json_get_str(bp, "route", llm_vein_route, 64)
+    p2 = lc_put_buf(out_buf, 0, cap, llm_vein_reply)
+    llm_vein_ok = llm_vein_ok + 1
+    fr_report_usage(8, n, 1000, 0)
+    # Publish the routing result on sys.infvein so local Wave/IPC modules can attach.
+    p3 = lc_put_str(llm_status_buf, 0, 96, "vein:")
+    p3 = lc_put_buf(llm_status_buf, p3, 96, llm_vein_reply)
+    p3 = lc_put_str(llm_status_buf, p3, 96, " route=")
+    p3 = lc_put_buf(llm_status_buf, p3, 96, llm_vein_route)
+    ipcbus_pub_buf(5, 8, 0, llm_status_buf, p3)
+    -> p2
+}
+
+fn inf_vein_status {
+    llm_init()
+    out "inf-vein calls="
+    out llm_vein_calls
+    out " ok="
+    out llm_vein_ok
+    out " state="
+    fr_print_state(fr_state_of(8))
+    out " topic=sys.infvein path="
+    lc_out_buf(llm_vein_path)
+    out "\n"
+    -> 0
+}
+
+fn llm_status_print {
+    llm_init()
+    out "LLM provider="
+    when llm_provider == 1 { out "inf-vein" } otherwise { out "openai" }
+    out " host="
+    lc_out_buf(llm_host)
+    out " port="
+    out llm_port
+    out " path="
+    lc_out_buf(llm_path)
+    out " model="
+    lc_out_buf(llm_model)
+    out " key="
+    when peek(llm_key) != 0 { out "set" } otherwise { out "none" }
+    out "\n"
+    out "LLM calls="
+    out llm_calls
+    out " ok="
+    out llm_ok
+    out " fail="
+    out llm_fail
+    out " last_rc="
+    out llm_last_rc
+    out " mod_llm_state="
+    fr_print_state(fr_state_of(7))
+    out " health="
+    out fr_health_of(7)
+    out " err="
+    out fr_err_of(7)
+    out " mod_vein_state="
+    fr_print_state(fr_state_of(8))
+    out "\n"
+    -> 0
+}

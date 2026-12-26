@@ -17,6 +17,7 @@ use val/svc
 use val/dev
 use val/fs
 use val/task_wal
+use val/svc_mgr
 
 val_mode = 2
 val_batch = 1
@@ -227,7 +228,7 @@ fn val_set_mode n {
     val_adapt()
 }
 
-# ---- S2：生成核 + 发布 + 自测（Fate 侧计算，Tile 页承载） ----
+# ---- S2???? + ?? + ???Fate ????Tile ???? ----
 fn k_gen id force {
     fam = 0 - 1
     when id == 0 { fam = 2 }
@@ -344,7 +345,11 @@ fn val_boot {
     val_set_mode(val_mode)
     when peek64(888832 + 1024) != 0 { out "P3 ok\n" } otherwise { out "P3 bad\n" }
     tw_boot_reconcile()
+    svcmgr_boot_all()
+    llm_boot()
+    disp_gov_init()
     fg_boot_complete()
+    timer_tick_sync()
     fadp_capture_good_and_save()
     out "System ready\n"
 }
@@ -357,6 +362,10 @@ fn val_boot_quiet {
     val_set_mode(val_mode)
     when peek64(888832 + 1024) != 0 { out "P2 ok\n" } otherwise { out "P2 bad\n" }
     tw_boot_reconcile()
+    svcmgr_boot_all()
+    llm_boot()
+    disp_gov_init()
     fg_boot_complete()
+    timer_tick_sync()
     fadp_capture_good_and_save()
 }

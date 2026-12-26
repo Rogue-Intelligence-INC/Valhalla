@@ -1,0 +1,229 @@
+# Val-OS System Event Log Ring (64 entries x 64 B) + /var/log/val.log flush.
+# Passively declares MOD_SYSLOG (id=5, kind=5) into Fate Registry.
+
+use val/fate_registry
+use val/fs
+
+buf slog_ring 4096
+buf slog_file_buf 2048
+slog_seq = 0
+slog_count = 0
+slog_inited = 0
+
+fn syslog_entry idx -> slog_ring + (idx % 64) * 64
+
+fn syslog_init {
+    when slog_inited == 1 { -> 1 }
+    slog_inited = 1
+    fr_declare(5, 5, 17, 4096, 1000)
+    fr_set_caps(5, 2, 1, "write,flush,read")
+    syslog_write(1, 5, 100, "syslogd ready")
+    -> 1
+}
+
+fn syslog_write level src_mod code msg {
+    when slog_inited == 0 {
+        slog_inited = 1
+        fr_declare(5, 5, 17, 4096, 1000)
+    }
+    slog_seq = slog_seq + 1
+    ea = syslog_entry(slog_seq - 1)
+    poke32(ea + 0, slog_seq)
+    poke32(ea + 4, level)
+    poke32(ea + 8, src_mod)
+    poke32(ea + 12, code)
+    n = len(msg)
+    when n > 47 { n = 47 }
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(ea + 16 + i, msg[i])
+        i = i + 1
+    }
+    poke(ea + 16 + n, 0)
+    when slog_count < 64 { slog_count = slog_count + 1 }
+    fr_report_usage(5, 64, 5, 0)
+    -> slog_seq
+}
+
+fn slog_put_str dst pos cap s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        when pos >= cap - 1 { break }
+        poke(dst + pos, s[i])
+        pos = pos + 1
+        i = i + 1
+    }
+    -> pos
+}
+
+fn slog_put_buf dst pos cap src {
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c == 0 { break }
+        when pos >= cap - 1 { break }
+        poke(dst + pos, c)
+        pos = pos + 1
+        i = i + 1
+    }
+    -> pos
+}
+
+buf slog_num_tmp 24
+
+fn slog_put_int dst pos cap num {
+    when num == 0 {
+        when pos < cap - 1 {
+            poke(dst + pos, 48)
+            -> pos + 1
+        }
+        -> pos
+    }
+    when num < 0 {
+        when pos < cap - 1 {
+            poke(dst + pos, 45)
+            pos = pos + 1
+        }
+        num = 0 - num
+    }
+    n = 0
+    loop {
+        when num <= 0 { break }
+        poke(slog_num_tmp + n, 48 + (num % 10))
+        num = num / 10
+        n = n + 1
+        when n >= 20 { break }
+    }
+    loop {
+        when n <= 0 { break }
+        n = n - 1
+        when pos < cap - 1 {
+            poke(dst + pos, peek(slog_num_tmp + n))
+            pos = pos + 1
+        }
+    }
+    -> pos
+}
+
+# Buffer variant: msg is a buf offset (used by discovery events / audit).
+fn syslog_write_buf level src_mod code msg {
+    when slog_inited == 0 {
+        slog_inited = 1
+        fr_declare(5, 5, 17, 4096, 1000)
+    }
+    slog_seq = slog_seq + 1
+    ea = syslog_entry(slog_seq - 1)
+    poke32(ea + 0, slog_seq)
+    poke32(ea + 4, level)
+    poke32(ea + 8, src_mod)
+    poke32(ea + 12, code)
+    i = 0
+    loop {
+        when i >= 47 { break }
+        c = peek(msg + i)
+        when c == 0 { break }
+        poke(ea + 16 + i, c)
+        i = i + 1
+    }
+    poke(ea + 16 + i, 0)
+    when slog_count < 64 { slog_count = slog_count + 1 }
+    fr_report_usage(5, 64, 5, 0)
+    -> slog_seq
+}
+
+fn syslog_flush {
+    syslog_init()
+    when platform.probe() == 3 {
+        syscall.mkdir("/var", 493)
+        syscall.mkdir("/var/log", 493)
+        syscall.hw(28, "/var/log", 511)
+    } otherwise {
+        vfs_mkdir("/var")
+        vfs_mkdir("/var/log")
+    }
+
+    pos = 0
+    start = 0
+    when slog_seq > slog_count { start = slog_seq - slog_count }
+    i = 0
+    loop {
+        when i >= slog_count { break }
+        ea = syslog_entry(start + i)
+        seq = peek32(ea + 0)
+        lvl = peek32(ea + 4)
+        mod = peek32(ea + 8)
+        code = peek32(ea + 12)
+        pos = slog_put_str(slog_file_buf, pos, 2040, "[")
+        pos = slog_put_int(slog_file_buf, pos, 2040, seq)
+        pos = slog_put_str(slog_file_buf, pos, 2040, "] ")
+        when lvl == 1 { pos = slog_put_str(slog_file_buf, pos, 2040, "INFO ") }
+        otherwise {
+            when lvl == 2 { pos = slog_put_str(slog_file_buf, pos, 2040, "WARN ") }
+            otherwise { pos = slog_put_str(slog_file_buf, pos, 2040, "ERR  ") }
+        }
+        pos = slog_put_str(slog_file_buf, pos, 2040, "mod=")
+        pos = slog_put_int(slog_file_buf, pos, 2040, mod)
+        pos = slog_put_str(slog_file_buf, pos, 2040, " code=")
+        pos = slog_put_int(slog_file_buf, pos, 2040, code)
+        pos = slog_put_str(slog_file_buf, pos, 2040, " ")
+        pos = slog_put_buf(slog_file_buf, pos, 2040, ea + 16)
+        when pos < 2040 {
+            poke(slog_file_buf + pos, 10)
+            pos = pos + 1
+        }
+        i = i + 1
+    }
+    poke(slog_file_buf + pos, 0)
+    rc = vfs_put("/var/log/val.log", slog_file_buf, pos)
+    when platform.probe() == 3 { syscall.hw(28, "/var/log/val.log", 438) }
+    fr_report_usage(5, pos, 15, 0)
+    out "Syslog flushed "
+    out pos
+    out " B -> /var/log/val.log rc="
+    out rc
+    out "\n"
+    -> rc
+}
+
+fn syslog_print {
+    syslog_init()
+    out "Syslog entries="
+    out slog_count
+    out " seq="
+    out slog_seq
+    out "\n"
+    start = 0
+    when slog_seq > slog_count { start = slog_seq - slog_count }
+    i = 0
+    loop {
+        when i >= slog_count { break }
+        ea = syslog_entry(start + i)
+        out "  ["
+        out peek32(ea + 0)
+        out "] "
+        lvl = peek32(ea + 4)
+        when lvl == 1 { out "INFO" }
+        otherwise {
+            when lvl == 2 { out "WARN" }
+            otherwise { out "ERR" }
+        }
+        out " mod="
+        out peek32(ea + 8)
+        out " code="
+        out peek32(ea + 12)
+        out " "
+        j = 0
+        loop {
+            c = peek(ea + 16 + j)
+            when c == 0 { break }
+            putchar(c)
+            j = j + 1
+        }
+        out "\n"
+        i = i + 1
+    }
+    -> 0
+}

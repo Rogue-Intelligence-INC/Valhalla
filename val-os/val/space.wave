@@ -1,8 +1,10 @@
 # Val-OS Space + Composable Four Elements (BlackHole, MeshBrain, MultiNova, BaseForce).
 # Lives inside unused [0x2F50000, 0x3000000) window alongside FateBus:
-#   0x2F50000..0x2F5FFFF  Space Root Header (128 B) + 32 Logical Space Descriptors
+#   0x2F50000..0x2F547FF  Space Root Header (128 B) + 32 Logical Space Descriptors
 #                         (128 B each at +0x100) + 256 Physical Extent Descriptors
-#                         (32 B each at +0x2000).
+#                         (32 B each at +0x2000) + Offload/Reload Meta (0x2F54000..0x2F547FF).
+#   0x2F54800..0x2F557FF  Fate Passive Module Discovery & Active Enrollment Registry (val/fate_registry.wave).
+#   0x2F56000..0x2F5FFFF  Reserved for Virtio-Serial DMA Ring (val/gpu_transport.wave).
 #   0x2F60000..0x2FFFFFF  Physical Chunk Backing Pool (640 KiB = 160 x 4 KiB chunks),
 #                         strictly certified inside H-Block.low_ram_end.
 #

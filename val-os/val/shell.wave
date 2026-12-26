@@ -9,6 +9,13 @@ use val/bt
 use val/fate_app
 use val/fate_global
 use val/task_wal
+use val/fate_registry
+use val/json
+use val/syslog
+use val/timer_svc
+use val/ipc_bus
+use val/svc_mgr
+use val/llm_ctrl
 
 fn shell_fate_bind {
     fa_register(8)
@@ -29,6 +36,11 @@ fn do_fatebus {
             out ok
             out "\n"
         }
+        when peek(arg) == 109 && peek(arg + 1) == 111 && peek(arg + 2) == 100 {
+            fg_step(0)
+            fr_status_print()
+            sub = 1
+        }
         when peek(arg) == 119 && peek(arg + 1) == 97 && peek(arg + 2) == 108 {
             tw_status_print()
             sub = 1
@@ -39,6 +51,18 @@ fn do_fatebus {
         }
         when peek(arg) == 99 && peek(arg + 1) == 114 && peek(arg + 2) == 97 {
             fadp_crashsim_arm()
+            sub = 1
+        }
+        when peek(arg) == 114 && peek(arg + 1) == 101 && peek(arg + 2) == 115 {
+            p2 = skip_space(skip_word(first_arg()))
+            when p2 < line_n {
+                copy_from(p2, arg2)
+                when lc_buf_eq_str(arg2, "demo") == 1 {
+                    fr_res_demo_attach()
+                }
+            }
+            fg_step(0)
+            fr_res_status_print()
             sub = 1
         }
         when peek(arg) == 114 && peek(arg + 1) == 101 && peek(arg + 2) == 112 {
@@ -694,6 +718,188 @@ fn do_compile {
     out vps_compile(arg, arg2)
 }
 
+buf llm_word 128
+buf llm_word2 128
+buf llm_word3 128
+buf llm_word4 128
+buf llm_rest 256
+
+fn llm_copy_rest start dst cap {
+    i = skip_space(start)
+    j = 0
+    loop {
+        when i >= line_n { break }
+        when j >= cap - 1 { break }
+        poke(dst + j, line[i])
+        i = i + 1
+        j = j + 1
+    }
+    poke(dst + j, 0)
+    -> j
+}
+
+
+buf disp_w1 64
+buf disp_w2 64
+
+fn do_disp {
+    disp_gov_init()
+    when first_arg() >= line_n {
+        disp_gov_status_print()
+        -> 0
+    }
+    copy_from(first_arg(), disp_w1)
+    p2 = second_arg()
+    poke(disp_w2, 0)
+    when p2 < line_n { copy_from(p2, disp_w2) }
+    c1 = peek(disp_w1)
+    c2 = peek(disp_w1 + 1)
+    c3 = peek(disp_w2)
+    when lc_buf_eq_str(disp_w1, "status") == 1 {
+        disp_gov_status_print()
+        -> 0
+    }
+    when lc_buf_eq_str(disp_w1, "res") == 1 {
+        when c3 == 100 { fr_res_demo_attach() }
+        fg_step(0)
+        fr_res_status_print()
+        -> 0
+    }
+    when c1 == 109 {
+        when c3 == 97 { disp_gov_set(1, 0) }
+        when c3 == 109 { disp_gov_set(1, 1) }
+        when c3 == 104 { disp_gov_set(1, 2) }
+        disp_gov_status_print()
+        -> 0
+    }
+    when c1 == 112 && c2 == 114 {
+        when c3 == 109 { disp_gov_set(2, 0) }
+        when c3 == 112 { disp_gov_set(2, 1) }
+        when c3 == 98 { disp_gov_set(2, 2) }
+        when c3 == 117 { disp_gov_set(2, 3) }
+        disp_gov_status_print()
+        -> 0
+    }
+    when c1 == 115 && c2 == 99 && peek(disp_w1 + 2) == 97 {
+        disp_gov_set(3, llm_buf_to_int(disp_w2))
+        disp_gov_status_print()
+        -> 0
+    }
+    when c1 == 102 {
+        disp_gov_set(4, llm_buf_to_int(disp_w2))
+        disp_gov_status_print()
+        -> 0
+    }
+    when c1 == 112 && c2 == 97 {
+        disp_gov_set(5, llm_buf_to_int(disp_w2))
+        disp_gov_status_print()
+        -> 0
+    }
+    when c1 == 98 && c2 == 97 {
+        when c3 == 97 { disp_gov_set(6, 0) }
+        when c3 == 99 { disp_gov_set(6, 1) }
+        when c3 == 103 { disp_gov_set(6, 2) }
+        disp_gov_status_print()
+        -> 0
+    }
+    when lc_buf_eq_str(disp_w1, "scene") == 1 {
+        comp_demo_scene()
+        -> 0
+    }
+    when lc_buf_eq_str(disp_w1, "bench3d") == 1 {
+        r3d_bench_scene()
+        -> 0
+    }
+    when lc_buf_eq_str(disp_w1, "benchpart") == 1 {
+        part_bench()
+        -> 0
+    }
+    out "disp status|res|mode|preset|scale|fx|particles|backend|scene|bench3d|benchpart
+"
+    -> 0
+}
+
+fn do_llm {
+    llm_boot()
+    when first_arg() >= line_n {
+        llm_status_print()
+        -> 0
+    }
+    copy_from(first_arg(), llm_word)
+    p2 = second_arg()
+    when lc_buf_eq_str(llm_word, "status") == 1 {
+        llm_status_print()
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "cfg") == 1 {
+        poke(llm_word2, 0)
+        poke(llm_word3, 0)
+        poke(llm_word4, 0)
+        poke(llm_rest, 0)
+        port = 0
+        when p2 < line_n { copy_from(p2, llm_word2) }
+        p3 = skip_space(skip_word(p2))
+        when p3 < line_n {
+            copy_from(p3, arg2)
+            port = llm_buf_to_int(arg2)
+        }
+        p4 = skip_space(skip_word(p3))
+        when p4 < line_n { copy_from(p4, llm_word3) }
+        p5 = skip_space(skip_word(p4))
+        when p5 < line_n { copy_from(p5, llm_word4) }
+        p6 = skip_space(skip_word(p5))
+        when p6 < line_n { copy_from(p6, llm_rest) }
+        llm_cfg(llm_word2, port, llm_word3, llm_word4, llm_rest)
+        llm_status_print()
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "key") == 1 {
+        llm_copy_rest(p2, llm_rest, 256)
+        llm_set_key(llm_rest)
+        out "LLM key updated\n"
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "mode") == 1 {
+        copy_from(p2, llm_word2)
+        when lc_buf_eq_str(llm_word2, "auto") == 1 { llm_mode_set(1) }
+        otherwise { llm_mode_set(0) }
+        out "LLM mode="
+        when llm_mode_is_auto() == 1 { out "auto" } otherwise { out "safe" }
+        out "\n"
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "introspect") == 1 {
+        llm_introspect_print()
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "events") == 1 {
+        llm_observe()
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "scan") == 1 || lc_buf_eq_str(llm_word, "hwscan") == 1 {
+        llm_hwscan()
+        llm_observe()
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "ask") == 1 {
+        llm_copy_rest(p2, llm_rest, 256)
+        llm_ask(llm_rest)
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "ctrl") == 1 {
+        llm_copy_rest(p2, llm_rest, 256)
+        llm_ctrl_run(llm_rest)
+        -> 0
+    }
+    when lc_buf_eq_str(llm_word, "vein") == 1 {
+        llm_copy_rest(p2, llm_rest, 256)
+        llm_vein_cmd(llm_rest)
+        -> 0
+    }
+    out "llm status|cfg|key|mode|introspect|events|scan|ask|ctrl|vein\n"
+    -> 0
+}
+
 fn dispatch {
     fate on
     took = 0
@@ -930,6 +1136,214 @@ fn dispatch {
             arg[8] = 0
         }
         val_http_serve(80, arg)
+        took = 1
+    }
+    when cmd_is("netcheck") {
+        when first_arg() >= line_n {
+            out "netcheck needs ip and port\n"
+            -> 0
+        }
+        copy_from(first_arg(), arg)
+        port = 80
+        when second_arg() < line_n {
+            copy_from(second_arg(), arg2)
+            port = 0
+            i = 0
+            loop {
+                c = peek(arg2 + i)
+                when c == 0 { break }
+                when c < 48 || c > 57 { break }
+                port = port * 10 + c - 48
+                i = i + 1
+            }
+        }
+        val_netcheck(arg, port)
+        took = 1
+    }
+
+    when cmd_is("netstat") {
+        rc = syscall.hw(62, 1, 0)
+        syscall.hw(63, 0, 0)
+        out "netstat rc="
+        out rc
+        out " srtt="
+        out peek32(262144 + 4)
+        out " rttvar="
+        out peek32(262144 + 8)
+        out " rto="
+        out peek32(262144 + 12)
+        out " tx_mss="
+        out peek32(262144 + 16)
+        out " retries="
+        out peek32(262144 + 20)
+        out " loss_permille="
+        out peek32(262144 + 44)
+        out " connects="
+        out peek32(262144 + 24)
+        out " ok="
+        out peek32(262144 + 28)
+        out " retrans="
+        out peek32(262144 + 32)
+        out " timeouts="
+        out peek32(262144 + 36)
+        out " rst="
+        out peek32(262144 + 40)
+        out " sport="
+        out peek32(262144 + 48)
+        out " isn="
+        out peek32(262144 + 52)
+        out " tx_bytes="
+        out peek32(262144 + 60)
+        out " rx_bytes="
+        out peek32(262144 + 64)
+        out " opt_epochs="
+        out peek32(262144 + 56)
+        out " link="
+        out peek32(262144 + 76)
+        out " mod_net_state="
+        out fr_state_of(1)
+        out " health="
+        out fr_health_of(1)
+        out "
+"
+        took = 1
+    }
+    when cmd_is("netbig") {
+        when first_arg() >= line_n {
+            out "netbig <ip> <port>
+"
+            -> 0
+        }
+        copy_from(first_arg(), arg)
+        port = 80
+        when second_arg() < line_n {
+            copy_from(second_arg(), arg2)
+            port = 0
+            i = 0
+            loop {
+                c = peek(arg2 + i)
+                when c == 0 { break }
+                when c < 48 || c > 57 { break }
+                port = port * 10 + c - 48
+                i = i + 1
+            }
+        }
+        val_netbig(arg, port)
+        took = 1
+    }
+    when cmd_is("httppost") {
+        when first_arg() >= line_n {
+            out "httppost <ip> <port> <path> <json>\n"
+            -> 0
+        }
+        copy_from(first_arg(), arg)
+        p2 = second_arg()
+        port = 80
+        when p2 < line_n {
+            copy_from(p2, arg2)
+            port = 0
+            i = 0
+            loop {
+                c = peek(arg2 + i)
+                when c == 0 { break }
+                when c < 48 || c > 57 { break }
+                port = port * 10 + c - 48
+                i = i + 1
+            }
+        }
+        p3 = skip_space(skip_word(p2))
+        when p3 < line_n {
+            copy_from(p3, arg2)
+        } otherwise {
+            arg2[0] = 47
+            arg2[1] = 0
+        }
+        p4 = skip_space(skip_word(p3))
+        when p4 < line_n {
+            j = 0
+            loop {
+                when p4 + j >= line_n || j >= 250 { break }
+                poke(ipc + j, peek(line + p4 + j))
+                j = j + 1
+            }
+            poke(ipc + j, 0)
+        } otherwise {
+            poke(ipc + 0, 123)
+            poke(ipc + 1, 125)
+            poke(ipc + 2, 0)
+        }
+        val_http_post_json(arg, port, arg2, "Bearer val-os-phaseD1", ipc)
+        took = 1
+    }
+    when cmd_is("svcmgr") {
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            when peek(arg) == 102 && peek(arg + 1) == 97 && peek(arg + 2) == 117 {
+                sid = 2
+                when second_arg() < line_n {
+                    copy_from(second_arg(), arg2)
+                    sid = 0
+                    i = 0
+                    loop {
+                        c = peek(arg2 + i)
+                        when c == 0 { break }
+                        when c < 48 || c > 57 { break }
+                        sid = sid * 10 + c - 48
+                        i = i + 1
+                    }
+                }
+                svcmgr_fault_sim(sid)
+            } otherwise {
+                svcmgr_status_print()
+            }
+        } otherwise {
+            svcmgr_status_print()
+        }
+        took = 1
+    }
+    when cmd_is("timer") {
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            when peek(arg) == 116 && peek(arg + 1) == 105 && peek(arg + 2) == 99 {
+                fg_step(0)
+                timer_tick_sync()
+            }
+        }
+        timer_status_print()
+        took = 1
+    }
+    when cmd_is("syslog") {
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            when peek(arg) == 102 && peek(arg + 1) == 108 && peek(arg + 2) == 117 {
+                syslog_flush()
+            } otherwise {
+                syslog_print()
+            }
+        } otherwise {
+            syslog_print()
+        }
+        took = 1
+    }
+    when cmd_is("ipcbus") {
+        when first_arg() < line_n {
+            copy_from(first_arg(), arg)
+            when peek(arg) == 116 && peek(arg + 1) == 101 && peek(arg + 2) == 115 {
+                ipcbus_selftest()
+            } otherwise {
+                ipcbus_status_print()
+            }
+        } otherwise {
+            ipcbus_status_print()
+        }
+        took = 1
+    }
+    when cmd_is("llm") {
+        do_llm()
+        took = 1
+    }
+    when cmd_is("disp") {
+        do_disp()
         took = 1
     }
     when cmd_is("kill") {

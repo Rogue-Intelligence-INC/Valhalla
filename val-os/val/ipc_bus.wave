@@ -1,0 +1,229 @@
+# Val-OS Unified IPC Message Bus (16 named topics, 32 queued messages).
+# Passively declares MOD_IPCBUS (id=6, kind=6) into Fate Registry.
+
+use val/fate_registry
+use val/syslog
+
+buf ipc_topics 512
+buf ipc_msgs 3072
+buf ipc_test_rx 96
+ipc_inited = 0
+ipc_pub_cnt = 0
+ipc_del_cnt = 0
+
+fn ipc_topic_slot idx -> ipc_topics + idx * 32
+fn ipc_msg_slot idx -> ipc_msgs + idx * 96
+
+fn ipcbus_create_topic id name {
+    n = len(name)
+    when n > 23 { n = 23 }
+    i = 0
+    loop {
+        when i >= 16 { break }
+        ta = ipc_topic_slot(i)
+        when peek32(ta + 0) == 0 || peek32(ta + 0) == id {
+            poke32(ta + 0, id)
+            poke32(ta + 4, 0)
+            j = 0
+            loop {
+                when j >= n { break }
+                poke(ta + 8 + j, name[j])
+                j = j + 1
+            }
+            poke(ta + 8 + n, 0)
+            -> i
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn ipcbus_init {
+    when ipc_inited == 1 { -> 1 }
+    ipc_inited = 1
+    fr_declare(6, 6, 32, 4096, 1000)
+    ipcbus_create_topic(1, "sys.net")
+    ipcbus_create_topic(2, "sys.svc")
+    ipcbus_create_topic(3, "sys.llm")
+    ipcbus_create_topic(4, "sys.desk")
+    ipcbus_create_topic(5, "sys.infvein")
+    fr_set_caps(6, 3, 1, "pub,recv,topics")
+    syslog_write(1, 6, 100, "ipcd ready (4 topics)")
+    -> 1
+}
+
+fn ipcbus_subscribe topic_id mod_id {
+    ipcbus_init()
+    i = 0
+    loop {
+        when i >= 16 { break }
+        ta = ipc_topic_slot(i)
+        when peek32(ta + 0) == topic_id {
+            bit = 1
+            k = 0
+            loop {
+                when k >= (mod_id % 30) { break }
+                bit = bit * 2
+                k = k + 1
+            }
+            cur = peek32(ta + 4)
+            poke32(ta + 4, cur + bit)
+            -> 1
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn ipcbus_pub topic_id src_mod dst_mod payload plen {
+    ipcbus_init()
+    n = len(payload)
+    when plen > 0 && plen < n { n = plen }
+    when n > 75 { n = 75 }
+    i = 0
+    loop {
+        when i >= 32 { break }
+        ma = ipc_msg_slot(i)
+        when peek32(ma + 0) == 0 {
+            poke32(ma + 0, 1)
+            poke32(ma + 4, topic_id)
+            poke32(ma + 8, src_mod)
+            poke32(ma + 12, dst_mod)
+            poke32(ma + 16, n)
+            j = 0
+            loop {
+                when j >= n { break }
+                poke(ma + 20 + j, payload[j])
+                j = j + 1
+            }
+            poke(ma + 20 + n, 0)
+            ipc_pub_cnt = ipc_pub_cnt + 1
+            fr_report_usage(6, n + 20, 8, 0)
+            -> 1
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+# Buffer variant: payload is a buf offset.
+fn ipcbus_pub_buf topic_id src_mod dst_mod payload plen {
+    ipcbus_init()
+    n = lc_buf_len(payload)
+    when plen > 0 && plen < n { n = plen }
+    when n > 75 { n = 75 }
+    i = 0
+    loop {
+        when i >= 32 { break }
+        ma = ipc_msg_slot(i)
+        when peek32(ma + 0) == 0 {
+            poke32(ma + 0, 1)
+            poke32(ma + 4, topic_id)
+            poke32(ma + 8, src_mod)
+            poke32(ma + 12, dst_mod)
+            poke32(ma + 16, n)
+            j = 0
+            loop {
+                when j >= n { break }
+                poke(ma + 20 + j, peek(payload + j))
+                j = j + 1
+            }
+            poke(ma + 20 + n, 0)
+            ipc_pub_cnt = ipc_pub_cnt + 1
+            fr_report_usage(6, n + 20, 8, 0)
+            -> 1
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn ipcbus_recv topic_id out_buf out_cap {
+    ipcbus_init()
+    i = 0
+    loop {
+        when i >= 32 { break }
+        ma = ipc_msg_slot(i)
+        when peek32(ma + 0) == 1 && peek32(ma + 4) == topic_id {
+            ln = peek32(ma + 16)
+            when ln >= out_cap { ln = out_cap - 1 }
+            j = 0
+            loop {
+                when j >= ln { break }
+                poke(out_buf + j, peek(ma + 20 + j))
+                j = j + 1
+            }
+            poke(out_buf + ln, 0)
+            poke32(ma + 0, 0)
+            ipc_del_cnt = ipc_del_cnt + 1
+            fr_report_usage(6, ln + 20, 6, 0)
+            -> ln
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn ipcbus_selftest {
+    ipcbus_init()
+    ipcbus_subscribe(3, 6)
+    msg = "ping:fate-ipc-ok"
+    mlen = len(msg)
+    ok_pub = ipcbus_pub(3, 6, 3, msg, mlen)
+    got = ipcbus_recv(3, ipc_test_rx, 96)
+    match = 1
+    when ok_pub != 1 || got != mlen { match = 0 }
+    otherwise {
+        i = 0
+        loop {
+            when i >= mlen { break }
+            when peek(ipc_test_rx + i) != msg[i] {
+                match = 0
+                break
+            }
+            i = i + 1
+        }
+    }
+    out "IPCBus test="
+    when match == 1 { out "OK" } otherwise { out "FAIL" }
+    out " topic=sys.llm bytes="
+    out got
+    out " payload="
+    i = 0
+    loop {
+        c = peek(ipc_test_rx + i)
+        when c == 0 { break }
+        putchar(c)
+        i = i + 1
+    }
+    out "\n"
+    -> match
+}
+
+fn ipcbus_status_print {
+    ipcbus_init()
+    tcnt = 0
+    i = 0
+    loop {
+        when i >= 16 { break }
+        when peek32(ipc_topic_slot(i) + 0) != 0 { tcnt = tcnt + 1 }
+        i = i + 1
+    }
+    qcnt = 0
+    i = 0
+    loop {
+        when i >= 32 { break }
+        when peek32(ipc_msg_slot(i) + 0) == 1 { qcnt = qcnt + 1 }
+        i = i + 1
+    }
+    out "IPCBus topics="
+    out tcnt
+    out " pub="
+    out ipc_pub_cnt
+    out " delivered="
+    out ipc_del_cnt
+    out " queued="
+    out qcnt
+    out "\n"
+    -> 0
+}

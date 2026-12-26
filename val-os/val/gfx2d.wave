@@ -1,0 +1,96 @@
+# Val-OS Clipped 2D Graphics & 8x8 Monospace Text Engine.
+use val/surface
+
+fn gfx_fill_rect sid x y w h color {
+    ? surf_valid(sid) == 0 || w <= 0 || h <= 0 -> 0
+    py = 0
+    loop {
+        when py >= h { break }
+        px = 0
+        loop {
+            when px >= w { break }
+            surf_put_px(sid, x + px, y + py, color)
+            px = px + 1
+        }
+        py = py + 1
+    }
+    surf_mark_dirty(sid, x, y, w, h)
+    -> w * h
+}
+
+fn gfx_draw_border sid x y w h color {
+    gfx_fill_rect(sid, x, y, w, 1, color)
+    gfx_fill_rect(sid, x, y + h - 1, w, 1, color)
+    gfx_fill_rect(sid, x, y, 1, h, color)
+    -> gfx_fill_rect(sid, x + w - 1, y, 1, h, color)
+}
+
+fn gfx_draw_line sid x0 y0 x1 y1 color {
+    dx = m_abs(x1 - x0)
+    dy = m_abs(y1 - y0)
+    st = dx
+    when dy > st { st = dy }
+    when st < 1 { st = 1 }
+    i = 0
+    loop {
+        when i > st { break }
+        surf_put_px(sid, x0 + ((x1 - x0) * i) / st, y0 + ((y1 - y0) * i) / st, color)
+        i = i + 1
+    }
+    -> st + 1
+}
+
+fn gfx_scroll_up sid lines_px fill_color {
+    w = surf_w(sid)
+    h = surf_h(sid)
+    b = surf_color_ptr(sid)
+    y = 0
+    loop {
+        when y >= h - lines_px { break }
+        x = 0
+        loop {
+            when x >= w { break }
+            poke32(b + (y * w + x) * 4, peek32(b + ((y + lines_px) * w + x) * 4))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    -> gfx_fill_rect(sid, 0, h - lines_px, w, lines_px, fill_color)
+}
+
+fn gfx_draw_char sid x y ch fg bg {
+    row = 0
+    loop {
+        when row >= 8 { break }
+        bits = 0
+        when ch != 32 && row < 7 {
+            when row == 0 || row == 6 { bits = 60 }
+            otherwise {
+                when row == 3 { bits = 126 } otherwise { bits = 66 }
+            }
+        }
+        col = 0
+        m = 128
+        loop {
+            when col >= 8 { break }
+            when (bits / m) % 2 != 0 { surf_put_px(sid, x + col, y + row, fg) }
+            otherwise { when bg >= 0 { surf_put_px(sid, x + col, y + row, bg) } }
+            m = m / 2
+            col = col + 1
+        }
+        row = row + 1
+    }
+    surf_mark_dirty(sid, x, y, 8, 8)
+    -> 1
+}
+
+fn gfx_draw_text sid x y s fg bg {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        gfx_draw_char(sid, x + i * 8, y, s[i], fg, bg)
+        i = i + 1
+    }
+    -> n
+}

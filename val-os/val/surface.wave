@@ -1,0 +1,196 @@
+# Val-OS Surface, 16-bit Z-Buffer & Dirty-Rect Manager.
+surf_inited = 0
+buf surf_tbl 1024
+buf surf_color_pool 32768
+buf surf_z_pool 16384
+surf_color_bump = 0
+surf_z_bump = 0
+
+fn surf_desc id -> surf_tbl + id * 128
+
+fn surf_init {
+    ? surf_inited == 1 -> 1
+    surf_inited = 1
+    i = 0
+    loop {
+        when i >= 1024 { break }
+        poke(surf_tbl + i, 0)
+        i = i + 1
+    }
+    surf_color_bump = 0
+    surf_z_bump = 0
+    -> 1
+}
+
+fn surf_reset_pools {
+    surf_inited = 0
+    -> surf_init()
+}
+
+fn surf_valid id {
+    surf_init()
+    ? id < 0 || id >= 8 || peek32(surf_desc(id)) == 0 -> 0
+    -> 1
+}
+
+fn surf_create w h z with_z {
+    surf_init()
+    cn = w * h * 4
+    zn = with_z * w * h * 2
+    slot = 0 - 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        when peek32(surf_desc(i)) == 0 {
+            slot = i
+            break
+        }
+        i = i + 1
+    }
+    ? slot < 0 || surf_color_bump + cn > 32768 || surf_z_bump + zn > 16384 -> 0 - 1
+    d = surf_desc(slot)
+    poke32(d, 1)
+    poke32(d + 4, slot)
+    poke32(d + 8, 0)
+    poke32(d + 12, 0)
+    poke32(d + 16, w)
+    poke32(d + 20, h)
+    poke32(d + 24, z)
+    poke32(d + 28, with_z)
+    poke32(d + 32, surf_color_bump)
+    poke32(d + 36, cn)
+    poke32(d + 40, surf_z_bump)
+    poke32(d + 44, zn)
+    poke32(d + 48, 0)
+    poke32(d + 52, 0)
+    poke32(d + 56, w)
+    poke32(d + 60, h)
+    poke32(d + 64, 0)
+    poke32(d + 84, 0)
+    surf_color_bump = surf_color_bump + cn
+    surf_z_bump = surf_z_bump + zn
+    -> slot
+}
+
+fn surf_set_pos id x y z {
+    d = surf_desc(id)
+    poke32(d + 8, x)
+    poke32(d + 12, y)
+    poke32(d + 24, z)
+    -> 1
+}
+
+fn surf_set_clip id cx cy cw ch {
+    d = surf_desc(id)
+    poke32(d + 48, m_clamp(cx, 0, peek32(d + 16)))
+    poke32(d + 52, m_clamp(cy, 0, peek32(d + 20)))
+    poke32(d + 56, m_clamp(cw, 0, peek32(d + 16)))
+    poke32(d + 60, m_clamp(ch, 0, peek32(d + 20)))
+    -> 1
+}
+
+fn surf_mark_dirty id rx ry rw rh {
+    ? surf_valid(id) == 0 || rw <= 0 || rh <= 0 -> 0
+    d = surf_desc(id)
+    when peek32(d + 64) == 0 {
+        poke32(d + 64, 1)
+        poke32(d + 68, rx)
+        poke32(d + 72, ry)
+        poke32(d + 76, rw)
+        poke32(d + 80, rh)
+        poke32(d + 84, 1)
+    } otherwise {
+        ox = peek32(d + 68)
+        oy = peek32(d + 72)
+        ox2 = ox + peek32(d + 76)
+        oy2 = oy + peek32(d + 80)
+        when rx < ox { ox = rx }
+        when ry < oy { oy = ry }
+        when rx + rw > ox2 { ox2 = rx + rw }
+        when ry + rh > oy2 { oy2 = ry + rh }
+        poke32(d + 68, ox)
+        poke32(d + 72, oy)
+        poke32(d + 76, ox2 - ox)
+        poke32(d + 80, oy2 - oy)
+        poke32(d + 84, peek32(d + 84) + 1)
+    }
+    -> 1
+}
+
+fn surf_w id -> peek32(surf_desc(id) + 16)
+fn surf_h id -> peek32(surf_desc(id) + 20)
+fn surf_x id -> peek32(surf_desc(id) + 8)
+fn surf_y id -> peek32(surf_desc(id) + 12)
+fn surf_has_z id -> peek32(surf_desc(id) + 28)
+fn surf_color_ptr id -> surf_color_pool + peek32(surf_desc(id) + 32)
+
+fn surf_clear id color {
+    d = surf_desc(id)
+    n = peek32(d + 16) * peek32(d + 20)
+    b = surf_color_pool + peek32(d + 32)
+    i = 0
+    loop {
+        when i >= n { break }
+        poke32(b + i * 4, color)
+        i = i + 1
+    }
+    surf_mark_dirty(id, 0, 0, peek32(d + 16), peek32(d + 20))
+    -> n
+}
+
+fn surf_clear_z id z16 {
+    d = surf_desc(id)
+    ? peek32(d + 28) == 0 -> 0
+    n = peek32(d + 16) * peek32(d + 20)
+    zb = surf_z_pool + peek32(d + 40)
+    lo = z16 % 256
+    hi = (z16 / 256) % 256
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(zb + i * 2, lo)
+        poke(zb + i * 2 + 1, hi)
+        i = i + 1
+    }
+    -> n
+}
+
+fn surf_put_px id x y color {
+    d = surf_desc(id)
+    cx = peek32(d + 48)
+    cy = peek32(d + 52)
+    ? x < cx || y < cy || x >= cx + peek32(d + 56) || y >= cy + peek32(d + 60) -> 0
+    poke32(surf_color_pool + peek32(d + 32) + (y * peek32(d + 16) + x) * 4, color)
+    -> 1
+}
+
+fn surf_get_px id x y {
+    d = surf_desc(id)
+    -> peek32(surf_color_pool + peek32(d + 32) + (y * peek32(d + 16) + x) * 4)
+}
+
+fn surf_get_z id x y {
+    d = surf_desc(id)
+    ? peek32(d + 28) == 0 -> 65535
+    off = (y * peek32(d + 16) + x) * 2
+    zb = surf_z_pool + peek32(d + 40)
+    -> peek(zb + off) + peek(zb + off + 1) * 256
+}
+
+fn surf_put_px_z id x y z16 color {
+    d = surf_desc(id)
+    cx = peek32(d + 48)
+    cy = peek32(d + 52)
+    ? x < cx || y < cy || x >= cx + peek32(d + 56) || y >= cy + peek32(d + 60) -> 0
+    z16 = m_clamp(z16, 0, 65535)
+    idx = y * peek32(d + 16) + x
+    when peek32(d + 28) != 0 {
+        zb = surf_z_pool + peek32(d + 40)
+        off = idx * 2
+        ? z16 >= peek(zb + off) + peek(zb + off + 1) * 256 -> 0
+        poke(zb + off, z16 % 256)
+        poke(zb + off + 1, (z16 / 256) % 256)
+    }
+    poke32(surf_color_pool + peek32(d + 32) + idx * 4, color)
+    -> 1
+}

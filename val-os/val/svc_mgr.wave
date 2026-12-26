@@ -1,0 +1,235 @@
+# Val-OS System Service Supervisor (netd, httpd, timerd, syslogd, ipcd, fated).
+# Passively declares MOD_SVCMGR (id=3, kind=3) into Fate Registry.
+
+use val/fate_registry
+use val/fate_global
+use val/syslog
+use val/timer_svc
+use val/ipc_bus
+use val/http
+
+buf svc_tbl 512
+svc_inited = 0
+svc_cnt = 0
+
+fn svc_slot idx -> svc_tbl + idx * 64
+
+fn svcmgr_register id mod_id {
+    i = 0
+    loop {
+        when i >= 8 { break }
+        sa = svc_slot(i)
+        when peek32(sa + 0) == 0 || peek32(sa + 0) == id {
+            when peek32(sa + 0) == 0 { svc_cnt = svc_cnt + 1 }
+            poke32(sa + 0, id)
+            poke32(sa + 4, 1)
+            poke32(sa + 8, 1)
+            poke32(sa + 12, 1000)
+            poke32(sa + 16, 0)
+            poke32(sa + 20, 0)
+            poke32(sa + 24, mod_id)
+            -> i
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn svcmgr_init {
+    when svc_inited == 1 { -> 1 }
+    svc_inited = 1
+    fr_declare(3, 3, 64, 2048, 1000)
+    fr_set_caps(3, 2, 3, "list,restart,fault")
+    svcmgr_register(1, 1)
+    svcmgr_register(2, 2)
+    svcmgr_register(3, 4)
+    svcmgr_register(4, 5)
+    svcmgr_register(5, 6)
+    svcmgr_register(6, 3)
+    syslog_write(1, 3, 100, "svcmgr ready (6 daemons)")
+    -> 1
+}
+
+# Boot hook: lets all 6 OS modules passively declare into Fate Registry.
+fn svcmgr_boot_all {
+    http_mod_init()
+    syslog_init()
+    timer_init()
+    ipcbus_init()
+    svcmgr_init()
+    -> 6
+}
+
+fn svcmgr_print_name id {
+    when id == 1 {
+        out "netd"
+        -> 0
+    }
+    when id == 2 {
+        out "httpd"
+        -> 0
+    }
+    when id == 3 {
+        out "timerd"
+        -> 0
+    }
+    when id == 4 {
+        out "syslogd"
+        -> 0
+    }
+    when id == 5 {
+        out "ipcd"
+        -> 0
+    }
+    when id == 6 {
+        out "fated"
+        -> 0
+    }
+    out "svc"
+    -> 0
+}
+
+fn svcmgr_health_tick {
+    svcmgr_init()
+    restarted = 0
+    i = 0
+    loop {
+        when i >= svc_cnt { break }
+        sa = svc_slot(i)
+        st = peek32(sa + 4)
+        h = peek32(sa + 12)
+        when st == 2 || h < 500 {
+            id = peek32(sa + 0)
+            poke32(sa + 16, peek32(sa + 16) + 1)
+            poke32(sa + 8, peek32(sa + 8) + 1)
+            poke32(sa + 20, peek32(sa + 20) + 1)
+            poke32(sa + 12, 1000)
+            poke32(sa + 4, 1)
+            restarted = restarted + 1
+            syslog_write(2, 3, id, "svc auto-restarted")
+            ipcbus_pub(2, 3, id, "svc:restarted", 13)
+        }
+        i = i + 1
+    }
+    fr_report_usage(3, 32 + restarted * 64, 12, 0)
+    -> restarted
+}
+
+# Explicit restart of one supervised daemon (used by the LLM control plane in auto mode).
+fn svcmgr_restart svc_id {
+    svcmgr_init()
+    found = 0
+    i = 0
+    loop {
+        when i >= svc_cnt { break }
+        sa = svc_slot(i)
+        when peek32(sa + 0) == svc_id {
+            poke32(sa + 8, peek32(sa + 8) + 1)
+            poke32(sa + 16, peek32(sa + 16) + 1)
+            poke32(sa + 12, 1000)
+            poke32(sa + 4, 1)
+            found = 1
+            break
+        }
+        i = i + 1
+    }
+    ? found == 0 -> 0
+    syslog_write(1, 3, svc_id, "svc restarted by control plane")
+    ipcbus_pub(2, 3, svc_id, "svc:restarted", 13)
+    fr_report_usage(3, 64, 12, 0)
+    -> 1
+}
+
+fn svcmgr_svc_gen svc_id {
+    svcmgr_init()
+    i = 0
+    loop {
+        when i >= svc_cnt { break }
+        sa = svc_slot(i)
+        ? peek32(sa + 0) == svc_id -> peek32(sa + 8)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn svcmgr_svc_restarts svc_id {
+    svcmgr_init()
+    i = 0
+    loop {
+        when i >= svc_cnt { break }
+        sa = svc_slot(i)
+        ? peek32(sa + 0) == svc_id -> peek32(sa + 16)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn svcmgr_fault_sim svc_id {
+    svcmgr_init()
+    when svc_id <= 0 { svc_id = 2 }
+    found = 0
+    i = 0
+    loop {
+        when i >= svc_cnt { break }
+        sa = svc_slot(i)
+        when peek32(sa + 0) == svc_id {
+            poke32(sa + 4, 2)
+            poke32(sa + 12, 100)
+            mid = peek32(sa + 24)
+            fr_mark_fault(mid, 500)
+            found = 1
+            break
+        }
+        i = i + 1
+    }
+    when found == 0 {
+        out "SvcMgr fault_sim: unknown svc\n"
+        -> 0
+    }
+    syslog_write(3, 3, svc_id, "svc fault injected")
+    r = svcmgr_health_tick()
+    fg_step(0)
+    out "SvcMgr fault_sim svc="
+    svcmgr_print_name(svc_id)
+    out " auto_restarted="
+    out r
+    out "\n"
+    -> r
+}
+
+fn svcmgr_status_print {
+    svcmgr_init()
+    svcmgr_health_tick()
+    out "SvcMgr daemons="
+    out svc_cnt
+    out "\n"
+    i = 0
+    loop {
+        when i >= svc_cnt { break }
+        sa = svc_slot(i)
+        out "  id="
+        out peek32(sa + 0)
+        out " name="
+        svcmgr_print_name(peek32(sa + 0))
+        out " state="
+        st = peek32(sa + 4)
+        when st == 1 { out "RUNNING" }
+        otherwise {
+            when st == 2 { out "DEGRADED" }
+            otherwise { out "STOPPED" }
+        }
+        out " gen="
+        out peek32(sa + 8)
+        out " health="
+        out peek32(sa + 12)
+        out " restarts="
+        out peek32(sa + 16)
+        out " backoff="
+        out peek32(sa + 20)
+        out " mod="
+        out peek32(sa + 24)
+        out "\n"
+        i = i + 1
+    }
+    -> 0
+}

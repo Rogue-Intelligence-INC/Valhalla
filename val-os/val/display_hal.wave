@@ -1,0 +1,60 @@
+# Val-OS Display HAL Slot (0=vbe_lfb, 1=virtio_gpu_slot, 2=headless_fb).
+use val/gpu
+
+dhal_inited = 0
+dhal_backend = 2
+dhal_sw = 1024
+dhal_sh = 768
+dhal_frame_t0 = 0
+dhal_last_frame_us = 1000
+dhal_total_blit_px = 0
+dhal_src_rx = 0
+dhal_src_ry = 0
+dhal_src_rw = 0
+dhal_src_rh = 0
+buf dhal_head_hash 8
+
+fn dhal_init {
+    ? dhal_inited == 1 -> 1
+    dhal_inited = 1
+    w = peek32(desk_win + 1024)
+    h = peek32(desk_win + 1028)
+    when w >= 320 && h >= 200 {
+        dhal_sw = w
+        dhal_sh = h
+    }
+    m = peek32(desk_win + 1056)
+    when m == 2 || m == 3 { dhal_backend = 0 } otherwise { dhal_backend = 2 }
+    -> 1
+}
+
+fn dhal_present_rect surf_buf surf_w dst_x dst_y {
+    dhal_init()
+    rw = dhal_src_rw
+    rh = dhal_src_rh
+    ? rw <= 0 || rh <= 0 -> 0
+    when dst_x + rw > dhal_sw { rw = dhal_sw - dst_x }
+    when dst_y + rh > dhal_sh { rh = dhal_sh - dst_y }
+    ? rw <= 0 || rh <= 0 -> 0
+    px = rw * rh
+    dhal_total_blit_px = dhal_total_blit_px + px
+    when dhal_backend == 0 {
+        y = 0
+        loop {
+            when y >= rh { break }
+            c = peek32(surf_buf + ((dhal_src_ry + y) * surf_w + dhal_src_rx) * 4)
+            val_layer(3, dst_x, dst_y + y, rw, 1, c, 0)
+            y = y + 1
+        }
+    } otherwise {
+        poke32(dhal_head_hash, peek32(surf_buf + (dhal_src_ry * surf_w + dhal_src_rx) * 4))
+    }
+    -> px
+}
+
+fn dhal_end_frame px_drawn {
+    us = (bridge.ticks() - dhal_frame_t0) * 1000
+    when us <= 0 { us = 250 + px_drawn / 8 }
+    dhal_last_frame_us = us
+    -> us
+}

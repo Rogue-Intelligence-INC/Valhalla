@@ -1,12 +1,65 @@
-# HTTP over the Wave TCP stack.
+# HTTP/1.1 over the Wave TCP stack + Fate auto-enrollment (MOD_NET=1, MOD_HTTP=2).
 
 use val/fs
+use val/json
+use val/fate_registry
+use val/syslog
 
-buf http_req 512
-buf http_rsp 2048
+buf http_req 4096
+buf http_rsp 16384
 buf http_host 64
 buf http_path 96
 buf http_body 1024
+buf http_json_tx 512
+buf http_json_val 256
+buf http_auth_buf 128
+buf http_ctype_buf 64
+
+http_mod_inited = 0
+http_last_status = 0
+http_last_body_off = 0
+http_last_resp_len = 0
+http_opt_cap = 16384
+
+fn http_mod_init {
+    when http_mod_inited == 1 { -> 1 }
+    http_mod_inited = 1
+    fr_declare(1, 1, 3, 4096, 1000)
+    fr_declare(2, 2, 3, 16384, 1000)
+    fr_set_caps(1, 1, 3, "get,post,tcp")
+    fr_set_caps(2, 1, 1, "get,post,json")
+    -> 1
+}
+
+fn http_status -> http_last_status
+fn http_resp_len -> http_last_resp_len
+fn http_body_ptr resp_buf -> resp_buf + http_last_body_off
+
+fn http_str_to_buf s dst cap {
+    n = len(s)
+    when n >= cap { n = cap - 1 }
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, s[i])
+        i = i + 1
+    }
+    poke(dst + n, 0)
+    -> n
+}
+
+fn http_set_headers auth_hdr content_type {
+    http_str_to_buf(auth_hdr, http_auth_buf, 128)
+    http_str_to_buf(content_type, http_ctype_buf, 64)
+    -> 0
+}
+
+# Buffer variant of http_set_headers: auth is a buf offset; JSON content type.
+fn http_set_headers_buf auth_hdr {
+    http_copy(auth_hdr, http_auth_buf, 128)
+    http_str_to_buf("application/json", http_ctype_buf, 64)
+    -> 0
+}
 
 fn http_copy src dst cap {
     i = 0
@@ -56,6 +109,307 @@ fn http_ip host {
         when i > 90 { break }
     }
     -> syscall.hw(54, 262144, 0)
+}
+
+fn http_append_str dst pos cap s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        when pos >= cap - 1 { break }
+        poke(dst + pos, s[i])
+        pos = pos + 1
+        i = i + 1
+    }
+    -> pos
+}
+
+fn http_append_buf dst pos cap src {
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c == 0 { break }
+        when pos >= cap - 1 { break }
+        poke(dst + pos, c)
+        pos = pos + 1
+        i = i + 1
+    }
+    -> pos
+}
+
+fn http_append_crlf dst pos cap {
+    when pos + 2 < cap {
+        poke(dst + pos, 13)
+        poke(dst + pos + 1, 10)
+        -> pos + 2
+    }
+    -> pos
+}
+
+buf http_num_tmp 24
+
+fn http_append_int dst pos cap num {
+    when num == 0 {
+        when pos < cap - 1 {
+            poke(dst + pos, 48)
+            -> pos + 1
+        }
+        -> pos
+    }
+    n = 0
+    loop {
+        when num <= 0 { break }
+        poke(http_num_tmp + n, 48 + (num % 10))
+        num = num / 10
+        n = n + 1
+        when n >= 20 { break }
+    }
+    loop {
+        when n <= 0 { break }
+        n = n - 1
+        when pos < cap - 1 {
+            poke(dst + pos, peek(http_num_tmp + n))
+            pos = pos + 1
+        }
+    }
+    -> pos
+}
+
+fn http_parse_response resp_buf total {
+    http_last_status = 0
+    http_last_body_off = total
+    http_last_resp_len = total
+    ? total < 12 -> 0
+
+    # Parse "HTTP/1.x NNN"
+    i = 0
+    loop {
+        when i >= total { break }
+        when peek(resp_buf + i) == 32 {
+            i = i + 1
+            break
+        }
+        i = i + 1
+    }
+    st = 0
+    k = 0
+    loop {
+        when k >= 3 || i + k >= total { break }
+        c = peek(resp_buf + i + k)
+        when c < 48 || c > 57 { break }
+        st = st * 10 + (c - 48)
+        k = k + 1
+    }
+    http_last_status = st
+
+    # Find CRLFCRLF header/body separator
+    j = 0
+    loop {
+        when j + 3 >= total { break }
+        when peek(resp_buf + j) == 13 && peek(resp_buf + j + 1) == 10 && peek(resp_buf + j + 2) == 13 && peek(resp_buf + j + 3) == 10 {
+            http_last_body_off = j + 4
+            break
+        }
+        j = j + 1
+    }
+    -> st
+}
+
+# Full HTTP/1.1 client: method is string literal; host/path/body/resp_buf are buf offsets.
+# Headers come from http_set_headers(auth_hdr, content_type).
+fn http_request method host port path body body_len resp_buf {
+    http_mod_init()
+    resp_cap = http_opt_cap
+    when resp_cap <= 0 { resp_cap = 16384 }
+    http_last_status = 0
+    http_last_body_off = 0
+    http_last_resp_len = 0
+    when platform.probe() != 3 {
+        out "http needs bare Val\n"
+        -> 0 - 1
+    }
+    t0 = bridge.ticks()
+    when syscall.hw(50, 0, 0) < 0 {
+        fr_report_usage(1, 0, 0, 1)
+        -> 0 - 1
+    }
+    ip = http_ip(host)
+    when ip == 0 {
+        fr_report_usage(1, 0, 0, 2)
+        -> 0 - 1
+    }
+    when port <= 0 { port = 80 }
+    slot = syscall.hw(56, ip, port)
+    when slot < 0 {
+        fr_report_usage(1, 0, 0, 3)
+        -> 0 - 1
+    }
+
+    pos = 0
+    pos = http_append_str(http_req, pos, 4096, method)
+    pos = http_append_str(http_req, pos, 4096, " ")
+    pos = http_append_buf(http_req, pos, 4096, path)
+    pos = http_append_str(http_req, pos, 4096, " HTTP/1.1")
+    pos = http_append_crlf(http_req, pos, 4096)
+
+    pos = http_append_str(http_req, pos, 4096, "Host: ")
+    pos = http_append_buf(http_req, pos, 4096, host)
+    pos = http_append_crlf(http_req, pos, 4096)
+
+    when peek(http_auth_buf) != 0 {
+        pos = http_append_str(http_req, pos, 4096, "Authorization: ")
+        pos = http_append_buf(http_req, pos, 4096, http_auth_buf)
+        pos = http_append_crlf(http_req, pos, 4096)
+    }
+    when peek(http_ctype_buf) != 0 {
+        pos = http_append_str(http_req, pos, 4096, "Content-Type: ")
+        pos = http_append_buf(http_req, pos, 4096, http_ctype_buf)
+        pos = http_append_crlf(http_req, pos, 4096)
+    }
+    when body_len > 0 {
+        pos = http_append_str(http_req, pos, 4096, "Content-Length: ")
+        pos = http_append_int(http_req, pos, 4096, body_len)
+        pos = http_append_crlf(http_req, pos, 4096)
+    }
+    pos = http_append_str(http_req, pos, 4096, "Connection: close")
+    pos = http_append_crlf(http_req, pos, 4096)
+    pos = http_append_crlf(http_req, pos, 4096)
+
+    when body_len > 0 && body != 0 {
+        k = 0
+        loop {
+            when k >= body_len || pos >= 4095 { break }
+            poke(http_req + pos, peek(body + k))
+            pos = pos + 1
+            k = k + 1
+        }
+    }
+
+    # Chunked send (max 512 B per nsvc.wave TCP send mailbox)
+    sent = 0
+    send_err = 0
+    loop {
+        when sent >= pos { break }
+        chunk = pos - sent
+        when chunk > 512 { chunk = 512 }
+        i = 0
+        loop {
+            when i >= chunk { break }
+            poke(262144 + i, peek(http_req + sent + i))
+            i = i + 1
+        }
+        when syscall.hw(57, slot, chunk) < 0 {
+            send_err = 1
+            break
+        }
+        sent = sent + chunk
+    }
+    when send_err != 0 {
+        syscall.hw(59, slot, 0)
+        fr_report_usage(2, sent, 0, 4)
+        -> 0 - 1
+    }
+
+    # Receive loop up to resp_cap - 1 (up to 16 KiB)
+    total = 0
+    loop {
+        got = syscall.hw(58, slot, 3000)
+        when got <= 0 { break }
+        syscall.hw(63, slot, 0)
+        i = 0
+        loop {
+            when i >= got { break }
+            when total >= resp_cap - 1 { break }
+            poke(resp_buf + total, peek(262144 + i))
+            total = total + 1
+            i = i + 1
+        }
+        when total >= resp_cap - 1 { break }
+    }
+    poke(resp_buf + total, 0)
+    syscall.hw(59, slot, 0)
+
+    t1 = bridge.ticks()
+    dt = t1 - t0
+    when dt <= 0 { dt = 1 }
+    lat_us = dt * 1000
+    http_parse_response(resp_buf, total)
+    fr_report_usage(1, pos + total, lat_us, 0)
+    fr_report_usage(2, total, lat_us, 0)
+    -> total
+}
+
+fn val_http_post_json host port path auth_hdr json_body {
+    blen = 0
+    loop {
+        when peek(json_body + blen) == 0 { break }
+        blen = blen + 1
+    }
+    http_set_headers(auth_hdr, "application/json")
+    http_opt_cap = 16384
+    n = http_request("POST", host, port, path, json_body, blen, http_rsp)
+    when n <= 0 {
+        out "httppost failed\n"
+        -> 1
+    }
+    out "HTTP "
+    out http_last_status
+    out " bytes="
+    out n
+    out " body="
+    bp = http_body_ptr(http_rsp)
+    i = 0
+    loop {
+        c = peek(bp + i)
+        when c == 0 { break }
+        putchar(c)
+        i = i + 1
+    }
+    out "\n"
+    -> 0
+}
+
+fn val_netcheck host port {
+    p = json_obj_begin(http_json_tx)
+    p = json_add_str(http_json_tx, p, "os", "val-os", 1)
+    p = json_add_str(http_json_tx, p, "phase", "D1", 0)
+    p = json_add_int(http_json_tx, p, "mods", 6, 0)
+    p = json_obj_end(http_json_tx, p)
+
+    http_str_to_buf("/api/echo", http_path, 96)
+    http_set_headers("Bearer val-os-phaseD1", "application/json")
+    http_opt_cap = 16384
+    n = http_request("POST", host, port, http_path, http_json_tx, p, http_rsp)
+    when n <= 0 {
+        out "NetCheck FAIL rc="
+        out n
+        out "\n"
+        -> 1
+    }
+    bp = http_body_ptr(http_rsp)
+    json_get_str(bp, "reply", http_json_val, 256)
+    code = json_get_int(bp, "code")
+    auth_ok = json_get_int(bp, "auth_ok")
+    syslog_write(1, 2, http_last_status, "http1.1 post json ok")
+
+    out "NetCheck status="
+    out http_last_status
+    out " bytes="
+    out n
+    out " auth_ok="
+    out auth_ok
+    out " code="
+    out code
+    out " reply="
+    i = 0
+    loop {
+        c = peek(http_json_val + i)
+        when c == 0 { break }
+        putchar(c)
+        i = i + 1
+    }
+    out "\n"
+    -> 0
 }
 
 fn http_build host path {
@@ -109,6 +463,7 @@ fn http_build host path {
 }
 
 fn val_http_get host path port {
+    http_mod_init()
     when platform.probe() != 3 {
         out "http needs bare Val\n"
         -> 1
@@ -138,14 +493,16 @@ fn val_http_get host path port {
         i = 0
         loop {
             when i >= got { break }
-            when total >= 2047 { break }
+            when total >= 16383 { break }
             poke(http_rsp + total, peek(262144 + i))
             total = total + 1
             i = i + 1
         }
-        when total >= 2047 { break }
+        when total >= 16383 { break }
     }
     syscall.hw(59, slot, 0)
+    fr_report_usage(1, n + total, 1000, 0)
+    fr_report_usage(2, total, 1000, 0)
     i = 0
     loop {
         when i >= total { break }
@@ -157,6 +514,7 @@ fn val_http_get host path port {
 }
 
 fn val_http_serve port path {
+    http_mod_init()
     when platform.probe() != 3 {
         out "httpd needs bare Val\n"
         -> 1
@@ -208,5 +566,47 @@ fn val_http_serve port path {
     syscall.hw(57, 0, i)
     syscall.hw(59, 0, 0)
     out "httpd done\n"
+    -> 0
+}
+
+buf http_big 2048
+
+# Build a >1200 B JSON POST body inside the guest (shell lines are capped at 256 B).
+fn val_netbig host port {
+    n = 0
+    poke(http_big + 0, 123)
+    poke(http_big + 1, 34)
+    poke(http_big + 2, 112)
+    poke(http_big + 3, 97)
+    poke(http_big + 4, 100)
+    poke(http_big + 5, 34)
+    poke(http_big + 6, 58)
+    poke(http_big + 7, 34)
+    n = 8
+    i = 0
+    loop {
+        when i >= 1400 { break }
+        poke(http_big + n, 97)
+        n = n + 1
+        i = i + 1
+    }
+    poke(http_big + n, 34)
+    n = n + 1
+    poke(http_big + n, 125)
+    n = n + 1
+    poke(http_big + n, 0)
+    http_str_to_buf("/api/echo", http_path, 96)
+    http_set_headers("Bearer val-os-phaseD1", "application/json")
+    http_opt_cap = 16384
+    rc_n = http_request("POST", host, port, http_path, http_big, n, http_rsp)
+    out "NETBIG body="
+    out n
+    out " status="
+    out http_last_status
+    out " bytes="
+    out rc_n
+    out "
+"
+    when rc_n <= 0 { -> 1 }
     -> 0
 }

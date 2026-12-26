@@ -1,0 +1,1093 @@
+# Val-OS Fate Passive Module Discovery & Active Enrollment Engine.
+# Lives in verified zero-overlap physical window 0x2F54800..0x2F557FF (4 KiB):
+#   0x2F54800..0x2F5487F  Registry Header (128 B, magic 0x46524547 "FREG")
+#   0x2F54880..0x2F5577F  Up to 30 Module Descriptors (128 B each, 8-byte aligned)
+#   0x2F55800..0x2F55FFF  Spare (2 KiB), strictly before Virtio-Serial DMA (0x2F56000)
+#
+# Any OS component passively declares itself with a one-liner:
+#   fr_declare(mod_id, kind, caps, init_budget, health_init)
+# Fate's global loop (fg_step) passively discovers DECLARED modules, actively links
+# them into Cert-Block + Four-Element budget scheduling, and runs closed-loop
+# cyclic self-optimization (budget scaling, idle reclamation, fault self-healing).
+#
+# Kind codes: 1=NET 2=HTTP 3=SVC 4=TIMER 5=LOG 6=IPC 7=FS 8=APP
+# State codes: 0=EMPTY 1=DECLARED 2=LINKED 3=DEGRADED 4=RECOVERED
+
+use val/fate_bus
+use val/eq_lib
+use val/space
+use val/ipc_bus
+use val/syslog
+
+# D2 capability self-description lives inside the same 128 B descriptor slot.
+# Tail counters that are small by construction are kept as u32 so the slot can
+# also hold: +92 ipc_topic_id (u32), +96 perm_level (u32), +100 cap_verbs (28 B).
+#   +64 ticks u32 | +68 opt u32 | +72 rec u32 | +76 rst u32 | +80 lat_us u32
+#   +84 cert domain u32 | +88 last epoch u32
+#   +92 ipc_topic_id u32 | +96 perm_level u32 (1=READ 2=CODE 3=OPS 4=SYS)
+#   +100..+127 cap_verbs (27 chars + NUL)
+#
+# Discovery event history (for llm events) lives in the documented spare window
+# 0x2F55800..0x2F55FFF (2 KiB): 32 B header + 24 records x 80 B.
+
+fn fr_base -> 0x2F54800
+fn fr_max_mods -> 30
+fn fr_desc idx -> 0x2F54880 + idx * 128
+fn fr_evt_base -> 0x2F55800
+fn fr_evt_max -> 24
+fn fr_evt_rec idx -> fr_evt_base() + 32 + idx * 80
+
+fn fb_r8 phys -> peek(phys - 0x600000)
+fn fb_w8 phys v {
+    poke(phys - 0x600000, v)
+    -> 0
+}
+
+fn fr_ensure_init {
+    fb_ensure_init()
+    rb = fr_base()
+    ? fb_r32(rb) == 0x46524547 -> 1
+
+    fb_w32(rb + 4, 1)
+    fb_w32(rb + 8, 0)
+    fb_w32(rb + 12, 0)
+    fb_w64(rb + 16, 0)
+    fb_w64(rb + 24, 0)
+    fb_w64(rb + 32, 0)
+    fb_w64(rb + 40, 0)
+    fb_w32(rb + 48, 0)
+    fb_w32(rb + 52, 0)
+
+    i = 0
+    loop {
+        when i >= fr_max_mods() { break }
+        da = fr_desc(i)
+        j = 0
+        loop {
+            when j >= 128 { break }
+            fb_w64(da + j, 0)
+            j = j + 8
+        }
+        i = i + 1
+    }
+
+    fb_w32(rb, 0x46524547)
+    -> 1
+}
+
+fn fr_epochs {
+    fr_ensure_init()
+    -> fb_r64(fr_base() + 16)
+}
+
+fn fr_find mod_id {
+    fr_ensure_init()
+    cnt = fb_r32(fr_base() + 8)
+    i = 0
+    loop {
+        when i >= cnt { break }
+        da = fr_desc(i)
+        ? fb_r32(da + 0) == mod_id -> i
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+# Passive declaration: OS modules call only this; no manual wiring into Fate.
+fn fr_declare mod_id kind caps init_budget health_init {
+    fr_ensure_init()
+    idx = fr_find(mod_id)
+    when idx >= 0 {
+        da = fr_desc(idx)
+        when fb_r32(da + 12) == 0 { fb_w32(da + 12, 1) }
+        -> idx
+    }
+    rb = fr_base()
+    cnt = fb_r32(rb + 8)
+    ? cnt >= fr_max_mods() -> 0 - 1
+
+    da = fr_desc(cnt)
+    when init_budget < 64 { init_budget = 64 }
+    when health_init <= 0 { health_init = 1000 }
+    when health_init > 1000 { health_init = 1000 }
+
+    fb_w32(da + 0, mod_id)
+    fb_w32(da + 4, kind)
+    fb_w32(da + 8, caps)
+    fb_w32(da + 12, 1)
+    fb_w32(da + 16, health_init)
+    fb_w32(da + 20, 0)
+    fb_w64(da + 24, init_budget)
+    fb_w64(da + 32, init_budget)
+    fb_w64(da + 40, 0)
+    fb_w64(da + 48, 0)
+    fb_w64(da + 56, 0)
+    fb_w32(da + 64, 0)
+    fb_w32(da + 68, 0)
+    fb_w32(da + 72, 0)
+    fb_w32(da + 76, 0)
+    fb_w32(da + 80, 0)
+    fb_w32(da + 84, 16 + cnt)
+    fb_w32(da + 88, 0)
+    fb_w32(da + 92, 0)
+    fb_w32(da + 96, 0)
+    j = 100
+    loop {
+        when j >= 128 { break }
+        fb_w8(da + j, 0)
+        j = j + 1
+    }
+
+    fb_w32(rb + 8, cnt + 1)
+    -> cnt
+}
+
+fn fr_report_usage mod_id delta_used latency_us err_code {
+    fr_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    da = fr_desc(idx)
+    when delta_used > 0 {
+        fb_w64(da + 40, fb_r64(da + 40) + delta_used)
+        fb_w64(da + 56, 0)
+    }
+    when latency_us >= 0 {
+        fb_w32(da + 80, latency_us)
+    }
+    when err_code != 0 {
+        fb_w32(da + 20, err_code)
+        h = fb_r32(da + 16)
+        when h > 400 { fb_w32(da + 16, h - 400) } otherwise { fb_w32(da + 16, 100) }
+    }
+    -> 1
+}
+
+fn fr_mark_fault mod_id err_code {
+    fr_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    da = fr_desc(idx)
+    fb_w32(da + 16, 200)
+    fb_w32(da + 20, err_code)
+    fb_w32(da + 12, 3)
+    -> 1
+}
+
+fn fr_budget_of mod_id {
+    fr_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r64(fr_desc(idx) + 24)
+}
+
+fn fr_print_kind kind {
+    when kind == 1 {
+        out "NET"
+        -> 0
+    }
+    when kind == 2 {
+        out "HTTP"
+        -> 0
+    }
+    when kind == 3 {
+        out "SVC"
+        -> 0
+    }
+    when kind == 4 {
+        out "TIMER"
+        -> 0
+    }
+    when kind == 5 {
+        out "LOG"
+        -> 0
+    }
+    when kind == 6 {
+        out "IPC"
+        -> 0
+    }
+    when kind == 7 {
+        out "FS"
+        -> 0
+    }
+    when kind == 9 {
+        out "DISP"
+        -> 0
+    }
+    when kind == 8 {
+        out "APP"
+        -> 0
+    }
+    out "MOD"
+    -> 0
+}
+
+fn fr_print_state st {
+    when st == 0 {
+        out "EMPTY"
+        -> 0
+    }
+    when st == 1 {
+        out "DECLARED"
+        -> 0
+    }
+    when st == 2 {
+        out "LINKED"
+        -> 0
+    }
+    when st == 3 {
+        out "DEGRADED"
+        -> 0
+    }
+    when st == 4 {
+        out "RECOVERED"
+        -> 0
+    }
+    out "UNK"
+    -> 0
+}
+
+# Active discovery & link-in: called by fg_step() on every Fate epoch.
+fn fr_discover_and_enroll {
+    fr_ensure_init()
+    rb = fr_base()
+    cnt = fb_r32(rb + 8)
+    deff = fb_r32(sp_desc(0) + 80)
+    when deff < 1000 { deff = 1000 }
+    when deff > 4000 { deff = 4000 }
+
+    newly = 0
+    i = 0
+    loop {
+        when i >= cnt { break }
+        da = fr_desc(i)
+        st = fb_r32(da + 12)
+        when st == 1 {
+            mid = fb_r32(da + 0)
+            kind = fb_r32(da + 4)
+            ib = fb_r64(da + 32)
+            when ib < 64 { ib = 64 }
+            # Four-Element + Space d_eff weighted budget assignment
+            b = ib * deff / 1000
+            min_b = ib / 2
+            when min_b < 64 { min_b = 64 }
+            max_b = ib * 4
+            when b < min_b { b = min_b }
+            when b > max_b { b = max_b }
+            fb_w64(da + 24, b)
+
+            dom = fb_r32(da + 84)
+            fb_cert_update(dom, fb_r64(da + 40), b, max_b, 0, 0, deff, 1)
+
+            fb_w32(da + 12, 2)
+            fb_w32(rb + 12, fb_r32(rb + 12) + 1)
+            newly = newly + 1
+            fr_name_put(mid, fr_evt_tmp, 0, 70)
+            fr_emit_discovery_buf(1, fr_evt_tmp)
+
+            out "[FateDiscover] linked mod="
+            out mid
+            out " kind="
+            fr_print_kind(kind)
+            out " budget="
+            out b
+            out "\n"
+        }
+        i = i + 1
+    }
+    -> newly
+}
+
+# Active cyclic self-optimization loop across all enrolled modules.
+fn fr_fate_loop_tick epoch {
+    fr_ensure_init()
+    rb = fr_base()
+    cnt = fb_r32(rb + 8)
+    fb_w64(rb + 16, fb_r64(rb + 16) + 1)
+    deff = fb_r32(sp_desc(0) + 80)
+    when deff < 1000 { deff = 1000 }
+    when deff > 4000 { deff = 4000 }
+
+    i = 0
+    loop {
+        when i >= cnt { break }
+        da = fr_desc(i)
+        st = fb_r32(da + 12)
+        when st >= 2 {
+            ib = fb_r64(da + 32)
+            when ib < 64 { ib = 64 }
+            b = fb_r64(da + 24)
+            used = fb_r64(da + 40)
+            prev_u = fb_r64(da + 48)
+            delta = used - prev_u
+            when delta < 0 { delta = 0 }
+            fb_w64(da + 48, used)
+
+            h = fb_r32(da + 16)
+            err = fb_r32(da + 20)
+
+            when st == 4 {
+                fb_w32(da + 12, 2)
+                st = 2
+            }
+
+            when h < 500 || err != 0 {
+                # Fault detected -> mark degraded then self-heal to safe baseline
+                fb_w32(da + 12, 3)
+                fb_w32(da + 76, fb_r32(da + 76) + 1)
+                fb_w64(rb + 40, fb_r64(rb + 40) + 1)
+                b = ib
+                fb_w64(da + 24, b)
+                fb_w32(da + 16, 1000)
+                fb_w32(da + 20, 0)
+                fb_w32(da + 12, 4)
+            } otherwise {
+                when delta == 0 {
+                    idle = fb_r64(da + 56) + 1
+                    fb_w64(da + 56, idle)
+                    min_b = ib / 2
+                    when min_b < 64 { min_b = 64 }
+                    when idle >= 3 && b > min_b {
+                        cut = b / 10
+                        when cut < 1 { cut = 1 }
+                        b = b - cut
+                        when b < min_b { b = min_b }
+                        fb_w64(da + 24, b)
+                        fb_w32(da + 72, fb_r32(da + 72) + 1)
+                        fb_w64(rb + 32, fb_r64(rb + 32) + 1)
+                        fb_w64(da + 56, 0)
+                    }
+                } otherwise {
+                    fb_w64(da + 56, 0)
+                    max_b = ib * 4
+                    when delta > b / 2 && b < max_b {
+                        step = ib / 4
+                        when step < 16 { step = 16 }
+                        b = b + step
+                        when b > max_b { b = max_b }
+                        fb_w64(da + 24, b)
+                    }
+                }
+            }
+
+            fb_w32(da + 64, fb_r32(da + 64) + 1)
+            fb_w32(da + 68, fb_r32(da + 68) + 1)
+            fb_w32(da + 88, epoch)
+            fb_w64(rb + 24, fb_r64(rb + 24) + 1)
+
+            dom = fb_r32(da + 84)
+            fb_cert_update(dom, used, b, ib * 4, 0, fb_r32(da + 72), deff, 1)
+        }
+        i = i + 1
+    }
+    -> cnt
+}
+
+fn fr_status_summary {
+    fr_ensure_init()
+    rb = fr_base()
+    out "FateRegistry mods="
+    out fb_r32(rb + 8)
+    out " linked="
+    out fb_r32(rb + 12)
+    out " epochs="
+    out fb_r64(rb + 16)
+    out " ticks="
+    out fb_r64(rb + 24)
+    out " reclaims="
+    out fb_r64(rb + 32)
+    out " restarts="
+    out fb_r64(rb + 40)
+    out " viol="
+    out fb_r32(rb + 48)
+    out "\n"
+    -> 0
+}
+
+fn fr_status_print {
+    fr_status_summary()
+    rb = fr_base()
+    cnt = fb_r32(rb + 8)
+    i = 0
+    loop {
+        when i >= cnt { break }
+        da = fr_desc(i)
+        out "  mod="
+        out fb_r32(da + 0)
+        out " name="
+        fr_mod_name_out(fb_r32(da + 0))
+        out " kind="
+        fr_print_kind(fb_r32(da + 4))
+        out " state="
+        fr_print_state(fb_r32(da + 12))
+        out " health="
+        out fb_r32(da + 16)
+        out " budget="
+        out fb_r64(da + 24)
+        out " used="
+        out fb_r64(da + 40)
+        out " ticks="
+        out fb_r32(da + 64)
+        out " opt="
+        out fb_r32(da + 68)
+        out " rec="
+        out fb_r32(da + 72)
+        out " rst="
+        out fb_r32(da + 76)
+        out " lat="
+        out fb_r32(da + 80)
+        out "us topic="
+        fr_topic_name_out(fb_r32(da + 92))
+        out " perm="
+        fr_perm_name_out(fb_r32(da + 96))
+        out " verbs="
+        j = 0
+        loop {
+            c = fb_r8(da + 100 + j)
+            when c == 0 { break }
+            putchar(c)
+            j = j + 1
+            when j >= 27 { break }
+        }
+        out "\n"
+        i = i + 1
+    }
+    -> 0
+}
+
+# ?? D2: capability self-description ???????????????????????????????????
+
+fn fr_mod_name_out mod_id {
+    when mod_id == 1 {
+        out "net"
+        -> 0
+    }
+    when mod_id == 2 {
+        out "http"
+        -> 0
+    }
+    when mod_id == 3 {
+        out "svcmgr"
+        -> 0
+    }
+    when mod_id == 4 {
+        out "timer"
+        -> 0
+    }
+    when mod_id == 5 {
+        out "syslog"
+        -> 0
+    }
+    when mod_id == 6 {
+        out "ipcbus"
+        -> 0
+    }
+    when mod_id == 7 {
+        out "llm"
+        -> 0
+    }
+    when mod_id == 8 {
+        out "inf-vein"
+        -> 0
+    }
+    when mod_id == 9 {
+        out "disp"
+        -> 0
+    }
+    when mod_id == 10 {
+        out "rend"
+        -> 0
+    }
+    when mod_id == 11 {
+        out "res_demo"
+        -> 0
+    }
+    out "mod"
+    out mod_id
+    -> 0
+}
+
+fn fr_name_put mod_id dst pos cap {
+    when mod_id == 1 { -> lc_put_str(dst, pos, cap, "net") }
+    when mod_id == 2 { -> lc_put_str(dst, pos, cap, "http") }
+    when mod_id == 3 { -> lc_put_str(dst, pos, cap, "svcmgr") }
+    when mod_id == 4 { -> lc_put_str(dst, pos, cap, "timer") }
+    when mod_id == 5 { -> lc_put_str(dst, pos, cap, "syslog") }
+    when mod_id == 6 { -> lc_put_str(dst, pos, cap, "ipcbus") }
+    when mod_id == 7 { -> lc_put_str(dst, pos, cap, "llm") }
+    when mod_id == 8 { -> lc_put_str(dst, pos, cap, "inf-vein") }
+    when mod_id == 9 { -> lc_put_str(dst, pos, cap, "disp") }
+    when mod_id == 10 { -> lc_put_str(dst, pos, cap, "rend") }
+    when mod_id == 11 { -> lc_put_str(dst, pos, cap, "res_demo") }
+    pos = lc_put_str(dst, pos, cap, "mod")
+    -> lc_put_int(dst, pos, cap, mod_id)
+}
+
+# Generic bounded buffer writers (dst is a buf offset).
+buf lc_num_tmp 24
+
+fn lc_put_str dst pos cap s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        when pos >= cap - 1 { break }
+        poke(dst + pos, s[i])
+        pos = pos + 1
+        i = i + 1
+    }
+    poke(dst + pos, 0)
+    -> pos
+}
+
+fn lc_put_buf dst pos cap src {
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c == 0 { break }
+        when pos >= cap - 1 { break }
+        poke(dst + pos, c)
+        pos = pos + 1
+        i = i + 1
+    }
+    poke(dst + pos, 0)
+    -> pos
+}
+
+fn lc_put_int dst pos cap num {
+    when num == 0 {
+        -> lc_put_str(dst, pos, cap, "0")
+    }
+    when num < 0 {
+        pos = lc_put_str(dst, pos, cap, "-")
+        num = 0 - num
+    }
+    n = 0
+    loop {
+        when num <= 0 { break }
+        poke(lc_num_tmp + n, 48 + (num % 10))
+        num = num / 10
+        n = n + 1
+        when n >= 20 { break }
+    }
+    loop {
+        when n <= 0 { break }
+        n = n - 1
+        when pos < cap - 1 {
+            poke(dst + pos, peek(lc_num_tmp + n))
+            pos = pos + 1
+        }
+    }
+    poke(dst + pos, 0)
+    -> pos
+}
+
+fn lc_out_buf src {
+    i = 0
+    loop {
+        c = peek(src + i)
+        when c == 0 { break }
+        putchar(c)
+        i = i + 1
+    }
+    -> i
+}
+
+fn lc_buf_eq_str src s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        ? peek(src + i) != s[i] -> 0
+        i = i + 1
+    }
+    ? peek(src + n) != 0 -> 0
+    -> 1
+}
+
+fn lc_buf_has_str src s {
+    n = len(s)
+    i = 0
+    loop {
+        when peek(src + i) == 0 { break }
+        ok = 1
+        j = 0
+        loop {
+            when j >= n { break }
+            when peek(src + i + j) != s[j] {
+                ok = 0
+                break
+            }
+            j = j + 1
+        }
+        ? ok == 1 -> 1
+        i = i + 1
+    }
+    -> 0
+}
+
+fn lc_buf_len src {
+    i = 0
+    loop {
+        when peek(src + i) == 0 { break }
+        i = i + 1
+    }
+    -> i
+}
+
+fn lc_buf_starts src s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        ? peek(src + i) != s[i] -> 0
+        i = i + 1
+    }
+    -> 1
+}
+
+# Declare topic / permission domain / capability verbs for a module.
+# verbs_ptr is a short ASCII string literal (<= 27 chars).
+fn fr_set_caps mod_id topic_id perm_level verbs_ptr {
+    fr_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    da = fr_desc(idx)
+    fb_w32(da + 92, topic_id)
+    fb_w32(da + 96, perm_level)
+    n = len(verbs_ptr)
+    when n > 27 { n = 27 }
+    i = 0
+    loop {
+        when i >= n { break }
+        fb_w8(da + 100 + i, verbs_ptr[i])
+        i = i + 1
+    }
+    fb_w8(da + 100 + n, 0)
+    -> 1
+}
+
+fn fr_topic_of mod_id {
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_desc(idx) + 92)
+}
+
+fn fr_perm_of mod_id {
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_desc(idx) + 96)
+}
+
+fn fr_domain_of mod_id {
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_desc(idx) + 84)
+}
+
+fn fr_state_of mod_id {
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_desc(idx) + 12)
+}
+
+fn fr_health_of mod_id {
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_desc(idx) + 16)
+}
+
+fn fr_err_of mod_id {
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_desc(idx) + 20)
+}
+
+fn fr_count {
+    fr_ensure_init()
+    -> fb_r32(fr_base() + 8)
+}
+
+fn fr_mod_at idx -> fb_r32(fr_desc(idx) + 0)
+fn fr_state_at idx -> fb_r32(fr_desc(idx) + 12)
+fn fr_health_at idx -> fb_r32(fr_desc(idx) + 16)
+fn fr_topic_at idx -> fb_r32(fr_desc(idx) + 92)
+fn fr_perm_at idx -> fb_r32(fr_desc(idx) + 96)
+
+fn fr_verbs_copy_at idx dst cap {
+    da = fr_desc(idx)
+    i = 0
+    loop {
+        when i >= 27 { break }
+        when i >= cap - 1 { break }
+        c = fb_r8(da + 100 + i)
+        poke(dst + i, c)
+        when c == 0 { break }
+        i = i + 1
+    }
+    poke(dst + i, 0)
+    -> i
+}
+
+fn fr_perm_name_out p {
+    when p == 1 {
+        out "READ"
+        -> 0
+    }
+    when p == 2 {
+        out "CODE"
+        -> 0
+    }
+    when p == 3 {
+        out "OPS"
+        -> 0
+    }
+    when p == 4 {
+        out "SYS"
+        -> 0
+    }
+    out "NONE"
+    -> 0
+}
+
+fn fr_topic_name_out t {
+    when t == 1 {
+        out "sys.net"
+        -> 0
+    }
+    when t == 2 {
+        out "sys.svc"
+        -> 0
+    }
+    when t == 3 {
+        out "sys.llm"
+        -> 0
+    }
+    when t == 4 {
+        out "sys.desk"
+        -> 0
+    }
+    when t == 5 {
+        out "sys.infvein"
+        -> 0
+    }
+    out "none"
+    -> 0
+}
+
+# ?? D2: discovery events (NEW_MOD / NEW_HW / NEW_FILE) ????????????????
+# History ring in spare 0x2F55800: +0 magic "FEVT", +4 seq, +8 stored count.
+buf fr_evt_tmp 80
+buf fr_evt_detail 80
+
+fn fr_evt_ensure {
+    eb = fr_evt_base()
+    ? fb_r32(eb) == 0x46564554 -> 1
+    i = 0
+    loop {
+        when i >= 2048 { break }
+        fb_w64(eb + i, 0)
+        i = i + 8
+    }
+    fb_w32(eb, 0x46564554)
+    -> 1
+}
+
+fn fr_evt_kind_put kind dst pos cap {
+    when kind == 1 { -> lc_put_str(dst, pos, cap, "NEW_MOD") }
+    when kind == 2 { -> lc_put_str(dst, pos, cap, "NEW_HW") }
+    when kind == 3 { -> lc_put_str(dst, pos, cap, "NEW_FILE") }
+    when kind == 4 { -> lc_put_str(dst, pos, cap, "NEW_NET") }
+    when kind == 5 { -> lc_put_str(dst, pos, cap, "NEW_DISP") }
+    -> lc_put_str(dst, pos, cap, "NEW_EVT")
+}
+
+# detail_ptr is a buf offset holding the detail text.
+fn fr_emit_discovery_buf kind detail_ptr {
+    fr_evt_ensure()
+    lc_put_buf(fr_evt_detail, 0, 70, detail_ptr)
+    pos = 0
+    pos = fr_evt_kind_put(kind, fr_evt_tmp, pos, 76)
+    pos = lc_put_str(fr_evt_tmp, pos, 76, ":")
+    pos = lc_put_buf(fr_evt_tmp, pos, 76, fr_evt_detail)
+
+    eb = fr_evt_base()
+    seq = fb_r32(eb + 4) + 1
+    fb_w32(eb + 4, seq)
+    slot = (seq - 1) % fr_evt_max()
+    ra = fr_evt_rec(slot)
+    fb_w32(ra + 0, seq)
+    fb_w32(ra + 4, kind)
+    i = 0
+    loop {
+        when i >= 71 { break }
+        c = peek(fr_evt_tmp + i)
+        fb_w8(ra + 8 + i, c)
+        when c == 0 { break }
+        i = i + 1
+    }
+    fb_w8(ra + 8 + i, 0)
+    cnt = fb_r32(eb + 8)
+    when cnt < fr_evt_max() { fb_w32(eb + 8, cnt + 1) }
+
+    ipcbus_pub_buf(3, 0, 7, fr_evt_tmp, pos)
+    syslog_write_buf(1, 7, kind, fr_evt_tmp)
+    -> seq
+}
+
+fn fr_emit_discovery kind detail_ptr -> fr_emit_discovery_buf(kind, detail_ptr)
+
+fn fr_evt_count {
+    fr_evt_ensure()
+    -> fb_r32(fr_evt_base() + 8)
+}
+
+fn fr_events_print {
+    fr_evt_ensure()
+    eb = fr_evt_base()
+    cnt = fb_r32(eb + 8)
+    seq = fb_r32(eb + 4)
+    out "LLM events stored="
+    out cnt
+    out " seq="
+    out seq
+    out " topic=sys.llm\n"
+    start = seq - cnt
+    i = 0
+    loop {
+        when i >= cnt { break }
+        ra = fr_evt_rec((start + i) % fr_evt_max())
+        out "  #"
+        out fb_r32(ra + 0)
+        out " "
+        j = 0
+        loop {
+            c = fb_r8(ra + 8 + j)
+            when c == 0 { break }
+            putchar(c)
+            j = j + 1
+        }
+        out "\n"
+        i = i + 1
+    }
+    -> cnt
+}
+
+
+# ---- Fate Passive Resource Harvesting & Unified Auto-Management ----
+# 32-slot passive resource pool (32 x 64 B = 2048 B userspace buf, zero overlap).
+buf fr_res_tbl 2048
+buf fr_res_name_tmp 32
+fr_res_inited = 0
+fr_res_epochs = 0
+fr_res_global_pressure = 0
+fr_res_total_wd = 0
+fr_res_discovered_cnt = 0
+
+fn fr_res_slot idx -> fr_res_tbl + idx * 64
+
+fn fr_res_find res_id {
+    i = 0
+    loop {
+        when i >= 32 { break }
+        ? peek32(fr_res_slot(i)) == res_id -> i
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn fr_res_register res_id res_class mod_id prio is_on name {
+    ? res_id <= 0 -> 0 - 1
+    idx = fr_res_find(res_id)
+    when idx < 0 {
+        i = 0
+        loop {
+            when i >= 32 { break }
+            when peek32(fr_res_slot(i)) == 0 {
+                idx = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    ? idx < 0 -> 0 - 1
+    sa = fr_res_slot(idx)
+    when peek32(sa) == 0 {
+        poke32(sa + 16, 400)
+        poke32(sa + 20, 200)
+        poke32(sa + 24, 150)
+        poke32(sa + 28, 800)
+        poke32(sa + 36, 0)
+        poke32(sa + 40, 0)
+    }
+    poke32(sa, res_id)
+    poke32(sa + 4, res_class)
+    poke32(sa + 8, mod_id)
+    poke32(sa + 12, m_clamp(prio, 100, 1000))
+    poke32(sa + 32, is_on)
+    lc_put_str(sa + 44, 0, 19, name)
+    -> idx
+}
+
+fn fr_res_update res_id demand usage pressure is_on {
+    idx = fr_res_find(res_id)
+    ? idx < 0 -> 0
+    sa = fr_res_slot(idx)
+    poke32(sa + 16, m_clamp(demand, 0, 1000))
+    poke32(sa + 20, m_clamp(usage, 0, 1000))
+    poke32(sa + 24, m_clamp(pressure, 0, 1000))
+    when is_on >= 0 { poke32(sa + 32, is_on) }
+    -> 1
+}
+
+fn fr_res_ensure {
+    ? fr_res_inited == 1 -> 1
+    fr_res_inited = 1
+    i = 0
+    loop {
+        when i >= 2048 { break }
+        poke(fr_res_tbl + i, 0)
+        i = i + 1
+    }
+    fr_res_register(1, 1, 0, 800, 1, "cpu")
+    fr_res_register(2, 2, 0, 750, 1, "space_mem")
+    fr_res_register(3, 3, 0, 650, 0, "gpu_vring")
+    fr_res_register(4, 4, 1, 600, 1, "net")
+    -> 1
+}
+
+fn fr_res_share_of res_id {
+    fr_res_ensure()
+    idx = fr_res_find(res_id)
+    ? idx < 0 -> 800
+    -> peek32(fr_res_slot(idx) + 28)
+}
+
+fn fr_res_online_of res_id {
+    fr_res_ensure()
+    idx = fr_res_find(res_id)
+    ? idx < 0 -> 0
+    -> peek32(fr_res_slot(idx) + 32)
+}
+
+fn fr_harvest_all {
+    fr_res_ensure()
+    fr_res_epochs = fr_res_epochs + 1
+    tr = m_clamp(tile.ratio(), 0, 1000)
+    fr_res_update(1, 350 + tr / 2, tr, tr, 1)
+    sb = sp_base()
+    fc = fb_r32(sb + 52)
+    tc = fb_r32(sb + 20)
+    when tc <= 0 { tc = 160 }
+    mp = ((tc - fc) * 1000) / tc
+    fr_res_update(2, 300 + mp / 2, mp, mp, 1)
+    gon = 0
+    when gpu.ready() != 0 || gpu.backend() != 0 { gon = 1 }
+    fr_res_update(3, 300, gon * 200, 100, gon)
+    nh = fr_health_of(1)
+    when nh <= 0 { nh = 1000 }
+    np = 1000 - nh
+    fr_res_update(4, 300 + np / 2, 200 + np / 2, np, 1)
+
+    sp = 0
+    mx = 0
+    cn = 0
+    tw = 0
+    cp = 0
+    nd = 0
+    i = 0
+    loop {
+        when i >= 32 { break }
+        sa = fr_res_slot(i)
+        when peek32(sa) != 0 {
+            fl = peek32(sa + 40)
+            when fl % 2 == 0 {
+                poke32(sa + 40, fl + 1)
+                fr_res_discovered_cnt = fr_res_discovered_cnt + 1
+                mid = peek32(sa + 8)
+                when mid > 0 { fr_declare(mid, 8, 16, 1024, 1000) }
+                lc_put_buf(fr_res_name_tmp, 0, 20, sa + 44)
+                fr_emit_discovery_buf(2, fr_res_name_tmp)
+            }
+            when peek32(sa + 32) != 0 {
+                rc = peek32(sa + 4)
+                ps = peek32(sa + 24)
+                sp = sp + ps
+                when ps > mx { mx = ps }
+                cn = cn + 1
+                w = (peek32(sa + 16) * peek32(sa + 12)) / 500
+                when w < 50 { w = 50 }
+                tw = tw + w
+                when rc == 1 { cp = ps }
+                when rc == 4 && ps >= 400 { nd = 1 }
+            }
+        }
+        i = i + 1
+    }
+    ap = 0
+    when cn > 0 { ap = sp / cn }
+    fr_res_global_pressure = m_clamp((ap * 600 + mx * 400) / 1000, 0, 1000)
+    fr_res_total_wd = tw
+    sds = eq_sys_res_share(cp, fc * 4, nd, gon)
+    i = 0
+    loop {
+        when i >= 32 { break }
+        sa = fr_res_slot(i)
+        when peek32(sa) != 0 && peek32(sa + 32) != 0 {
+            sh = eq_res_alloc_share(peek32(sa + 16), peek32(sa + 12), peek32(sa + 24), tw, fr_res_global_pressure)
+            when peek32(sa + 4) == 5 { sh = m_clamp((sh * 550 + sds * 450) / 1000, 200, 1000) }
+            poke32(sa + 28, sh)
+            poke32(sa + 36, peek32(sa + 36) + 1)
+        }
+        i = i + 1
+    }
+    -> cn
+}
+
+fn fr_res_demo_attach {
+    fr_res_ensure()
+    fr_res_register(20, 7, 11, 880, 1, "custom_npu")
+    -> fr_res_update(20, 920, 840, 800, 1)
+}
+
+fn fr_res_status_print {
+    fr_res_ensure()
+    out "FateResources ep="
+    out fr_res_epochs
+    out " disc="
+    out fr_res_discovered_cnt
+    out " gpress="
+    out fr_res_global_pressure
+    out " twd="
+    out fr_res_total_wd
+    out "
+"
+    i = 0
+    loop {
+        when i >= 32 { break }
+        sa = fr_res_slot(i)
+        when peek32(sa) != 0 {
+            out "  id="
+            out peek32(sa)
+            out " "
+            lc_out_buf(sa + 44)
+            out " cls="
+            out peek32(sa + 4)
+            out " on="
+            out peek32(sa + 32)
+            out " pr="
+            out peek32(sa + 12)
+            out " dm="
+            out peek32(sa + 16)
+            out " ps="
+            out peek32(sa + 24)
+            out " share="
+            out peek32(sa + 28)
+            out " h="
+            out peek32(sa + 36)
+            out "
+"
+        }
+        i = i + 1
+    }
+    -> 0
+}

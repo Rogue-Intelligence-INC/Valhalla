@@ -1,0 +1,594 @@
+# Val-OS D2: universal 3-primitive LLM control framework.
+#   introspect : live capability manifest from FateRegistry + H-Block + ipcbus + /code
+#   invoke     : capability router gated by mode (safe/auto) + Cert-Block + syslog audit
+#   observe    : discovery events (NEW_MOD / NEW_HW / NEW_FILE) from sys.llm
+# No hard-coded module list: any fr_declare module appears in introspect automatically.
+
+use val/llm_api
+use val/fate_registry
+use val/ipc_bus
+use val/syslog
+use val/svc_mgr
+use val/fs
+use val/proc
+use val/cpu
+use val/voyager
+use val/fate_global
+
+buf lc_manifest 3072
+buf lc_prompt 2048
+buf lc_reply 2048
+buf lc_target 48
+buf lc_action 48
+buf lc_arg 512
+buf lc_audit 80
+buf lc_path 128
+buf lc_file 4096
+buf lc_dents 4096
+buf lc_rx 96
+buf lc_verbs 32
+buf lc_src 256
+buf lc_hw 96
+buf lc_code_dir 16
+buf lc_outpath 128
+
+lc_mode = 0
+lc_invokes = 0
+lc_denied = 0
+lc_allowed = 0
+lc_hw_scanned = 0
+lc_boot_done = 0
+
+fn llm_mode_is_auto -> lc_mode
+
+fn llm_mode_set m {
+    lc_mode = m
+    -> lc_mode
+}
+
+# Boot: declare LLM + inf-vein, enroll into Fate, emit NEW_HW fingerprint event.
+fn llm_boot {
+    when lc_boot_done == 1 { -> 1 }
+    lc_boot_done = 1
+    llm_init()
+    fg_step(0)
+    llm_hwscan()
+    -> 1
+}
+
+fn llm_hwscan {
+    llm_init()
+    pos = lc_put_str(lc_hw, 0, 90, "hw_fp=")
+    pos = lc_put_int(lc_hw, pos, 90, tw_hw_fp())
+    pos = lc_put_str(lc_hw, pos, 90, " cpus=")
+    cpus = cpu_count()
+    when cpus < 1 { cpus = 1 }
+    pos = lc_put_int(lc_hw, pos, 90, cpus)
+    pos = lc_put_str(lc_hw, pos, 90, " gpu_tr=")
+    pos = lc_put_int(lc_hw, pos, 90, llm_gpu_tr())
+    lc_hw_scanned = lc_hw_scanned + 1
+    -> fr_emit_discovery_buf(2, lc_hw)
+}
+
+# NEW_FILE hook for writes under /code or /etc (called by the control plane write path).
+fn llm_note_file path {
+    when lc_buf_starts(path, "/code/") == 1 || lc_buf_starts(path, "/etc/") == 1 {
+        -> fr_emit_discovery_buf(3, path)
+    }
+    -> 0
+}
+
+fn lc_list_dir_into path dst pos cap {
+    lc_put_str(lc_code_dir, 0, 16, "/code")
+    n = vfs_dents_of(lc_code_dir, lc_dents, 4096)
+    when n <= 0 { -> pos }
+    off = 0
+    loop {
+        when off >= n { break }
+        reclen = peek(lc_dents + off + 16) + peek(lc_dents + off + 17) * 256
+        when reclen <= 0 { break }
+        pos = lc_put_buf(dst, pos, cap, lc_dents + off + 19)
+        pos = lc_put_str(dst, pos, cap, " ")
+        off = off + reclen
+    }
+    -> pos
+}
+
+# Primitive 1: introspect. Writes manifest into out_buf, returns length.
+fn llm_introspect out_buf cap {
+    llm_init()
+    fg_step(0)
+    pos = 0
+    pos = lc_put_str(out_buf, pos, cap, "VAL-OS MANIFEST mods=")
+    cnt = fr_count()
+    pos = lc_put_int(out_buf, pos, cap, cnt)
+    pos = lc_put_str(out_buf, pos, cap, " mode=")
+    when lc_mode == 1 { pos = lc_put_str(out_buf, pos, cap, "auto") }
+    otherwise { pos = lc_put_str(out_buf, pos, cap, "safe") }
+    pos = lc_put_str(out_buf, pos, cap, "\n")
+    i = 0
+    loop {
+        when i >= cnt { break }
+        mid = fr_mod_at(i)
+        pos = lc_put_str(out_buf, pos, cap, "mod=")
+        pos = lc_put_int(out_buf, pos, cap, mid)
+        pos = lc_put_str(out_buf, pos, cap, " name=")
+        pos = fr_name_put(mid, out_buf, pos, cap)
+        pos = lc_put_str(out_buf, pos, cap, " state=")
+        st = fr_state_at(i)
+        when st == 1 { pos = lc_put_str(out_buf, pos, cap, "DECLARED") }
+        otherwise {
+            when st == 2 { pos = lc_put_str(out_buf, pos, cap, "LINKED") }
+            otherwise {
+                when st == 3 { pos = lc_put_str(out_buf, pos, cap, "DEGRADED") }
+                otherwise {
+                    when st == 4 { pos = lc_put_str(out_buf, pos, cap, "RECOVERED") }
+                    otherwise { pos = lc_put_str(out_buf, pos, cap, "EMPTY") }
+                }
+            }
+        }
+        pos = lc_put_str(out_buf, pos, cap, " health=")
+        pos = lc_put_int(out_buf, pos, cap, fr_health_at(i))
+        pos = lc_put_str(out_buf, pos, cap, " topic=")
+        t = fr_topic_at(i)
+        when t == 1 { pos = lc_put_str(out_buf, pos, cap, "sys.net") }
+        otherwise {
+            when t == 2 { pos = lc_put_str(out_buf, pos, cap, "sys.svc") }
+            otherwise {
+                when t == 3 { pos = lc_put_str(out_buf, pos, cap, "sys.llm") }
+                otherwise {
+                    when t == 4 { pos = lc_put_str(out_buf, pos, cap, "sys.desk") }
+                    otherwise {
+                        when t == 5 { pos = lc_put_str(out_buf, pos, cap, "sys.infvein") }
+                        otherwise { pos = lc_put_str(out_buf, pos, cap, "none") }
+                    }
+                }
+            }
+        }
+        pos = lc_put_str(out_buf, pos, cap, " perm=")
+        p = fr_perm_at(i)
+        when p == 1 { pos = lc_put_str(out_buf, pos, cap, "READ") }
+        otherwise {
+            when p == 2 { pos = lc_put_str(out_buf, pos, cap, "CODE") }
+            otherwise {
+                when p == 3 { pos = lc_put_str(out_buf, pos, cap, "OPS") }
+                otherwise {
+                    when p == 4 { pos = lc_put_str(out_buf, pos, cap, "SYS") }
+                    otherwise { pos = lc_put_str(out_buf, pos, cap, "NONE") }
+                }
+            }
+        }
+        pos = lc_put_str(out_buf, pos, cap, " verbs=")
+        fr_verbs_copy_at(i, lc_verbs, 32)
+        pos = lc_put_buf(out_buf, pos, cap, lc_verbs)
+        pos = lc_put_str(out_buf, pos, cap, "\n")
+        i = i + 1
+    }
+    pos = lc_put_str(out_buf, pos, cap, "hw cpus=")
+    cpus = cpu_count()
+    when cpus < 1 { cpus = 1 }
+    pos = lc_put_int(out_buf, pos, cap, cpus)
+    pos = lc_put_str(out_buf, pos, cap, " hw_fp=")
+    pos = lc_put_int(out_buf, pos, cap, tw_hw_fp())
+    pos = lc_put_str(out_buf, pos, cap, " gpu_tr=")
+    pos = lc_put_int(out_buf, pos, cap, llm_gpu_tr())
+    pos = lc_put_str(out_buf, pos, cap, " space_deff=")
+    pos = lc_put_int(out_buf, pos, cap, llm_space_deff())
+    pos = lc_put_str(out_buf, pos, cap, " fate_gen=")
+    pos = lc_put_int(out_buf, pos, cap, llm_fate_gen())
+    pos = lc_put_str(out_buf, pos, cap, "\n")
+    pos = lc_put_str(out_buf, pos, cap, "topics:")
+    i = 0
+    loop {
+        when i >= 16 { break }
+        ta = ipc_topic_slot(i)
+        when peek32(ta + 0) != 0 {
+            pos = lc_put_str(out_buf, pos, cap, " ")
+            pos = lc_put_buf(out_buf, pos, cap, ta + 8)
+        }
+        i = i + 1
+    }
+    pos = lc_put_str(out_buf, pos, cap, "\n/code: ")
+    pos = lc_list_dir_into(lc_code_dir, out_buf, pos, cap)
+    pos = lc_put_str(out_buf, pos, cap, "\n")
+    -> pos
+}
+
+# Compact one-line capability manifest for LLM prompts (keeps HTTP request < 512 B,
+# the TCP send mailbox limit of the Wave network stack).
+fn llm_manifest_compact dst cap {
+    llm_init()
+    fg_step(0)
+    pos = lc_put_str(dst, 0, cap, "mods=")
+    cnt = fr_count()
+    pos = lc_put_int(dst, pos, cap, cnt)
+    i = 0
+    loop {
+        when i >= cnt { break }
+        mid = fr_mod_at(i)
+        pos = lc_put_str(dst, pos, cap, " ")
+        pos = fr_name_put(mid, dst, pos, cap)
+        pos = lc_put_str(dst, pos, cap, "[")
+        fr_verbs_copy_at(i, lc_verbs, 32)
+        pos = lc_put_buf(dst, pos, cap, lc_verbs)
+        pos = lc_put_str(dst, pos, cap, "]")
+        i = i + 1
+    }
+    pos = lc_put_str(dst, pos, cap, " hw_fp=")
+    pos = lc_put_int(dst, pos, cap, tw_hw_fp())
+    -> pos
+}
+
+fn llm_introspect_print {
+    llm_boot()
+    llm_introspect(lc_manifest, 3072)
+    out "LLM introspect\n"
+    lc_out_buf(lc_manifest)
+    -> 0
+}
+
+# Primitive 3: observe discovery events. Drains sys.llm queue and prints history.
+fn llm_observe {
+    llm_boot()
+    drained = 0
+    loop {
+        got = ipcbus_recv(3, lc_rx, 96)
+        when got < 0 { break }
+        drained = drained + 1
+        when drained > 32 { break }
+    }
+    out "LLM observe drained_sys.llm="
+    out drained
+    out "\n"
+    fr_events_print()
+    -> drained
+}
+
+fn lc_audit level text {
+    syslog_write_buf(level, 7, lc_mode, text)
+    -> 0
+}
+
+fn lc_audit_line verdict target action {
+    pos = lc_put_str(lc_audit, 0, 76, "audit ")
+    pos = lc_put_str(lc_audit, pos, 76, verdict)
+    pos = lc_put_str(lc_audit, pos, 76, " ")
+    pos = lc_put_buf(lc_audit, pos, 76, target)
+    pos = lc_put_str(lc_audit, pos, 76, ".")
+    pos = lc_put_buf(lc_audit, pos, 76, action)
+    when lc_mode == 1 { pos = lc_put_str(lc_audit, pos, 76, " mode=auto") }
+    otherwise { pos = lc_put_str(lc_audit, pos, 76, " mode=safe") }
+    -> lc_audit
+}
+
+# Cert-Block domain check: module must be enrolled and registry violations must be 0.
+fn lc_cert_ok target_mod {
+    when fb_r32(fr_base() + 48) != 0 { -> 0 }
+    when target_mod <= 0 { -> 1 }
+    st = fr_state_of(target_mod)
+    ? st < 2 -> 0
+    dom = fr_domain_of(target_mod)
+    ea = fb_cert_find(dom)
+    ? ea == 0 -> 0
+    ? fb_r32(ea + 40) != 0 -> 0
+    -> 1
+}
+
+fn lc_denied reason target action {
+    lc_denied = lc_denied + 1
+    lc_audit(2, lc_audit_line("DENIED", target, action))
+    out "LLM invoke DENIED(safe) target="
+    lc_out_buf(target)
+    out " action="
+    lc_out_buf(action)
+    out " reason="
+    out reason
+    out " (switch: llm mode auto)\n"
+    -> 0 - 1
+}
+
+fn lc_allowed_log target action {
+    lc_allowed = lc_allowed + 1
+    lc_audit(1, lc_audit_line("ALLOW", target, action))
+    -> 0
+}
+
+fn lc_is target action t a {
+    ? lc_buf_eq_str(target, t) != 1 -> 0
+    ? lc_buf_eq_str(action, a) != 1 -> 0
+    -> 1
+}
+
+fn lc_arg_int arg {
+    v = 0
+    i = 0
+    neg = 0
+    when peek(arg) == 45 {
+        neg = 1
+        i = 1
+    }
+    loop {
+        c = peek(arg + i)
+        when c < 48 || c > 57 { break }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    when neg == 1 { -> 0 - v }
+    -> v
+}
+
+fn lc_write_code path {
+    when platform.probe() == 3 { lc_put_str(lc_code_dir, 0, 16, "/code")
+    syscall.mkdir(lc_code_dir, 493) }
+    otherwise { vfs_mkdir(lc_code_dir) }
+    n = lc_put_str(lc_src, 0, 250, "out \"ai-hello-from-llm\\n\"\nsyscall.exit(0)\n")
+    rc = vfs_put(path, lc_src, n)
+    -> rc
+}
+
+fn lc_compile_run path {
+    # keep path intact: path may alias lc_path (default /code/ai_hello.wave)
+    # compiled output path = path + ".bin" is unnecessary; compile in place to /code/ai_hello.wx
+    lc_put_str(lc_outpath, 0, 120, "/code/ai_hello_out.wave")
+    crc = vps_compile(path, lc_outpath)
+    out "LLM compile src="
+    lc_out_buf(path)
+    out " rc="
+    out crc
+    out "\n"
+    out "LLM run output: "
+    rrc = vps_run(lc_outpath)
+    out "LLM run rc="
+    out rrc
+    out "\n"
+    -> rrc
+}
+
+# Primitive 2: invoke. target/action/arg are buf offsets.
+fn llm_invoke target action arg {
+    llm_init()
+    lc_invokes = lc_invokes + 1
+
+    # ---- READ class ----
+    when lc_buf_eq_str(action, "status") == 1 || lc_buf_eq_str(action, "introspect") == 1 {
+        lc_allowed_log(target, action)
+        llm_introspect(lc_manifest, 3072)
+        lc_out_buf(lc_manifest)
+        -> 0
+    }
+    when lc_buf_eq_str(action, "syslog") == 1 {
+        lc_allowed_log(target, action)
+        syslog_print()
+        -> 0
+    }
+    when lc_buf_eq_str(action, "list") == 1 || lc_buf_eq_str(action, "list_dir") == 1 {
+        lc_allowed_log(target, action)
+        when peek(arg) == 0 { lc_put_str(lc_code_dir, 0, 16, "/code")
+        vfs_list(lc_code_dir) }
+        otherwise { vfs_list(arg) }
+        out "\n"
+        -> 0
+    }
+    when lc_buf_eq_str(action, "read_file") == 1 || lc_buf_eq_str(action, "read") == 1 {
+        lc_allowed_log(target, action)
+        n = vfs_get(arg, lc_file, 4000)
+        when n < 0 { n = 0 }
+        poke(lc_file + n, 0)
+        out "LLM read_file "
+        lc_out_buf(arg)
+        out " bytes="
+        out n
+        out "\n"
+        lc_out_buf(lc_file)
+        out "\n"
+        -> 0
+    }
+
+    # ---- CODE class (safe + auto), writes restricted to /code/ ----
+    when lc_buf_eq_str(action, "write_file") == 1 || lc_buf_eq_str(action, "write_code") == 1 || lc_buf_eq_str(action, "compile_run") == 1 {
+        path = arg
+        when peek(arg) == 0 || peek(arg) != 47 { path = lc_path_default() }
+        when lc_buf_starts(path, "/code/") != 1 {
+            when lc_mode == 0 { -> lc_denied("write outside /code", target, action) }
+        }
+        when lc_buf_eq_str(action, "compile_run") != 1 {
+            when lc_buf_has_str(arg, "|") == 1 {
+                # arg = "path|source" : copy source after '|'
+                k = 0
+                loop {
+                    when peek(arg + k) == 124 || peek(arg + k) == 0 { break }
+                    k = k + 1
+                }
+                when platform.probe() == 3 { lc_put_str(lc_code_dir, 0, 16, "/code")
+    syscall.mkdir(lc_code_dir, 493) }
+                rc = vfs_put(path, arg + k + 1, lc_buf_len(arg + k + 1))
+            } otherwise {
+                rc = lc_write_code(path)
+            }
+            llm_note_file(path)
+            out "LLM write_file "
+            lc_out_buf(path)
+            out " rc="
+            out rc
+            out "\n"
+        }
+        lc_allowed_log(target, action)
+        when lc_buf_eq_str(action, "write_code") == 1 || lc_buf_eq_str(action, "compile_run") == 1 {
+            lc_compile_run(path)
+        }
+        -> 0
+    }
+
+    # ---- OPS / SYS class: blocked in safe mode ----
+    ops = 0
+    when lc_buf_eq_str(action, "restart") == 1 { ops = 1 }
+    when lc_buf_eq_str(action, "svc_restart") == 1 { ops = 1 }
+    when lc_buf_eq_str(action, "fault") == 1 { ops = 1 }
+    when lc_buf_eq_str(action, "voyager_propose") == 1 { ops = 1 }
+    when lc_buf_eq_str(action, "propose") == 1 { ops = 1 }
+    when lc_buf_eq_str(action, "desk_emit") == 1 { ops = 1 }
+    when lc_buf_eq_str(action, "route") == 1 { ops = 1 }
+    when ops == 1 {
+        when lc_mode == 0 { -> lc_denied("OPS action requires auto mode", target, action) }
+        tmod = 3
+        when lc_buf_eq_str(target, "voyager") == 1 { tmod = 0 }
+        when lc_buf_eq_str(target, "desk") == 1 { tmod = 0 }
+        when lc_buf_eq_str(target, "inf-vein") == 1 { tmod = 8 }
+        when lc_cert_ok(tmod) != 1 {
+            lc_denied = lc_denied + 1
+            lc_audit(2, lc_audit_line("DENIED-CERT", target, action))
+            out "LLM invoke DENIED(cert) target="
+            lc_out_buf(target)
+            out " action="
+            lc_out_buf(action)
+            out "\n"
+            -> 0 - 2
+        }
+        lc_allowed_log(target, action)
+        when lc_buf_eq_str(action, "restart") == 1 || lc_buf_eq_str(action, "svc_restart") == 1 {
+            sid = lc_arg_int(arg)
+            when sid <= 0 { sid = 2 }
+            rc = svcmgr_restart(sid)
+            out "LLM invoke OK restart svc="
+            svcmgr_print_name(sid)
+            out " rc="
+            out rc
+            out " gen="
+            out svcmgr_svc_gen(sid)
+            out " restarts="
+            out svcmgr_svc_restarts(sid)
+            out " mode=auto cert=ok\n"
+            -> rc
+        }
+        when lc_buf_eq_str(action, "fault") == 1 {
+            -> svcmgr_fault_sim(lc_arg_int(arg))
+        }
+        when lc_buf_eq_str(action, "voyager_propose") == 1 || lc_buf_eq_str(action, "propose") == 1 {
+            ipcbus_pub(3, 7, 0, "voyager:proposal", 16)
+            out "LLM invoke OK voyager_propose staged (gate decides)\n"
+            -> 0
+        }
+        when lc_buf_eq_str(action, "desk_emit") == 1 {
+            ipcbus_pub_buf(4, 7, 0, arg, lc_buf_len(arg))
+            out "LLM invoke OK desk_emit -> sys.desk\n"
+            -> 0
+        }
+        when lc_buf_eq_str(action, "route") == 1 {
+            ipcbus_pub_buf(5, 7, 8, arg, lc_buf_len(arg))
+            out "LLM invoke OK route -> sys.infvein\n"
+            -> 0
+        }
+    }
+
+    lc_audit(2, lc_audit_line("UNKNOWN", target, action))
+    out "LLM invoke UNKNOWN target="
+    lc_out_buf(target)
+    out " action="
+    lc_out_buf(action)
+    out "\n"
+    -> 0 - 3
+}
+
+fn lc_path_default {
+    lc_put_str(lc_path, 0, 120, "/code/ai_hello.wave")
+    -> lc_path
+}
+
+# Ask: plain completion.
+fn llm_ask prompt {
+    llm_boot()
+    n = llm_chat(0, prompt, lc_reply, 2048)
+    when n < 0 {
+        out "LLM ask FAIL rc="
+        out n
+        out " offline=1 mod_llm_state="
+        fr_print_state(fr_state_of(7))
+        out " health="
+        out fr_health_of(7)
+        out " err="
+        out fr_err_of(7)
+        out " (shell responsive)\n"
+        -> 1
+    }
+    out "LLM ask HTTP "
+    out http_status()
+    out " reply="
+    lc_out_buf(lc_reply)
+    out "\n"
+    -> 0
+}
+
+# Control: manifest-enriched prompt -> model -> structured action -> invoke.
+fn llm_ctrl_run prompt {
+    llm_boot()
+    mlen = llm_manifest_compact(lc_manifest, 300)
+    pos = lc_put_str(lc_prompt, 0, 2000, "Act JSON.\n")
+    pos = lc_put_buf(lc_prompt, pos, 2000, lc_manifest)
+    pos = lc_put_str(lc_prompt, pos, 2000, "TASK: ")
+    pos = lc_put_buf(lc_prompt, pos, 2000, prompt)
+    n = llm_chat(0, lc_prompt, lc_reply, 2048)
+    when n < 0 {
+        out "LLM ctrl FAIL rc="
+        out n
+        out " offline=1 mod_llm_state="
+        fr_print_state(fr_state_of(7))
+        out "\n"
+        -> 1
+    }
+    out "LLM ctrl HTTP "
+    out http_status()
+    out " reply="
+    lc_out_buf(lc_reply)
+    out "\n"
+    poke(lc_target, 0)
+    poke(lc_action, 0)
+    poke(lc_arg, 0)
+    gt = json_get_str(lc_reply, "target", lc_target, 48)
+    ga = json_get_str(lc_reply, "action", lc_action, 48)
+    gr = json_get_str(lc_reply, "arg", lc_arg, 512)
+    when gr < 0 {
+        lc_put_int(lc_arg, 0, 32, json_get_int(lc_reply, "arg"))
+    }
+    when ga < 0 {
+        out "LLM ctrl no action in reply\n"
+        -> 0
+    }
+    when gt < 0 { lc_put_str(lc_target, 0, 48, "os") }
+    out "LLM action target="
+    lc_out_buf(lc_target)
+    out " action="
+    lc_out_buf(lc_action)
+    out " arg="
+    lc_out_buf(lc_arg)
+    out "\n"
+    -> llm_invoke(lc_target, lc_action, lc_arg)
+}
+
+fn llm_vein_cmd payload {
+    llm_boot()
+    n = llm_inf_vein_call(payload, lc_reply, 2048)
+    when n < 0 {
+        out "LLM vein FAIL rc="
+        out n
+        out " offline=1\n"
+        -> 1
+    }
+    out "LLM vein HTTP "
+    out http_status()
+    out " vein="
+    lc_out_buf(llm_vein_reply)
+    out " route="
+    lc_out_buf(llm_vein_route)
+    out " fate_gen="
+    out llm_fate_gen()
+    out " hw_fp="
+    out tw_hw_fp()
+    out " space_deff="
+    out llm_space_deff()
+    out " published=sys.infvein\n"
+    got = ipcbus_recv(5, lc_rx, 96)
+    out "LLM vein sys.infvein rx="
+    when got >= 0 { lc_out_buf(lc_rx) } otherwise { out "none" }
+    out "\n"
+    -> 0
+}

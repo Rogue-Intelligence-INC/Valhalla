@@ -2,12 +2,13 @@
 # Inbound waits answer ARP before TCP.
 
 use val/hw
+use val/eq_lib
 use val/dev
 use val/wifi
 
 buf net_frame 0x0800
 buf net_pkt 0x0800
-buf net_pay 512
+buf net_pay 1600
 buf net_mac 8
 buf net_gwmac 8
 buf net_bcast 8
@@ -1287,6 +1288,155 @@ fn net_tcp_csum n {
     -> 65535 - s
 }
 
+
+# ---- NetAdapt: Fate-native TCP adaptation state (Wave buf, survives nsvc reloads) ----
+# Layout (i32):
+#  0 magic 0x4E414450  4 srtt  8 rttvar  12 rto  16 tx_mss  20 max_retries
+#  24 connects  28 ok_cnt  32 retransmits  36 timeouts  40 rst_cnt  44 loss_permille
+#  48 last_sport  52 last_isn  56 opt_epochs  60 tx_bytes  64 rx_bytes
+#  68 sport_gen  72 seq_seed  76 link_state (0 ok / 1 degraded)  80 base_mss
+#  84 sends  88 prev_bad  92 reported_state
+buf net_adapt 256
+
+fn na_r off { -> peek32(net_adapt + off) }
+fn na_w off v { poke32(net_adapt + off, v) }
+
+fn na_ensure {
+    when na_r(0) == 1312900176 { -> 1 }
+    i = 0
+    loop {
+        when i >= 256 { break }
+        poke32(net_adapt + i, 0)
+        i = i + 4
+    }
+    na_w(0, 1312900176)
+    na_w(12, 1500)
+    na_w(16, 1200)
+    na_w(20, 3)
+    na_w(80, 1200)
+    -> 1
+}
+
+fn na_epoch {
+    -> peek64(0x2F03000 + 16 - 0x600000)
+}
+
+fn na_mod_health {
+    rb = 0x2F54800
+    cnt = peek32(rb + 8 - 0x600000)
+    when cnt <= 0 || cnt > 30 { -> 1000 }
+    i = 0
+    loop {
+        when i >= cnt { break }
+        da = rb + 128 + i * 128
+        when peek32(da - 0x600000) == 1 {
+            -> peek32(da + 16 - 0x600000)
+        }
+        i = i + 1
+    }
+    -> 1000
+}
+
+fn na_report delta err lat {
+    rb = 0x2F54800
+    cnt = peek32(rb + 8 - 0x600000)
+    when cnt <= 0 || cnt > 30 { -> 0 }
+    i = 0
+    loop {
+        when i >= cnt { break }
+        da = rb + 128 + i * 128
+        when peek32(da - 0x600000) == 1 {
+            when delta > 0 {
+                poke64(da + 40 - 0x600000, peek64(da + 40 - 0x600000) + delta)
+                poke64(da + 56 - 0x600000, 0)
+            }
+            when lat >= 0 { poke32(da + 80 - 0x600000, lat) }
+            when err != 0 {
+                poke32(da + 20 - 0x600000, err)
+                h = peek32(da + 16 - 0x600000)
+                when h > 400 { poke32(da + 16 - 0x600000, h - 400) } otherwise { poke32(da + 16 - 0x600000, 100) }
+            }
+            -> 1
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn na_loss_recompute {
+    bad = na_r(32) + na_r(36) + na_r(40)
+    good = na_r(28) + na_r(84)
+    den = good + bad
+    when den < 1 { den = 1 }
+    lp = bad * 1000 / den
+    when lp > 1000 { lp = 1000 }
+    na_w(44, lp)
+    -> lp
+}
+
+fn na_retune {
+    lp = na_loss_recompute()
+    h = na_mod_health()
+    mss = eq_net_chunk(na_r(80), lp, na_r(4))
+    na_w(16, mss)
+    na_w(20, eq_net_retries(lp, h))
+    when na_r(4) > 0 {
+        na_w(12, eq_net_rto(na_r(4), na_r(8)))
+    }
+    -> mss
+}
+
+fn na_sample sample {
+    when sample < 1 { sample = 1 }
+    sr = eq_net_srtt(na_r(4), sample)
+    rv = eq_net_rttvar(na_r(8), sr, sample)
+    na_w(4, sr)
+    na_w(8, rv)
+    na_w(12, eq_net_rto(sr, rv))
+    -> sr
+}
+
+fn na_rto {
+    v = na_r(12)
+    when v < 200 { v = 1500 }
+    -> v
+}
+
+# Closed-loop Fate-1 tick. Called from nsvc syscall 66, invoked by fg_step.
+fn net_fate_adapt_tick {
+    na_ensure()
+    na_w(56, na_r(56) + 1)
+    na_retune()
+    lp = na_r(44)
+    bad = na_r(32) + na_r(36) + na_r(40)
+    prev_bad = na_r(88)
+    st = na_r(76)
+    when lp >= 200 || (bad > prev_bad && lp >= 80) {
+        st = 1
+    }
+    when st == 1 && bad == prev_bad && na_r(28) > na_r(96) {
+        st = 0
+    }
+    when lp < 80 && bad == prev_bad && na_r(28) > 0 {
+        st = 0
+    }
+    na_w(88, bad)
+    na_w(96, na_r(28))
+    na_w(76, st)
+    -> st
+}
+
+fn net_adapt_export dst {
+    na_ensure()
+    i = 0
+    loop {
+        when i >= 96 { break }
+        poke(dst + i, peek(net_adapt + i))
+        i = i + 1
+    }
+    -> 96
+}
+
 fn net_tcp_out flags n {
     net_zero(net_pay, 20)
     net_put16be(net_pay, 0, net_tcp_sport())
@@ -1350,61 +1500,125 @@ fn net_tcp_wait flags wait {
     -> 0 - 1
 }
 
+
 fn val_net_tcp_connect ip port {
     try = 0
     ? net_ready() != 0 -> 0 - 1
+    na_ensure()
     net_tcp_select(net_tcp_free())
+    sport_n = na_r(68) + 1
+    when sport_n > 20000 { sport_n = 1 }
+    na_w(68, sport_n)
+    sport = 40000 + sport_n
+    net_set_tcp_sport(sport)
+    na_w(48, sport)
+    seed = na_r(72) + 1
+    na_w(72, seed)
+    isn = eq_net_isn(na_epoch(), sport, seed)
+    na_w(52, isn)
     net_set_tcp_ip(ip)
     net_set_tcp_dport(port)
     net_set_tcp_ack(0)
     net_set_tcp_ok(0)
+    na_w(24, na_r(24) + 1)
+    budget = na_r(20)
+    when budget < 2 { budget = 3 }
+    when budget > 6 { budget = 6 }
+    okc = 0
     loop {
-        ? try >= 3 -> 0 - 1
-        net_set_tcp_seq(1000)
+        when try >= budget {
+            na_retune()
+            na_report(0, 7, 0)
+            -> 0 - 1
+        }
+        net_set_tcp_seq(isn)
         ? net_tcp_out(2, 0) != 0 -> 0 - 1
-        when net_tcp_wait(18, 1500) >= 0 { break }
+        t0 = bridge.ticks()
+        wait = eq_net_backoff(na_rto(), try)
+        when net_tcp_wait(18, wait) >= 0 {
+            dt = bridge.ticks() - t0
+            na_sample(dt)
+            okc = 1
+            break
+        }
+        na_w(36, na_r(36) + 1)
+        when try > 0 { na_w(32, na_r(32) + 1) }
         try = try + 1
     }
-    net_set_tcp_seq(1001)
+    when okc == 0 { -> 0 - 1 }
+    net_set_tcp_seq(isn + 1)
     ? net_tcp_out(16, 0) != 0 -> 0 - 1
     net_set_tcp_ok(1)
+    na_w(28, na_r(28) + 1)
+    na_retune()
+    na_report(1, 0, na_r(4) * 1000)
     -> 0
+}
+
+fn net_tcp_send_seg off chunk {
+    seq = net_tcp_seq()
+    try = 0
+    budget = na_r(20)
+    when budget < 2 { budget = 3 }
+    when budget > 6 { budget = 6 }
+    loop {
+        ? try >= budget -> 0 - 1
+        i = 0
+        loop {
+            when i >= chunk { break }
+            net_pay[20 + i] = net_pkt[off + i]
+            i = i + 1
+        }
+        net_set_tcp_seq(seq)
+        ? net_tcp_out(24, chunk) != 0 -> 0 - 1
+        net_set_tcp_seq(seq + chunk - 1)
+        t0 = bridge.ticks()
+        wait = eq_net_backoff(na_rto(), try)
+        when net_tcp_wait(16, wait) >= 0 {
+            dt = bridge.ticks() - t0
+            na_sample(dt)
+            net_set_tcp_seq(seq + chunk)
+            -> chunk
+        }
+        na_w(32, na_r(32) + 1)
+        na_w(36, na_r(36) + 1)
+        try = try + 1
+    }
+    -> 0 - 1
 }
 
 fn val_net_tcp_send n {
     ? net_tcp_ok() == 0 -> 0 - 1
+    na_ensure()
+    when n < 0 { -> 0 - 1 }
+    when n == 0 { -> 0 }
     i = 0
     loop {
         when i >= n { break }
         net_pkt[i] = net_pay[i]
         i = i + 1
     }
-    i = 0
+    mss = na_r(16)
+    when mss < 256 { mss = 256 }
+    when mss > 1200 { mss = 1200 }
+    off = 0
     loop {
-        when i >= n { break }
-        net_pay[20 + i] = net_pkt[i]
-        i = i + 1
-    }
-    seq = net_tcp_seq()
-    try = 0
-    loop {
-        ? try >= 3 -> 0 - 1
-        i = 0
-        loop {
-            when i >= n { break }
-            net_pay[20 + i] = net_pkt[i]
-            i = i + 1
+        when off >= n { break }
+        chunk = n - off
+        when chunk > mss { chunk = mss }
+        rc = net_tcp_send_seg(off, chunk)
+        when rc < 0 {
+            na_retune()
+            na_report(0, 8, 0)
+            -> 0 - 1
         }
-        net_set_tcp_seq(seq)
-        ? net_tcp_out(24, n) != 0 -> 0 - 1
-        net_set_tcp_seq(seq + n - 1)
-        when net_tcp_wait(16, 800) >= 0 {
-            net_set_tcp_seq(seq + n)
-            -> n
-        }
-        try = try + 1
+        off = off + chunk
     }
-    -> 0 - 1
+    na_w(60, na_r(60) + n)
+    na_w(84, na_r(84) + 1)
+    na_retune()
+    na_report(n, 0, na_r(4) * 1000)
+    -> n
 }
 
 fn net_tcp_parse {
@@ -1443,6 +1657,8 @@ fn val_net_tcp_recv dst cap wait {
                                 }
                                 net_set_tcp_ack(seq + plen)
                                 net_tcp_out(16, 0)
+                                na_ensure()
+                                na_w(64, na_r(64) + i)
                                 -> i
                             }
                             when hw_and(got, 1) == 1 {
@@ -1505,7 +1721,6 @@ fn val_net_tcp_close {
         net_set_tcp_seq(net_tcp_seq() + 1)
     }
     net_set_tcp_ok(0)
-    net_set_tcp_sport(40000)
     -> 0
 }
 

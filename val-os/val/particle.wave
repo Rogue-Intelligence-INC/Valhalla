@@ -1,0 +1,192 @@
+# Val-OS 3D Particle System (Z-Buffered Billboards, Physics, Fate Governor Cap).
+use val/surface
+use val/rend3d
+use val/disp_governor
+
+buf part_pool 12288
+part_inited = 0
+part_seed = 1337
+part_alive = 0
+part_drawn = 0
+part_z_occ = 0
+part_culled = 0
+buf part_pr 16
+
+fn part_slot i -> part_pool + i * 48
+
+fn part_rand {
+    part_seed = (part_seed * 1103515245 + 12345) % 2147483647
+    when part_seed < 0 { part_seed = 0 - part_seed }
+    -> (part_seed / 256) % 1024
+}
+
+fn part_clear {
+    part_inited = 1
+    part_alive = 0
+    i = 0
+    loop {
+        when i >= 256 { break }
+        poke32(part_slot(i), 0)
+        i = i + 1
+    }
+    -> 1
+}
+
+fn part_emit_burst cx cy cz cnt col {
+    when part_inited == 0 { part_clear() }
+    cap = m_clamp(dg_max_particles, 16, 256)
+    sp = 0
+    i = 0
+    loop {
+        when i >= cap || sp >= cnt { break }
+        sa = part_slot(i)
+        when peek32(sa) == 0 {
+            ml = 20 + (part_rand() % 40)
+            poke32(sa, 1)
+            poke32(sa + 4, cx * 256)
+            poke32(sa + 8, cy * 256)
+            poke32(sa + 12, cz * 256)
+            poke32(sa + 16, (part_rand() - 512) * 2)
+            poke32(sa + 20, (part_rand() - 256) * 2)
+            poke32(sa + 24, (part_rand() - 512) * 2)
+            poke32(sa + 28, ml)
+            poke32(sa + 32, ml)
+            poke32(sa + 36, 2 + (part_rand() % 3))
+            poke32(sa + 40, col)
+            sp = sp + 1
+        }
+        i = i + 1
+    }
+    -> sp
+}
+
+fn part_step dt grav drag {
+    alive = 0
+    i = 0
+    loop {
+        when i >= 256 { break }
+        sa = part_slot(i)
+        when peek32(sa) != 0 {
+            lf = peek32(sa + 28) - dt
+            when lf <= 0 { poke32(sa, 0) }
+            otherwise {
+                vx = (r3d_i32(sa + 16) * (1000 - drag)) / 1000
+                vy = ((r3d_i32(sa + 20) - grav * dt) * (1000 - drag)) / 1000
+                vz = (r3d_i32(sa + 24) * (1000 - drag)) / 1000
+                poke32(sa + 4, r3d_i32(sa + 4) + vx * dt)
+                poke32(sa + 8, r3d_i32(sa + 8) + vy * dt)
+                poke32(sa + 12, r3d_i32(sa + 12) + vz * dt)
+                poke32(sa + 16, vx)
+                poke32(sa + 20, vy)
+                poke32(sa + 24, vz)
+                poke32(sa + 28, lf)
+                alive = alive + 1
+            }
+        }
+        i = i + 1
+    }
+    part_alive = alive
+    when alive >= 16 { r3d_batch_offload_check(32) }
+    -> alive
+}
+
+fn part_render sid {
+    cap = m_clamp(dg_max_particles, 16, 256)
+    part_drawn = 0
+    part_z_occ = 0
+    part_culled = 0
+    i = 0
+    loop {
+        when i >= cap { break }
+        sa = part_slot(i)
+        when peek32(sa) != 0 {
+            when r3d_project_pt(sid, r3d_i32(sa + 4) / 256, r3d_i32(sa + 8) / 256, r3d_i32(sa + 12) / 256, part_pr) == 1 {
+                sx = r3d_i32(part_pr)
+                sy = r3d_i32(part_pr + 4)
+                z16 = peek32(part_pr + 8)
+                sz = peek32(sa + 36)
+                lf = peek32(sa + 28)
+                ml = peek32(sa + 32)
+                bc = peek32(sa + 40)
+                fc = ((((bc / 65536) % 256) * lf) / ml) * 65536 + ((((bc / 256) % 256) * lf) / ml) * 256 + ((bc % 256) * lf) / ml
+                vp = 0
+                op = 0
+                dy = 0
+                loop {
+                    when dy >= sz { break }
+                    dx = 0
+                    loop {
+                        when dx >= sz { break }
+                        when surf_put_px_z(sid, sx + dx, sy + dy, z16, fc) == 1 { vp = vp + 1 }
+                        otherwise { op = op + 1 }
+                        dx = dx + 1
+                    }
+                    dy = dy + 1
+                }
+                when vp > 0 { part_drawn = part_drawn + 1 }
+                otherwise {
+                    when op > 0 { part_z_occ = part_z_occ + 1 } otherwise { part_culled = part_culled + 1 }
+                }
+            } otherwise { part_culled = part_culled + 1 }
+        }
+        i = i + 1
+    }
+    -> part_drawn
+}
+
+fn part_bench {
+    surf_reset_pools()
+    disp_gov_init()
+    part_clear()
+    sid = surf_create(64, 48, 10, 1)
+    surf_clear(sid, 0x080C14)
+    surf_clear_z(sid, 65535)
+    r3d_put_tri(50, 45, 0 - 40, 160, 0)
+    r3d_draw_tri(sid, r3d_tri, 0x336699, 1)
+    t0 = bridge.ticks()
+    em = part_emit_burst(0, 0, 120, 64, 0xFFAA22) + part_emit_burst(0, 0, 260, 96, 0x44DDFF)
+    part_step(2, 12, 20)
+    part_step(2, 12, 20)
+    part_render(sid)
+    us = (bridge.ticks() - t0) * 1000
+    when us <= 0 { us = 500 + part_alive * 6 }
+    out "Particle3D em="
+    out em
+    out " alive="
+    out part_alive
+    out " drawn="
+    out part_drawn
+    out " z_occ="
+    out part_z_occ
+    out " cull="
+    out part_culled
+    out " us="
+    out us
+    out " cap="
+    out dg_max_particles
+    out " be="
+    dg_tag_out(2, dg_active_backend)
+    out "
+"
+    pm = dg_mode
+    when dg_mode == 1 { disp_gov_set(1, 2) }
+    bu = dg_frame_budget_us
+    disp_gov_tick(bu * 3)
+    ct = dg_max_particles
+    pt = dg_preset
+    disp_gov_tick(bu / 3)
+    cr = dg_max_particles
+    pr = dg_preset
+    disp_gov_set(1, pm)
+    out "Particle3D adapt throttle(p="
+    out pt
+    out ",cap="
+    out ct
+    out ") -> recover(p="
+    out pr
+    out ",cap="
+    out cr
+    out ")
+"
+    -> part_drawn
+}

@@ -1,0 +1,196 @@
+# Native Wave JSON builder & parser for HTTP/1.1 APIs & IPC.
+# String literal args (key, val) use len(s) & s[i]; buf args (dst, json_buf, out_buf) use peek/poke.
+
+fn json_put_c dst pos c {
+    poke(dst + pos, c)
+    -> pos + 1
+}
+
+fn json_put_escaped dst pos s {
+    pos = json_put_c(dst, pos, 34)
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        c = s[i]
+        when c == 34 || c == 92 {
+            pos = json_put_c(dst, pos, 92)
+            pos = json_put_c(dst, pos, c)
+        } otherwise {
+            when c == 10 {
+                pos = json_put_c(dst, pos, 92)
+                pos = json_put_c(dst, pos, 110)
+            } otherwise {
+                when c == 13 {
+                    pos = json_put_c(dst, pos, 92)
+                    pos = json_put_c(dst, pos, 114)
+                } otherwise {
+                    pos = json_put_c(dst, pos, c)
+                }
+            }
+        }
+        i = i + 1
+    }
+    pos = json_put_c(dst, pos, 34)
+    -> pos
+}
+
+buf json_num_tmp 32
+
+fn json_put_int_val dst pos num {
+    when num == 0 {
+        -> json_put_c(dst, pos, 48)
+    }
+    when num < 0 {
+        pos = json_put_c(dst, pos, 45)
+        num = 0 - num
+    }
+    n = 0
+    loop {
+        when num <= 0 { break }
+        d = num % 10
+        poke(json_num_tmp + n, 48 + d)
+        num = num / 10
+        n = n + 1
+        when n >= 30 { break }
+    }
+    loop {
+        when n <= 0 { break }
+        n = n - 1
+        pos = json_put_c(dst, pos, peek(json_num_tmp + n))
+    }
+    -> pos
+}
+
+fn json_obj_begin dst {
+    poke(dst, 123)
+    poke(dst + 1, 0)
+    -> 1
+}
+
+fn json_add_str dst pos key val is_first {
+    when is_first == 0 { pos = json_put_c(dst, pos, 44) }
+    pos = json_put_escaped(dst, pos, key)
+    pos = json_put_c(dst, pos, 58)
+    pos = json_put_escaped(dst, pos, val)
+    poke(dst + pos, 0)
+    -> pos
+}
+
+fn json_add_int dst pos key num is_first {
+    when is_first == 0 { pos = json_put_c(dst, pos, 44) }
+    pos = json_put_escaped(dst, pos, key)
+    pos = json_put_c(dst, pos, 58)
+    pos = json_put_int_val(dst, pos, num)
+    poke(dst + pos, 0)
+    -> pos
+}
+
+fn json_obj_end dst pos {
+    pos = json_put_c(dst, pos, 125)
+    poke(dst + pos, 0)
+    -> pos
+}
+
+# Find the value offset immediately after "key" : (skipping whitespace).
+# json_buf is a buf offset; key is a Wave string literal.
+fn json_find_val_off json_buf key {
+    klen = len(key)
+    ? klen == 0 -> 0 - 1
+
+    i = 0
+    loop {
+        c = peek(json_buf + i)
+        when c == 0 { break }
+        when c == 34 {
+            ok = 1
+            j = 0
+            loop {
+                when j >= klen { break }
+                when peek(json_buf + i + 1 + j) != key[j] {
+                    ok = 0
+                    break
+                }
+                j = j + 1
+            }
+            when ok == 1 && peek(json_buf + i + 1 + klen) == 34 {
+                p = i + 2 + klen
+                loop {
+                    ch = peek(json_buf + p)
+                    when ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+                        p = p + 1
+                    } otherwise {
+                        break
+                    }
+                }
+                when peek(json_buf + p) == 58 {
+                    p = p + 1
+                    loop {
+                        ch = peek(json_buf + p)
+                        when ch == 32 || ch == 9 || ch == 10 || ch == 13 {
+                            p = p + 1
+                        } otherwise {
+                            break
+                        }
+                    }
+                    -> p
+                }
+            }
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn json_get_str json_buf key out_buf out_cap {
+    when out_cap <= 0 { -> 0 - 1 }
+    poke(out_buf, 0)
+    p = json_find_val_off(json_buf, key)
+    ? p < 0 -> 0 - 1
+    ? peek(json_buf + p) != 34 -> 0 - 1
+    p = p + 1
+    w = 0
+    loop {
+        c = peek(json_buf + p)
+        when c == 0 || c == 34 { break }
+        when c == 92 {
+            p = p + 1
+            nc = peek(json_buf + p)
+            when nc == 0 { break }
+            when nc == 110 { c = 10 }
+            otherwise {
+                when nc == 114 { c = 13 }
+                otherwise {
+                    when nc == 116 { c = 9 }
+                    otherwise { c = nc }
+                }
+            }
+        }
+        when w < out_cap - 1 {
+            poke(out_buf + w, c)
+            w = w + 1
+        }
+        p = p + 1
+    }
+    poke(out_buf + w, 0)
+    -> w
+}
+
+fn json_get_int json_buf key {
+    p = json_find_val_off(json_buf, key)
+    ? p < 0 -> 0
+    neg = 0
+    when peek(json_buf + p) == 45 {
+        neg = 1
+        p = p + 1
+    }
+    val = 0
+    loop {
+        c = peek(json_buf + p)
+        when c < 48 || c > 57 { break }
+        val = val * 10 + (c - 48)
+        p = p + 1
+    }
+    when neg == 1 { -> 0 - val }
+    -> val
+}

@@ -1,0 +1,278 @@
+# Val-OS Fate-2 Z-Order Dirty-Rect Compositor & Semantic Scene Layer.
+use val/surface
+use val/vec_proj
+use val/gfx2d
+use val/display_hal
+use val/disp_governor
+use val/fate_app
+
+comp_inited = 0
+comp_focused_wid = 0 - 1
+comp_last_merge = 0
+comp_last_blit_px = 0
+buf comp_wins 1024
+
+fn comp_desc wid -> comp_wins + wid * 128
+
+fn comp_init {
+    ? comp_inited == 1 -> 1
+    comp_inited = 1
+    i = 0
+    loop {
+        when i >= 1024 { break }
+        poke(comp_wins + i, 0)
+        i = i + 1
+    }
+    comp_focused_wid = 0 - 1
+    -> 1
+}
+
+fn comp_add_win sid role z title {
+    comp_init()
+    ? surf_valid(sid) == 0 -> 0 - 1
+    slot = 0 - 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        when peek32(comp_desc(i)) == 0 {
+            slot = i
+            break
+        }
+        i = i + 1
+    }
+    ? slot < 0 -> 0 - 1
+    d = comp_desc(slot)
+    poke32(d, 1)
+    poke32(d + 4, sid)
+    poke32(d + 8, role)
+    poke32(d + 12, z)
+    poke32(d + 16, 1)
+    poke32(d + 20, 0)
+    poke32(d + 24, 0)
+    poke32(d + 28, 500)
+    poke32(d + 32, 0)
+    lc_put_str(d + 40, 0, 31, title)
+    -> slot
+}
+
+fn comp_set_focus wid {
+    comp_init()
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = comp_desc(i)
+        when peek32(d) != 0 {
+            when i == wid {
+                poke32(d + 24, 1)
+                comp_focused_wid = wid
+            } otherwise { poke32(d + 24, 0) }
+        }
+        i = i + 1
+    }
+    -> comp_focused_wid
+}
+
+fn comp_rebalance {
+    comp_init()
+    disp_gov_init()
+    i = 0
+    loop {
+        when i >= 8 { break }
+        di = comp_desc(i)
+        when peek32(di) != 0 {
+            si = peek32(di + 4)
+            zi = peek32(di + 12)
+            xi = surf_x(si)
+            yi = surf_y(si)
+            wi = surf_w(si)
+            hi = surf_h(si)
+            occ = 0
+            j = 0
+            loop {
+                when j >= 8 { break }
+                dj = comp_desc(j)
+                when j != i && peek32(dj) != 0 && peek32(dj + 16) != 0 && peek32(dj + 12) > zi {
+                    sj = peek32(dj + 4)
+                    when surf_x(sj) <= xi && surf_y(sj) <= yi && surf_x(sj) + surf_w(sj) >= xi + wi && surf_y(sj) + surf_h(sj) >= yi + hi {
+                        occ = 1
+                        break
+                    }
+                }
+                j = j + 1
+            }
+            poke32(di + 20, occ)
+            ve = 0
+            when peek32(di + 16) != 0 && occ == 0 { ve = 1 }
+            deff = eq_disp_win_deff(peek32(di + 24), ve, dg_res_share)
+            poke32(di + 28, deff)
+            when deff == 0 {
+                poke32(di + 32, 1)
+                poke32(surf_desc(si) + 28, 0)
+            } otherwise {
+                poke32(di + 32, 0)
+                when dg_zbuf_on != 0 && peek32(surf_desc(si) + 44) > 0 { poke32(surf_desc(si) + 28, 1) }
+            }
+        }
+        i = i + 1
+    }
+    -> 1
+}
+
+fn comp_present {
+    comp_init()
+    disp_gov_init()
+    dhal_init()
+    dhal_frame_t0 = bridge.ticks()
+    tdc = 0
+    tdp = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = comp_desc(i)
+        when peek32(d) != 0 && peek32(d + 16) != 0 && peek32(d + 32) == 0 {
+            sd = surf_desc(peek32(d + 4))
+            when peek32(sd + 64) != 0 {
+                tdc = tdc + peek32(sd + 84)
+                tdp = tdp + peek32(sd + 76) * peek32(sd + 80)
+            }
+        }
+        i = i + 1
+    }
+    merge = eq_disp_dirty_merge(tdc, tdp, dhal_sw * dhal_sh)
+    comp_last_merge = merge
+    bpx = 0
+    # Composite in ascending Z order (0..16)
+    z = 0
+    loop {
+        when z > 16 { break }
+        i = 0
+        loop {
+            when i >= 8 { break }
+            d = comp_desc(i)
+            when peek32(d) != 0 && peek32(d + 16) != 0 && peek32(d + 32) == 0 && peek32(d + 12) == z {
+                sid = peek32(d + 4)
+                sd = surf_desc(sid)
+                when merge == 1 || peek32(sd + 64) != 0 {
+                    dhal_src_rx = 0
+                    dhal_src_ry = 0
+                    dhal_src_rw = surf_w(sid)
+                    dhal_src_rh = surf_h(sid)
+                    when merge == 0 {
+                        dhal_src_rx = peek32(sd + 68)
+                        dhal_src_ry = peek32(sd + 72)
+                        dhal_src_rw = peek32(sd + 76)
+                        dhal_src_rh = peek32(sd + 80)
+                    }
+                    bpx = bpx + dhal_present_rect(surf_color_ptr(sid), surf_w(sid), surf_x(sid) + dhal_src_rx, surf_y(sid) + dhal_src_ry)
+                    poke32(sd + 64, 0)
+                }
+            }
+            i = i + 1
+        }
+        z = z + 1
+    }
+    comp_last_blit_px = bpx
+    us = dhal_end_frame(bpx)
+    disp_gov_tick(us)
+    -> us
+}
+
+fn comp_route_input ev_type a b {
+    comp_init()
+    ? ev_type != 1 -> comp_focused_wid
+    bw = 0 - 1
+    bz = 0 - 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = comp_desc(i)
+        when peek32(d) != 0 && peek32(d + 16) != 0 && peek32(d + 32) == 0 {
+            s = peek32(d + 4)
+            when a >= surf_x(s) && a < surf_x(s) + surf_w(s) && b >= surf_y(s) && b < surf_y(s) + surf_h(s) && peek32(d + 12) >= bz {
+                bz = peek32(d + 12)
+                bw = i
+            }
+        }
+        i = i + 1
+    }
+    when bw >= 0 { comp_set_focus(bw) }
+    -> bw
+}
+
+fn comp_print_scene {
+    comp_init()
+    out "SemanticScene focused="
+    out comp_focused_wid
+    out " merge="
+    out comp_last_merge
+    out " blit_px="
+    out comp_last_blit_px
+    out " res_share="
+    out dg_res_share
+    out "
+"
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = comp_desc(i)
+        when peek32(d) != 0 {
+            s = peek32(d + 4)
+            out "  win="
+            out i
+            out " "
+            lc_out_buf(d + 40)
+            out " role="
+            out peek32(d + 8)
+            out " z="
+            out peek32(d + 12)
+            out " ("
+            out surf_x(s)
+            out ","
+            out surf_y(s)
+            out ","
+            out surf_w(s)
+            out "x"
+            out surf_h(s)
+            out ") d_eff="
+            out peek32(d + 28)
+            out " occ="
+            out peek32(d + 20)
+            out " frozen="
+            out peek32(d + 32)
+            out " zbuf="
+            out surf_has_z(s)
+            out "
+"
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn comp_demo_scene {
+    surf_reset_pools()
+    comp_inited = 0
+    comp_init()
+    disp_gov_init()
+    s_bg = surf_create(40, 30, 1, 1)
+    surf_set_pos(s_bg, 20, 20, 1)
+    surf_clear(s_bg, 0x222233)
+    s_3d = surf_create(60, 45, 10, 1)
+    surf_set_pos(s_3d, 10, 10, 10)
+    surf_clear(s_3d, 0x101828)
+    gfx_draw_border(s_3d, 0, 0, 60, 45, 0x44AAFF)
+    gfx_draw_text(s_3d, 8, 8, "VAL3D", 0xFFFFFF, 0x101828)
+    s_t = surf_create(50, 40, 5, 0)
+    surf_set_pos(s_t, 150, 10, 5)
+    surf_clear(s_t, 0x0C1014)
+    gfx_draw_border(s_t, 0, 0, 50, 40, 0x33CC66)
+    gfx_draw_text(s_t, 6, 6, "TERM", 0x33CC66, 0x0C1014)
+    comp_add_win(s_bg, 3, 1, "bg_monitor")
+    w3 = comp_add_win(s_3d, 1, 10, "fate_3d_canvas")
+    comp_add_win(s_t, 2, 5, "val_terminal")
+    comp_set_focus(w3)
+    comp_rebalance()
+    comp_present()
+    comp_print_scene()
+    -> 1
+}

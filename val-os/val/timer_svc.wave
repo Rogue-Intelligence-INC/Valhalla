@@ -1,0 +1,125 @@
+# Val-OS Timer / Cron Scheduler (up to 16 periodic or one-shot timers).
+# Passively declares MOD_TIMER (id=4, kind=4) into Fate Registry.
+# Automatically synchronized to Fate global epochs via fr_epochs().
+
+use val/fate_registry
+use val/syslog
+
+buf tmr_tbl 1024
+tmr_inited = 0
+tmr_last_epoch = 0
+tmr_total_fires = 0
+
+fn tmr_slot idx -> tmr_tbl + idx * 64
+
+fn timer_add id period_epochs oneshot tag {
+    when period_epochs <= 0 { period_epochs = 1 }
+    cur_ep = fr_epochs()
+    i = 0
+    loop {
+        when i >= 16 { break }
+        ta = tmr_slot(i)
+        when peek32(ta + 0) == 0 || peek32(ta + 4) == id {
+            poke32(ta + 0, 1)
+            poke32(ta + 4, id)
+            poke32(ta + 8, period_epochs)
+            poke32(ta + 12, oneshot)
+            poke64(ta + 16, cur_ep + period_epochs)
+            poke64(ta + 24, 0)
+            poke32(ta + 32, tag)
+            -> i
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn timer_init {
+    when tmr_inited == 1 { -> 1 }
+    tmr_inited = 1
+    tmr_last_epoch = 0
+    fr_declare(4, 4, 8, 1024, 1000)
+    fr_set_caps(4, 2, 1, "add,tick,list")
+    timer_add(1, 1, 0, 101)
+    timer_add(2, 2, 0, 202)
+    syslog_write(1, 4, 100, "timerd ready (2 periodic timers)")
+    -> 1
+}
+
+fn timer_tick_sync {
+    timer_init()
+    cur_ep = fr_epochs()
+    when cur_ep <= tmr_last_epoch { -> 0 }
+    fired = 0
+    ep = tmr_last_epoch + 1
+    loop {
+        when ep > cur_ep { break }
+        i = 0
+        loop {
+            when i >= 16 { break }
+            ta = tmr_slot(i)
+            when peek32(ta + 0) == 1 {
+                nxt = peek64(ta + 16)
+                when ep >= nxt {
+                    poke64(ta + 24, peek64(ta + 24) + 1)
+                    tmr_total_fires = tmr_total_fires + 1
+                    fired = fired + 1
+                    when peek32(ta + 12) == 1 {
+                        poke32(ta + 0, 0)
+                    } otherwise {
+                        per = peek32(ta + 8)
+                        when per <= 0 { per = 1 }
+                        poke64(ta + 16, ep + per)
+                    }
+                }
+            }
+            i = i + 1
+        }
+        ep = ep + 1
+    }
+    tmr_last_epoch = cur_ep
+    when fired > 0 {
+        fr_report_usage(4, fired * 16, 10, 0)
+    }
+    -> fired
+}
+
+fn timer_status_print {
+    timer_tick_sync()
+    active = 0
+    i = 0
+    loop {
+        when i >= 16 { break }
+        when peek32(tmr_slot(i) + 0) == 1 { active = active + 1 }
+        i = i + 1
+    }
+    out "TimerSvc epoch="
+    out tmr_last_epoch
+    out " active="
+    out active
+    out " fires="
+    out tmr_total_fires
+    out "\n"
+    i = 0
+    loop {
+        when i >= 16 { break }
+        ta = tmr_slot(i)
+        when peek32(ta + 0) == 1 {
+            out "  timer="
+            out peek32(ta + 4)
+            out " period="
+            out peek32(ta + 8)
+            out " oneshot="
+            out peek32(ta + 12)
+            out " next="
+            out peek64(ta + 16)
+            out " fires="
+            out peek64(ta + 24)
+            out " tag="
+            out peek32(ta + 32)
+            out "\n"
+        }
+        i = i + 1
+    }
+    -> 0
+}

@@ -134,3 +134,183 @@ fn eq_breakeven_n t_bridge_us t_gpu_per_lane_ns t_cpu_per_lane_ns {
     n_star = (t_bridge_us * 1000) / diff + 1
     -> m_clamp(n_star, 4, 65536)
 }
+# ---- Network adaptation equations (deterministic integer, Fate-native) ----
+
+fn eq_net_srtt srtt sample {
+    when sample < 0 { sample = 0 }
+    when srtt <= 0 { -> sample }
+    -> (7 * srtt + sample) / 8
+}
+
+fn eq_net_rttvar rttvar srtt sample {
+    when rttvar < 0 { rttvar = 0 }
+    -> (3 * rttvar + m_abs(srtt - sample)) / 4
+}
+
+fn eq_net_rto srtt rttvar {
+    -> m_clamp(srtt + 4 * rttvar, 200, 4000)
+}
+
+fn eq_net_backoff rto retry_idx {
+    when rto < 200 { rto = 200 }
+    when retry_idx < 0 { retry_idx = 0 }
+    when retry_idx > 4 { retry_idx = 4 }
+    mul = 1
+    i = 0
+    loop {
+        when i >= retry_idx { break }
+        mul = mul * 2
+        i = i + 1
+    }
+    v = rto * mul
+    when v > 6000 { v = 6000 }
+    -> v
+}
+
+# Adaptive TX segment size in 256..1200. Shrinks when loss_permille > 50
+# or RTT is high; clean links recover toward base_mss.
+fn eq_net_chunk base_mss loss_permille rtt {
+    mss = base_mss
+    when mss < 256 { mss = 256 }
+    when mss > 1200 { mss = 1200 }
+    when loss_permille < 0 { loss_permille = 0 }
+    when loss_permille > 1000 { loss_permille = 1000 }
+    when loss_permille > 50 {
+        mss = mss - ((loss_permille - 50) * mss) / 1200
+    }
+    when rtt > 400 {
+        mss = mss - ((rtt - 400) * mss) / 8000
+    }
+    -> m_clamp(mss, 256, 1200)
+}
+
+fn eq_net_retries loss_permille health {
+    r = 3
+    when loss_permille > 40 { r = 4 }
+    when loss_permille > 120 { r = 5 }
+    when loss_permille > 250 { r = 6 }
+    when health > 0 && health < 500 && r < 6 { r = r + 1 }
+    when health >= 900 && loss_permille < 20 { r = 2 }
+    -> m_clamp(r, 2, 6)
+}
+
+# Fate-epoch + ephemeral-port mixed ISN. Positive and 31-bit safe, never the static 1000.
+fn eq_net_isn epoch sport seq_seed {
+    x = epoch * 1103515245 + sport * 2654435761 + seq_seed * 40503 + 24691
+    when x < 0 { x = 0 - x }
+    x = x - (x / 2147483647) * 2147483647
+    when x <= 0 { x = 1 }
+    when x == 1000 { x = 1001 }
+    -> x
+}
+
+# ---- Unified system resource sharing & adaptive display equations ----
+
+# Global display resource share permille (200..1000) from system pressure
+fn eq_sys_res_share cpu_load mem_free_kb net_degraded gpu_online {
+    share = 1000
+    when cpu_load < 0 { cpu_load = 0 }
+    when cpu_load > 1000 { cpu_load = 1000 }
+    when cpu_load > 300 {
+        share = share - ((cpu_load - 300) * 600) / 700
+    }
+    when mem_free_kb < 256 {
+        share = share - ((256 - mem_free_kb) * 300) / 256
+    }
+    when net_degraded != 0 {
+        share = share - 80
+    }
+    when gpu_online != 0 {
+        share = share + 100
+    }
+    -> m_clamp(share, 200, 1000)
+}
+
+# Generic passive resource allocator share (150..1000) for ANY discovered resource
+fn eq_res_alloc_share demand prio self_pressure total_w_demand global_pressure {
+    when demand < 50 { demand = 50 }
+    when prio < 100 { prio = 100 }
+    when total_w_demand < 100 { total_w_demand = 100 }
+    w = (demand * prio) / 500
+    when w < 50 { w = 50 }
+    # Base fair share scaled by global pressure headroom
+    headroom = 1000 - (global_pressure * 450) / 1000
+    when headroom < 250 { headroom = 250 }
+    share = (w * 1000) / total_w_demand
+    # Blend fair share with headroom and priority protection
+    out_s = (share * 550 + headroom * 450) / 1000
+    when prio >= 700 && out_s < 400 { out_s = out_s + 80 }
+    when self_pressure > 700 { out_s = out_s - (self_pressure - 700) / 4 }
+    -> m_clamp(out_s, 150, 1000)
+}
+
+# Frame time budget in microseconds from target FPS and display resource share
+fn eq_disp_frame_budget target_fps res_share {
+    when target_fps < 15 { target_fps = 15 }
+    when target_fps > 120 { target_fps = 120 }
+    base_us = 1000000 / target_fps
+    rs = m_clamp(res_share, 200, 1000)
+    # Tighter resource share -> smaller CPU time budget per frame (forces faster/lighter rendering)
+    budget = (base_us * rs) / 1000
+    -> m_clamp(budget, 4000, 66666)
+}
+
+# Smooth quality level step (0..3: minimal/perf/balanced/ultra) with hysteresis
+fn eq_disp_quality_step cur_level frame_us budget_us hyst_margin {
+    cur = m_clamp(cur_level, 0, 3)
+    when budget_us < 1000 { budget_us = 1000 }
+    when hyst_margin < 50 { hyst_margin = 50 }
+    when hyst_margin > 400 { hyst_margin = 400 }
+    hi_th = budget_us + (budget_us * hyst_margin) / 1000
+    lo_th = (budget_us * (1000 - hyst_margin)) / 1000
+    when frame_us > hi_th && cur > 0 {
+        -> cur - 1
+    }
+    when frame_us < lo_th && cur < 3 {
+        -> cur + 1
+    }
+    -> cur
+}
+
+# Render scale percent (50 / 75 / 100) from quality level or manual override
+fn eq_disp_scale quality_level mode_override {
+    when mode_override == 50 || mode_override == 75 || mode_override == 100 {
+        -> mode_override
+    }
+    when quality_level <= 0 { -> 50 }
+    when quality_level == 1 { -> 75 }
+    -> 100
+}
+
+# Dirty-rect merge decision: 0 = per-rect blit, 1 = merged/full blit
+fn eq_disp_dirty_merge dirty_cnt area_px screen_px {
+    when dirty_cnt <= 0 { -> 0 }
+    when dirty_cnt >= 6 { -> 1 }
+    when screen_px <= 0 { -> 1 }
+    when area_px * 1000 >= screen_px * 550 { -> 1 }
+    -> 0
+}
+
+# Per-window continuous effective dimension d_eff (0..1000); 0 triggers Fate-2 UI freeze
+fn eq_disp_win_deff is_focused is_visible res_share {
+    when is_visible == 0 { -> 0 }
+    rs = m_clamp(res_share, 200, 1000)
+    when is_focused != 0 {
+        -> m_clamp(750 + (rs * 250) / 1000, 750, 1000)
+    }
+    -> m_clamp(200 + (rs * 350) / 1000, 200, 550)
+}
+
+# Dynamic 3D particle ceiling (16..1024)
+fn eq_disp_particle_cap quality_level gpu_online res_share manual_cap {
+    when manual_cap > 0 {
+        -> m_clamp(manual_cap, 16, 1024)
+    }
+    base = 64
+    when quality_level == 1 { base = 192 }
+    when quality_level == 2 { base = 384 }
+    when quality_level >= 3 { base = 640 }
+    when gpu_online != 0 { base = base + 256 }
+    cap = (base * m_clamp(res_share, 200, 1000)) / 1000
+    -> m_clamp(cap, 16, 1024)
+}

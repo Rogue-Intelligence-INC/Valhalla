@@ -71,7 +71,14 @@ when nr == 61 {
     net_tcp_select(0)
     syscall.hw(48, val_net_tcp_accept(a), 0)
 }
-when nr == 62 { syscall.hw(48, net_ok(), 0) }
+when nr == 62 {
+    when a == 1 {
+        net_fate_adapt_tick()
+        net_adapt_export(262144)
+        syscall.hw(48, 96, 0)
+    }
+    syscall.hw(48, net_ok(), 0)
+}
 when nr == 64 {
     net_use(a)
     syscall.hw(48, val_net_ip(), 0)
@@ -85,4 +92,5 @@ when nr == 65 {
     ns_copy(254016, ns_io, 32)
     syscall.hw(48, val_wifi_connect(ns_io), 0)
 }
+
 syscall.hw(48, 0 - 1, 0)

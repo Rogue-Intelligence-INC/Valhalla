@@ -1,0 +1,194 @@
+# Val-OS Global Unified Fate Display Resource Governor.
+use val/eq_lib
+use val/fate_registry
+use val/display_hal
+
+dg_inited = 0
+dg_mode = 0
+dg_preset = 2
+dg_target_preset = 2
+dg_scale_pct = 100
+dg_manual_scale = 0
+dg_fx_level = 2
+dg_manual_fx = 0 - 1
+dg_zbuf_on = 1
+dg_max_particles = 384
+dg_manual_particles = 0
+dg_backend_pref = 0
+dg_active_backend = 1
+dg_res_share = 800
+dg_frame_budget_us = 16666
+dg_last_frame_us = 1000
+dg_throttled = 0
+dg_degraded = 0
+dg_opt_epochs = 0
+buf dg_evt_buf 48
+
+fn dg_emit_evt msg {
+    lc_put_str(dg_evt_buf, 0, 46, msg)
+    -> fr_emit_discovery_buf(5, dg_evt_buf)
+}
+
+fn disp_gov_init {
+    ? dg_inited == 1 -> 1
+    dg_inited = 1
+    dhal_init()
+    fr_res_ensure()
+    fr_declare(9, 9, 64, 2048, 1000)
+    fr_set_caps(9, 4, 3, "status,mode,preset,scale,fx")
+    fr_declare(10, 9, 64, 2048, 1000)
+    fr_set_caps(10, 4, 3, "3d,particles,backend,scene")
+    fr_res_register(5, 5, 9, 720, 1, "disp")
+    fr_res_register(6, 5, 10, 620, 1, "rend")
+    fr_res_update(5, 450, 250, 150, 1)
+    fr_res_update(6, 400, 200, 120, 1)
+    syslog_write(1, 9, 100, "disp_governor ready")
+    -> 1
+}
+
+fn dg_tag_out kind v {
+    when kind == 0 {
+        when v == 0 { out "auto" }
+        when v == 1 { out "manual" }
+        when v >= 2 { out "hybrid" }
+    }
+    when kind == 1 {
+        when v <= 0 { out "minimal" }
+        when v == 1 { out "perf" }
+        when v == 2 { out "balanced" }
+        when v >= 3 { out "ultra" }
+    }
+    when kind == 2 {
+        when v == 0 { out "auto" }
+        when v == 1 { out "cpu" }
+        when v >= 2 { out "gpu" }
+    }
+    -> 0
+}
+
+fn dg_apply_derived {
+    gon = fr_res_online_of(3)
+    dg_res_share = fr_res_share_of(5)
+    dg_frame_budget_us = eq_disp_frame_budget(60, dg_res_share)
+    dg_active_backend = 1
+    when gon != 0 && (dg_backend_pref == 2 || (dg_backend_pref == 0 && dg_preset >= 2)) { dg_active_backend = 2 }
+    dg_scale_pct = eq_disp_scale(dg_preset, dg_manual_scale)
+    dg_fx_level = dg_preset
+    when dg_manual_fx >= 0 && (dg_mode == 1 || (dg_mode == 2 && dg_throttled == 0)) { dg_fx_level = m_clamp(dg_manual_fx, 0, 3) }
+    when dg_preset <= 0 && dg_mode != 1 { dg_zbuf_on = 0 } otherwise { dg_zbuf_on = 1 }
+    mcap = 0
+    when dg_mode == 1 || (dg_mode == 2 && dg_throttled == 0) { mcap = dg_manual_particles }
+    dg_max_particles = eq_disp_particle_cap(dg_preset, gon, dg_res_share, mcap)
+    -> 1
+}
+
+# key: 1=mode 2=preset 3=scale 4=fx 5=particles 6=backend
+fn disp_gov_set key val {
+    disp_gov_init()
+    when key == 1 {
+        dg_mode = m_clamp(val, 0, 2)
+        when dg_mode == 1 { dg_throttled = 0 }
+    }
+    when key == 2 {
+        dg_preset = m_clamp(val, 0, 3)
+        dg_target_preset = dg_preset
+    }
+    when key == 3 {
+        when val == 50 || val == 75 || val == 100 { dg_manual_scale = val } otherwise { dg_manual_scale = 0 }
+    }
+    when key == 4 { dg_manual_fx = m_clamp(val, 0, 3) }
+    when key == 5 {
+        when val <= 0 { dg_manual_particles = 0 } otherwise { dg_manual_particles = m_clamp(val, 16, 1024) }
+    }
+    when key == 6 { dg_backend_pref = m_clamp(val, 0, 2) }
+    dg_apply_derived()
+    -> 1
+}
+
+fn disp_gov_tick frame_us {
+    disp_gov_init()
+    when frame_us < 1 { frame_us = 1 }
+    dg_last_frame_us = frame_us
+    dg_opt_epochs = dg_opt_epochs + 1
+    dg_res_share = fr_res_share_of(5)
+    dg_frame_budget_us = eq_disp_frame_budget(60, dg_res_share)
+    pr = m_clamp((frame_us * 1000) / dg_frame_budget_us, 0, 1000)
+    fr_res_update(5, m_clamp(350 + dg_preset * 180, 0, 1000), pr, pr, 1)
+    fr_res_update(6, m_clamp(300 + dg_preset * 170, 0, 1000), pr, pr, 1)
+    pth = dg_throttled
+    pdeg = dg_degraded
+    when dg_mode == 0 {
+        dg_preset = eq_disp_quality_step(dg_preset, frame_us, dg_frame_budget_us, 150)
+        when frame_us > (dg_frame_budget_us * 12) / 10 { dg_throttled = 1 }
+        otherwise { when frame_us < (dg_frame_budget_us * 85) / 100 { dg_throttled = 0 } }
+        when dg_preset <= 0 && dg_throttled == 1 { dg_degraded = 1 } otherwise { dg_degraded = 0 }
+    }
+    when dg_mode == 1 {
+        dg_throttled = 0
+        dg_degraded = 0
+    }
+    when dg_mode == 2 {
+        when frame_us > (dg_frame_budget_us * 125) / 100 {
+            dg_throttled = 1
+            when dg_preset > 1 { dg_preset = dg_preset - 1 }
+        } otherwise {
+            when frame_us < (dg_frame_budget_us * 85) / 100 {
+                dg_throttled = 0
+                when dg_preset < dg_target_preset { dg_preset = dg_preset + 1 }
+            }
+        }
+        when dg_throttled == 1 && dg_preset <= 1 { dg_degraded = 1 } otherwise { dg_degraded = 0 }
+    }
+    dg_apply_derived()
+    fr_report_usage(9, 16, frame_us, 0)
+    fr_report_usage(10, 12, frame_us, 0)
+    when dg_throttled == 1 && pth == 0 { dg_emit_evt("throttled") }
+    when dg_degraded == 1 && pdeg == 0 { dg_emit_evt("degraded") }
+    when (dg_throttled == 0 && pth == 1) || (dg_degraded == 0 && pdeg == 1) { dg_emit_evt("recovered") }
+    -> dg_preset
+}
+
+fn disp_gov_sync {
+    ? dg_inited == 0 -> 0
+    dg_apply_derived()
+    -> dg_res_share
+}
+
+fn disp_gov_status_print {
+    disp_gov_init()
+    dg_apply_derived()
+    out "DispGovernor mode="
+    dg_tag_out(0, dg_mode)
+    out " preset="
+    dg_tag_out(1, dg_preset)
+    out " scale="
+    out dg_scale_pct
+    out "% fx="
+    out dg_fx_level
+    out " zbuf="
+    out dg_zbuf_on
+    out " max_particles="
+    out dg_max_particles
+    out " backend="
+    dg_tag_out(2, dg_active_backend)
+    out " (pref="
+    dg_tag_out(2, dg_backend_pref)
+    out ")
+  res_share="
+    out dg_res_share
+    out " gpress="
+    out fr_res_global_pressure
+    out " frame_us="
+    out dg_last_frame_us
+    out " budget_us="
+    out dg_frame_budget_us
+    out " throttled="
+    out dg_throttled
+    out " opt="
+    out dg_opt_epochs
+    out " hal="
+    out dhal_backend
+    out "
+"
+    -> 0
+}

@@ -12,6 +12,7 @@
 #   - Fate-2 (fa_self_optimize): UI/app-layer frame/batch/cache hint self-opt + rollback
 
 use val/fate_app
+use val/fate_registry
 
 fn fg_base -> 0x2F03000
 fn fg_cursor_addr slot -> 0x2F03100 + slot * 8
@@ -214,6 +215,36 @@ fn fg_sync_cert {
 }
 
 # ── Resident Global Fate-1 Closed-Loop Scheduling Epoch ───────────────
+
+# Network Fate-1 adaptation tick. State lives in the nsvc NetAdapt buf;
+# syscall 66 runs the tick inside nsvc and exports the snapshot to the shared mailbox.
+buf nf_snap 128
+nf_prev_link = 0
+nf_seen = 0
+
+fn net_fate_adapt_tick {
+    rc = syscall.hw(62, 1, 0)
+    when rc > 0 { syscall.hw(63, 0, 0) }
+    when rc < 0 { -> 0 }
+    st = peek32(262144 + 76)
+    when nf_seen == 0 {
+        nf_prev_link = st
+        nf_seen = 1
+        -> st
+    }
+    when st != nf_prev_link {
+        when st == 1 {
+            lc_put_str(nf_snap, 0, 32, "degraded")
+            fr_emit_discovery_buf(4, nf_snap)
+        } otherwise {
+            lc_put_str(nf_snap, 0, 32, "recovered")
+            fr_emit_discovery_buf(4, nf_snap)
+        }
+        nf_prev_link = st
+    }
+    -> st
+}
+
 fn fg_step reason {
     fg_ensure_init()
     gb = fg_base()
@@ -258,6 +289,11 @@ fn fg_step reason {
 
     # 5. Layer 2: Fate-2 UI/App cyclic self-optimization (consumes new P-DoubleBuf gen)
     fa_self_optimize()
+    fr_discover_and_enroll()
+    fr_fate_loop_tick(fb_r64(gb + 16) + 1)
+    net_fate_adapt_tick()
+    fr_harvest_all()
+    disp_gov_sync()
 
     # 5b. Advance Space epoch & maintain dynamic offload/reload hygiene
     sb = sp_base()
@@ -374,5 +410,6 @@ FateAlgebra min_batch="
     when trm == 2 { out " tr=vring" } otherwise { when trm == 1 { out " tr=com2" } otherwise { out " tr=none" } }
     out "
 "
+    fr_status_summary()
     -> 0
 }
