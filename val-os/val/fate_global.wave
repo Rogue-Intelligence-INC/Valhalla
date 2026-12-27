@@ -13,6 +13,7 @@
 
 use val/fate_app
 use val/fate_registry
+use val/fate_domain
 
 fn fg_base -> 0x2F03000
 fn fg_cursor_addr slot -> 0x2F03100 + slot * 8
@@ -257,6 +258,9 @@ fn fg_step reason {
 
     # 3. Layer Math/GPU: self-optimizing GPU/CPU compute dispatch + equivalence guard
     m_self_optimize()
+
+    # 3b. Fate-1 domain topology: closed-loop split/merge threshold self-optimization
+    fg_topo_self_opt()
 
     # 4. Layer 1: Global Fate-1 Space + Voyager + conditional Wave Collapse + P-DoubleBuf
     alive = fb_r64(gb + 80)

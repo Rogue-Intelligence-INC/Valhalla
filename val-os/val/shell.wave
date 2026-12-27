@@ -955,7 +955,7 @@ fn do_app {
             -> 0
         }
         copy_from(second_arg(), arg)
-        rc = app_run_vfs_pkg(arg, 2, 65, 20320)
+        rc = fate_exec(1000, arg, 2, 65, 20320, 12000, 2000)
         out "app run pid="
         out app_last_pid
         out " ack="

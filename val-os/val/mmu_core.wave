@@ -1,12 +1,4 @@
 use bare/layout
-# Runtime x86-64 page tables. Stage2 supplies the initial identity map.
-# The on-demand page arena is [0x2c00000,0x2f00000), disjoint from the
-# table arena [0x2400000,0x2800000), SMP arena [0x2800000,0x2c00000),
-# Wave payload [0x2000000,0x2400000), and all service/process regions.
-# State holds the page-pool index, the BSP stack page table, and the AP list.
-# Each allocated AP record stores its next pointer, ordinal, root, stack and PD.
-# Records and their pages are allocated from the pool on demand, so the
-# number of CPUs is whatever ACPI probing found, not a compiled-in count.
 unified {
     i: 0.8
 }
@@ -97,10 +89,46 @@ fn vm_split_stack state {
     -> 0
 }
 
-# Slot prefix and the gap after linear memory are kernel-only PT storage.
-# Boot owns its own pair in the MMU pool. No per-switch allocation.
-fn vm_realize state code bytes bridge {
-    chunk = sp_chunk_size()
+fn vm_stage -> 0 - 5224448
+fn vm_user_pending dt ctrl flags {
+    st = vm_stage()
+    ? peek32(st) != 1448232201 -> 0
+    poke32(st, 0)
+    n = peek32(st + 4)
+    when n > abi_user_surf_pages() { n = abi_user_surf_pages() }
+    base = abi_user_surf() % abi_region() / sp_chunk_size()
+    i = 0
+    loop {
+        when i >= n { break }
+        pa = peek32(st + 64 + i * 4)
+        when pa != 0 { vm_write(dt + (base + i) * 8, pa + flags + 2) }
+        i = i + 1
+    }
+    c = ctrl - abi_data()
+    poke32(c, 1448232015)
+    k = 1
+    loop {
+        when k >= 7 { break }
+        poke32(c + k * 4, peek32(st + 4 + k * 4))
+        k = k + 1
+    }
+    poke32(c + 28, 131072)
+    poke32(c + 32, peek32(st + 32))
+    k = 0
+    loop {
+        when k >= 5 { break }
+        poke32(c + 72 + k * 4, peek32(st + 40 + k * 4))
+        k = k + 1
+    }
+    k = 0
+    loop {
+        when k >= 3 { break }
+        poke32(c + 100 + k * 4, peek32(st + 184 + k * 4))
+        k = k + 1
+    }
+    -> n
+}
+fn vm_realize state code bytes bridge {    chunk = sp_chunk_size()
     region = abi_region()
     os = code == abi_origin()
     ? bytes <= 0 || bytes > abi_code_room() -> 0 - 1
@@ -120,10 +148,13 @@ fn vm_realize state code bytes bridge {
         ? bridge == 0 || bridge % chunk != 0 -> 0 - 1
         ? abi_user_bridge() < abi_origin() + region || abi_user_bridge() >= abi_data() -> 0 - 1
         vm_zero(dt, chunk)
-        vm_write(dt + (abi_user_bridge() % region / chunk) * 8, bridge + flags + 2)
+        vm_write(dt + (abi_user_bridge() % region / chunk) * 8, bridge + flags)
+        ctrl = data + abi_linear() + chunk + (peek32(vm_stage() + 36) % 64) * chunk
+        vm_zero(ctrl, chunk)
+        vm_write(dt + (abi_user_ctrl() % region / chunk) * 8, ctrl + flags + 2)
+        vm_user_pending(dt, ctrl, flags)
         vm_zero(data + abi_stack_offset(), abi_stack_pages() * chunk)
     }
-    # Leave the prefix invisible. A non-present PTE carries this view's exact byte count.
     vm_write(pt, bytes * 2)
     end = abi_prefix() + bytes
     p = abi_prefix()
@@ -180,8 +211,6 @@ fn vm_view state code data user {
 fn vm_prepare state cpu {
     ? cpu < 1 -> 0
     ? vm_rec(state, cpu) != 0 -> 1
-    # Root, PDPT, four PDs, 32 stack pages, stack PT and the AP record.
-    # Preflight all 40 pages before allocating any of them.
     ? vm_can_alloc(state, 8 + abi_stack_pages()) == 0 -> 0
     rec = vm_alloc(state)
     ? rec == 0 -> 0

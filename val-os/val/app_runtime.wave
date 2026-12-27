@@ -1,5 +1,3 @@
-# Val-OS Layer 2: Software Packaging Manifest & App Runtime Framework.
-# Declares MOD_APPRUN (id=11, kind=8) into Fate Registry.
 use val/rights
 use val/mods
 use val/ipc_bus
@@ -16,15 +14,13 @@ use val/font
 use val/ime
 use val/alg_group
 use val/proc
+use val/fate_domain
 
 app_inited = 0
 app_next_id = 1
-# 16 package manifest slots x 128 B = 2048 B
 buf app_pkgs 2048
-# 8 running app instance slots x 128 B = 1024 B
 buf app_insts 1024
 buf app_ev_rx 96
-# 8 cross-process bridge slots x 64 B = 512 B
 buf app_bridges 512
 buf app_bridge_tx 64
 buf app_bridge_tel 32
@@ -82,8 +78,6 @@ fn app_mod_is_live lit {
     -> 0
 }
 
-# Check module dependency bitmask against live mods catalog:
-# 1=font, 2=clip, 4=ime, 8=time, 16=power, 32=unicode
 fn app_pkg_check_deps mask {
     when (mask % 2) != 0 && app_mod_is_live("font") == 0 { -> 0 - 1 }
     when ((mask / 2) % 2) != 0 && app_mod_is_live("clip") == 0 { -> 0 - 2 }
@@ -154,8 +148,6 @@ fn app_pkg_set_budget pkg_id fx_tier_cap mem_kb frame_us {
     -> 1
 }
 
-# Returns 1 if valid, or negative error code:
-# -1=not_found, -2=bad_abi, -100-cap=denied_cap, -200-dep=missing_mod_dep
 fn app_pkg_validate_uid pkg_id uid {
     slot = app_pkg_find(pkg_id)
     ? slot < 0 -> 0 - 1
@@ -209,7 +201,6 @@ fn app_pkg_count {
     -> c
 }
 
-# Instance state codes: 0=FREE 1=LAUNCHING 2=RUNNING 3=FOCUSED 4=BACKGROUND 5=SUSPENDED 6=EXITED
 fn app_launch_uid pkg_id uid x y w h {
     z = 2
     app_runtime_init()
@@ -249,7 +240,6 @@ fn app_launch_uid pkg_id uid x y w h {
         poke32(d + 0, 0)
         -> 0 - 11
     }
-    # Copy package name into compositor window title (+40)
     wd = comp_desc(wid)
     j = 0
     loop {
@@ -376,7 +366,6 @@ fn app_kill app_id {
     d = app_inst_desc(s)
     poke32(d, 6)
     topic = peek32(d + 28)
-    # Drain any unread IPC events on this app's topic
     k = 0
     loop {
         when k >= 32 { break }
@@ -401,7 +390,7 @@ fn app_kill app_id {
     -> 1
 }
 
-fn app_exit app_id -> app_kill(app_id)
+
 
 fn app_poll_event app_id out_buf out_cap {
     s = app_inst_find(app_id)
@@ -414,8 +403,6 @@ fn app_poll_event app_id out_buf out_cap {
     -> n
 }
 
-# Per-app Fate resource budget tick: auto-throttles overloaded app's fx_tier_cap
-# without penalizing other well-behaved apps, and recovers smoothly when load drops.
 fn app_tick_budget app_id frame_us {
     s = app_inst_find(app_id)
     ? s < 0 -> 0 - 1
@@ -507,7 +494,6 @@ fn app_runtime_bench {
     out "APPBENCH start
 "
 
-    # 1) Package registration & ABI / rights / module-dependency validation
     app_pkg_register(1, 4, 193, 3, "alpha_card", "/app/alpha")
     app_pkg_set_budget(1, 3, 256, 16000)
     app_pkg_register(2, 4, 197, 5, "beta_term", "/app/beta")
@@ -540,7 +526,6 @@ fn app_runtime_bench {
         fail = 1
     }
 
-    # 2) Clean pool & launch 2 packaged apps with owned surfaces, windows & IPC topics
     surf_reset_pools()
     comp_inited = 0
     comp_init()
@@ -580,7 +565,6 @@ fn app_runtime_bench {
     out "
 "
 
-    # 3) Focus switching & unified input/IPC routing (pointer=1, key=2, IME=3)
     app_focus(a1)
     n_f1 = app_poll_event(a1, app_ev_rx, 96)
     f1_ok = lc_buf_eq_str(app_ev_rx, "E4:1:0")
@@ -612,7 +596,6 @@ fn app_runtime_bench {
         when fail == 0 { fail = 4 }
     }
 
-    # 4) Compositor present + per-app Fate budget throttling & recovery
     disp_gov_set(1, 1)
     disp_gov_set(4, 3)
     us1 = comp_present()
@@ -656,7 +639,6 @@ fn app_runtime_bench {
         when fail == 0 { fail = 5 }
     }
 
-    # 5) Suspend/resume + leak-free teardown & slot reuse
     app_suspend(a1)
     st_susp = app_state_of(a1)
     vis_susp = peek32(comp_desc(w1) + 16)
@@ -716,7 +698,6 @@ fn app_runtime_bench {
         when fail == 0 { fail = 7 }
     }
 
-    # Restore governor to auto
     disp_gov_set(1, 0)
     disp_gov_set(4, 0 - 1)
 
@@ -733,7 +714,6 @@ fn app_runtime_bench {
 }
 
 
-# Layer 3: UTF-8 App Clipboard API & IME/Font/Unicode integration self-test.
 buf ime_bench_u8 32
 buf ime_bench_fb 32
 buf ime_bench_rx 64
@@ -797,7 +777,6 @@ fn ime_bench {
     fail = 0
     out "IMEBENCH start\n"
 
-    # 1) Live Unicode service & UTF-8 round-trip + app dependency check
     n_a = utf8_encode(65, ime_bench_rx)
     poke(ime_bench_rx + n_a, 0)
     cp_a = utf8_decode(ime_bench_rx)
@@ -813,7 +792,6 @@ fn ime_bench {
     w_a = unicode_width(65)
     w_ni = unicode_width(20320)
 
-    # Package requiring font(1)+clip(2)+ime(4)+unicode(32)=39 must now validate!
     app_pkg_register(6, 4, 193, 39, "zh_editor", "/app/zhed")
     app_pkg_set_budget(6, 3, 256, 16000)
     v_uni = app_pkg_validate_uid(6, 1000)
@@ -846,7 +824,6 @@ fn ime_bench {
         fail = 1
     }
 
-    # 2) Pinyin composition, adaptive ranking & multi-char phrase IPC delivery
     surf_reset_pools()
     comp_inited = 0
     comp_init()
@@ -862,19 +839,16 @@ fn ime_bench {
     c_shi = ime_cand_count()
     r0_before = ime_cand_cp(0)
     r1_before = ime_cand_cp(1)
-    # Pick candidate #2 (世 = 19990)
     ime_feed_key(50)
     ev_shi_ok = 0
     when app_poll_event(a1, app_ev_rx, 96) > 0 { ev_shi_ok = lc_buf_eq_str(app_ev_rx, "E3:19990:1") }
 
-    # Type shi again -> adaptive weight should promote 世 (19990) to rank 0!
     ime_feed_key(115)
     ime_feed_key(104)
     ime_feed_key(105)
     r0_after = ime_cand_cp(0)
     ime_feed_key(27)
 
-    # Multi-char phrase: nihao -> 你 (20320) + 好 (22909)
     ime_feed_key(110)
     ime_feed_key(105)
     ime_feed_key(104)
@@ -908,14 +882,12 @@ fn ime_bench {
         when fail == 0 { fail = 2 }
     }
 
-    # 3) Real CJK glyph rendering vs fallback + frosted-glass candidate overlay
     s1 = app_surf_of(a1)
     surf_clear(s1, px_rgb(16, 20, 30))
     w_zh = font_measure_utf8(ime_bench_u8)
     font_draw_utf8(s1, 4, 4, ime_bench_u8, px_rgb(255, 255, 255))
     h_cjk = ime_bench_rect_hash(s1, 4, 4, 18, 8)
 
-    # Unmapped codepoint 0x9FFF (40959) x2
     fb1 = utf8_encode(40959, ime_bench_fb)
     fb2 = utf8_encode(40959, ime_bench_fb + fb1)
     poke(ime_bench_fb + fb1 + fb2, 0)
@@ -923,7 +895,6 @@ fn ime_bench {
     font_draw_utf8(s1, 4, 4, ime_bench_fb, px_rgb(255, 255, 255))
     h_fb = ime_bench_rect_hash(s1, 4, 4, 18, 8)
 
-    # Re-draw real CJK on s1 and composite frosted-glass IME candidate bar
     surf_clear(s1, px_rgb(28, 42, 68))
     font_draw_utf8(s1, 8, 8, ime_bench_u8, px_rgb(255, 255, 255))
     s_ov = surf_create_owned(160, 32, 9, 0, a1)
@@ -965,7 +936,6 @@ fn ime_bench {
         when fail == 0 { fail = 3 }
     }
 
-    # 4) UTF-8 App Clipboard cross-app copy/paste & clear
     n_cp = app_clip_copy(a1, ime_bench_u8)
     n_ps = app_clip_paste(a2, ime_bench_rx, 64)
     eq_u8 = 1
@@ -993,7 +963,6 @@ fn ime_bench {
         when fail == 0 { fail = 4 }
     }
 
-    # 5) Teardown & clean reset
     app_kill(a1)
     app_kill(a2)
     ime_set_mode(0)
@@ -1024,7 +993,6 @@ fn ime_bench {
     -> fail
 }
 
-# ── VFS Packaged App Manifest Loader ─────────────────────────────────────────
 fn app_pkg_register_buf pkg_id abi_ver caps_mask mod_deps_mask name_buf entry_buf {
     app_runtime_init()
     ? pkg_id <= 0 -> 0 - 1
@@ -1152,7 +1120,6 @@ fn app_load_vfs_pkg path {
     -> pid
 }
 
-# ── Cross-Process IPC & Surface Bridge ───────────────────────────────────────
 fn app_bridge_active_count {
     app_runtime_init()
     c = 0
@@ -1246,9 +1213,6 @@ fn app_bridge_read_telemetry app_id frame_us out_buf {
 }
 
 
-# -- Independent VFS userland .wave cross-process loop --
-# Mailbox on the shared user bridge page (VA 0x6FF000, physical 0x204000).
-# Linear offset = physical - abi_data(0x700000), mailbox at page offset 2048.
 buf app_run_entry 40
 app_last_pid = 0
 app_last_ack = 0
@@ -1256,12 +1220,18 @@ app_last_echo_a = 0
 app_last_echo_b = 0
 app_last_hash = 0
 app_last_px = 0
+app_last_accent = 0
 app_last_frame = 0
 app_last_wait = 0
 app_last_clean = 0
 app_last_g0 = 0
 app_last_g2 = 0
 app_last_g3 = 0
+app_last_ctrl = 0
+app_last_ro = 0
+app_last_pages = 0
+app_last_spages = 0
+app_launch_gen = 0
 
 fn app_bridge_mb -> 0 - 5224448
 
@@ -1281,7 +1251,71 @@ fn app_pkg_entry_copy pkg_id dst {
     -> i
 }
 
+fn app_slot_area s -> 0x4000000 + (s - 1) * 0x400000
+fn app_slot_dt s -> app_slot_area(s) + 0x300000
+fn app_slot_ctrl_gen s g -> app_slot_area(s) + 0x301000 + (g % 64) * 4096
+
+fn app_find_ctrl_slot aid {
+    s = 1
+    loop {
+        when s >= 16 { break }
+        g = 0
+        loop {
+            when g >= 64 { break }
+            c = app_slot_ctrl_gen(s, g) - abi_data()
+            when peek32(c) == 1448232015 || peek32(c) == 1448232016 {
+                when peek32(c + 4) == aid { -> s * 64 + g }
+            }
+            g = g + 1
+        }
+        s = s + 1
+    }
+    -> 0 - 1
+}
+fn app_found_ctrl key -> app_slot_ctrl_gen(key / 64, key % 64)
+
+fn app_bridge_ro s {
+    pte = peek64(app_slot_dt(s) - abi_data() + 255 * 8)
+    ? pte % 2 == 0 -> 0
+    ? (pte / 2) % 2 != 0 -> 0
+    ? (pte / 4) % 2 == 0 -> 0
+    -> 1
+}
+
+fn app_unmap_surf s n {
+    base = 224
+    i = 0
+    cleared = 0
+    loop {
+        when i >= n { break }
+        vm_addr = app_slot_dt(s) - abi_data() + (base + i) * 8
+        when peek64(vm_addr) != 0 { cleared = cleared + 1 }
+        poke64(vm_addr, 0)
+        i = i + 1
+    }
+    -> cleared
+}
+
+fn app_swap_dynamic_surf aid w h {
+    s = app_inst_find(aid)
+    ? s < 0 -> 0 - 1
+    d = app_inst_desc(s)
+    old = peek32(d + 24)
+    wid = peek32(d + 20)
+    surf_free(old)
+    sid = surf_create_dynamic(w, h, 2, 0, aid)
+    ? sid < 0 -> sid
+    surf_set_pos(sid, 8, 8, 2)
+    poke32(d + 24, sid)
+    poke32(comp_desc(wid) + 4, sid)
+    -> sid
+}
+
 fn app_run_vfs_pkg mf_path ev_type ev_a ev_b {
+    -> app_run_vfs_pkg_uid(rights_uid(), mf_path, ev_type, ev_a, ev_b)
+}
+
+fn app_run_vfs_pkg_uid uid mf_path ev_type ev_a ev_b {
     app_runtime_init()
     app_last_pid = 0
     app_last_ack = 0
@@ -1289,9 +1323,13 @@ fn app_run_vfs_pkg mf_path ev_type ev_a ev_b {
     app_last_echo_b = 0
     app_last_hash = 0
     app_last_px = 0
+    app_last_accent = 0
     app_last_frame = 0
     app_last_wait = 0
     app_last_clean = 0
+    app_last_ctrl = 0
+    app_last_ro = 0
+    app_last_pages = 0
     g0a = alg_gen(0)
     g2a = alg_gen(2)
     g3a = alg_gen(3)
@@ -1299,28 +1337,72 @@ fn app_run_vfs_pkg mf_path ev_type ev_a ev_b {
     ? pkg < 0 -> pkg
     app_pkg_entry_copy(pkg, app_run_entry)
     ? peek(app_run_entry) == 0 -> 0 - 3
-    aid = app_launch(pkg, 8, 8, 32, 16)
+    ww = 64
+    hh = 48
+    aid = app_launch_uid(pkg, uid, 8, 8, ww, hh)
     ? aid < 0 -> aid
-    sid = app_surf_of(aid)
-    wid = app_win_of(aid)
-    surf_clear(sid, 0)
-    mb = app_bridge_mb()
-    poke32(mb + 0, 1448232015)
-    poke32(mb + 4, aid)
-    poke32(mb + 8, wid)
-    poke32(mb + 12, sid)
-    poke32(mb + 16, surf_w(sid))
-    poke32(mb + 20, surf_h(sid))
-    poke32(mb + 24, ev_type)
-    poke32(mb + 28, ev_a)
-    poke32(mb + 32, ev_b)
-    i = 36
-    loop {
-        when i > 76 { break }
-        poke32(mb + i, 0)
-        i = i + 4
+    sid = app_swap_dynamic_surf(aid, ww, hh)
+    when sid < 0 {
+        app_kill(aid)
+        -> sid
     }
+    ext = app_rt_sid
+    rop = app_rt_op
+    roff = app_rt_off
+    rcnt = app_rt_cnt
+    app_rt_sid = 0 - 1
+    app_rt_op = 0
+    app_rt_off = 0
+    app_rt_cnt = 0
+    when ext >= 0 {
+        surf_free(sid)
+        sid = ext
+    }
+    total_pages = (ww * hh * 4 + 4095) / 4096
+    when rcnt <= 0 || roff < 0 || roff + rcnt > total_pages {
+        roff = 0
+        rcnt = total_pages
+    }
+    n_pages = rcnt
+    app_last_pages = n_pages
+    sub = fg_submit_intent(uid, n_pages)
+    when sub < 0 {
+        app_kill(aid)
+        -> sub
+    }
+    fcore = sub % 16
+    fticket = sub / 16
+    bmode = surf_backing_mode(sid)
+    when ext < 0 { surf_clear(sid, 0) }
+    ssid = peek32(surf_desc(sid) + 104)
+    st = app_bridge_mb()
+    poke32(st + 4, n_pages)
+    poke32(st + 8, aid)
+    poke32(st + 12, ww)
+    poke32(st + 16, hh)
+    poke32(st + 20, ev_type)
+    poke32(st + 24, ev_a)
+    poke32(st + 28, ev_b)
+    poke32(st + 32, ww * hh * 4)
+    poke32(st + 36, app_launch_gen)
+    app_launch_gen = app_launch_gen + 1
+    poke32(st + 40, uid)
+    poke32(st + 44, fcore)
+    poke32(st + 48, fg_domain_id(uid))
+    poke32(st + 52, fticket)
+    poke32(st + 56, 0)
+    poke32(st + 184, rop)
+    poke32(st + 188, roff)
+    poke32(st + 192, rcnt)
+    i = 0
+    loop {
+        when i >= n_pages { break }
+        poke32(st + 64 + i * 4, sp_page_at(ssid, roff + i))
+        i = i + 1
+    }
+    poke32(st, 1448232201)
     pid = vps_spawn(app_run_entry)
+    poke32(st, 0)
     when pid <= 0 {
         app_kill(aid)
         -> 0 - 4
@@ -1328,34 +1410,62 @@ fn app_run_vfs_pkg mf_path ev_type ev_a ev_b {
     app_last_pid = pid
     app_bind_pid(aid, pid)
     app_bridge_forward(aid, ev_type, ev_a, ev_b)
+    slot = app_find_ctrl_slot(aid)
+    when app_bg_slot >= 0 {
+        bi = app_bg_slot
+        app_bg_slot = 0 - 1
+        app_bg_set(bi, 0, aid)
+        app_bg_set(bi, 1, pid)
+        app_bg_set(bi, 2, sid)
+        app_bg_set(bi, 3, uid)
+        app_bg_set(bi, 4, fcore)
+        app_bg_set(bi, 7, slot)
+        app_bg_set(bi, 8, n_pages)
+        app_bg_set(bi, 9, ev_a)
+        app_bg_set(bi, 10, ev_b)
+        app_bg_set(bi, 11, ww)
+        app_bg_set(bi, 12, hh)
+        live = 0
+        when slot > 0 {
+            when peek32(app_found_ctrl(slot) - abi_data() + 68) != 1 { live = 1 }
+        }
+        app_bg_set(bi, 14, live)
+        busy = 0
+        when fcore > 0 {
+            when syscall.hw(70, fcore, 0) == 0 { busy = 1 }
+        }
+        app_bg_set(bi, 15, busy)
+        -> pid
+    }
     wr = vps_waitjob(pid)
     app_last_wait = wr
-    ack = peek32(mb + 36)
-    cmd = peek32(mb + 40)
-    dx = peek32(mb + 44)
-    dy = peek32(mb + 48)
-    dw = peek32(mb + 52)
-    dh = peek32(mb + 56)
-    col = peek32(mb + 60)
-    fus = peek32(mb + 64)
-    ea = peek32(mb + 68)
-    eb = peek32(mb + 72)
-    done = peek32(mb + 76)
+    ack = 0
+    ea = 0
+    eb = 0
+    fus = 0
+    done = 0
+    when slot > 0 {
+        c = app_found_ctrl(slot) - abi_data()
+        app_last_ctrl = app_found_ctrl(slot)
+        app_last_ro = app_bridge_ro(slot / 64)
+        ack = peek32(c + 36)
+        fus = peek32(c + 56)
+        ea = peek32(c + 60)
+        eb = peek32(c + 64)
+        done = peek32(c + 68)
+    }
     app_last_ack = ack
     app_last_echo_a = ea
     app_last_echo_b = eb
     app_last_frame = fus
-    when cmd == 1 {
-        gfx_fill_rect_alpha(sid, dx, dy, dw, dh, col)
-    }
+    surf_mark_dirty(sid, 0, 0, ww, hh)
     comp_present()
     app_bridge_read_telemetry(aid, fus, app_bridge_tel)
     alg_optimize_group(2, fus, ea)
-    app_last_px = surf_get_px(sid, dx + 1, dy + 1)
+    app_last_px = surf_get_px(sid, 5, 5)
+    app_last_accent = surf_get_px(sid, 0, 0)
     hash = 0
     yy = 0
-    hh = surf_h(sid)
-    ww = surf_w(sid)
     loop {
         when yy >= hh { break }
         xx = 0
@@ -1367,8 +1477,14 @@ fn app_run_vfs_pkg mf_path ev_type ev_a ev_b {
         yy = yy + 1
     }
     app_last_hash = hash
+    when slot > 0 {
+        app_unmap_surf(slot / 64, n_pages)
+        poke32(app_found_ctrl(slot) - abi_data(), 0)
+    }
     app_kill(aid)
-    when comp_win_count() == 0 && surf_count_active() == 0 && app_bridge_active_count() == 0 && app_count_active() == 0 {
+    fg_complete_intent(uid, pid, fcore, fus, n_pages)
+    app_last_spages = surf_space_pages_total()
+    when comp_win_count() == 0 && surf_count_active() == 0 && app_bridge_active_count() == 0 && app_count_active() == 0 && app_last_spages == 0 {
         app_last_clean = 1
     }
     app_last_g0 = alg_gen(0) - g0a
@@ -1383,11 +1499,213 @@ fn app_run_vfs_pkg mf_path ev_type ev_a ev_b {
     when app_last_px == 0 { ok = 0 }
     when done != 1 { ok = 0 }
     when app_last_clean != 1 { ok = 0 }
+    when app_last_ro != 1 { ok = 0 }
+    when bmode != 1 { ok = 0 }
     ? ok == 1 -> aid
     -> 0 - 5
 }
 
-# ── Architectural Upgrade Self-Test (algbench) ───────────────────────────────
+buf app_bg 128
+app_bg_slot = 0 - 1
+
+# One-shot route plan for the next VFS launch: route_op, tile page offset/count,
+# and an existing shared Space Surface sid (-1 = allocate a private one).
+app_rt_op = 0
+app_rt_off = 0
+app_rt_cnt = 0
+app_rt_sid = 0 - 1
+
+fn app_stage_route route_op page_off page_cnt ext_sid {
+    app_rt_op = route_op
+    app_rt_off = page_off
+    app_rt_cnt = page_cnt
+    app_rt_sid = ext_sid
+    -> 1
+}
+
+fn app_bg_get i k -> peek32(app_bg + i * 64 + k * 4)
+fn app_bg_set i k v {
+    poke32(app_bg + i * 64 + k * 4, v)
+}
+
+fn app_launch_vfs_pkg_bg i uid mf_path ev_type ev_a ev_b {
+    app_bg_slot = i
+    rc = app_run_vfs_pkg_uid(uid, mf_path, ev_type, ev_a, ev_b)
+    app_bg_slot = 0 - 1
+    -> rc
+}
+
+fn app_bg_ctrl i {
+    slot = app_bg_get(i, 7)
+    ? slot <= 0 -> 0
+    -> app_found_ctrl(slot)
+}
+
+fn app_wait_vfs_pkg i {
+    pid = app_bg_get(i, 1)
+    aid = app_bg_get(i, 0)
+    sid = app_bg_get(i, 2)
+    uid = app_bg_get(i, 3)
+    ww = app_bg_get(i, 11)
+    hh = app_bg_get(i, 12)
+    n_pages = app_bg_get(i, 8)
+    wr = vps_waitjob(pid)
+    slot = app_bg_get(i, 7)
+    when slot <= 0 {
+        slot = app_find_ctrl_slot(aid)
+        app_bg_set(i, 7, slot)
+    }
+    ack = 0
+    ea = 0
+    eb = 0
+    fus = 0
+    done = 0
+    when slot > 0 {
+        c = app_found_ctrl(slot) - abi_data()
+        ack = peek32(c + 36)
+        fus = peek32(c + 56)
+        ea = peek32(c + 60)
+        eb = peek32(c + 64)
+        done = peek32(c + 68)
+    }
+    surf_mark_dirty(sid, 0, 0, ww, hh)
+    comp_present()
+    hash = 0
+    yy = 0
+    loop {
+        when yy >= hh { break }
+        xx = 0
+        loop {
+            when xx >= ww { break }
+            hash = (hash * 33 + (surf_get_px(sid, xx, yy) % 16777216)) % 1000003
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    app_bg_set(i, 13, hash)
+    app_bg_set(i, 15, surf_get_px(sid, 5, 5))
+    when slot > 0 {
+        app_unmap_surf(slot / 64, n_pages)
+        poke32(app_found_ctrl(slot) - abi_data(), 0)
+    }
+    app_kill(aid)
+    fg_complete_intent(uid, pid, app_bg_get(i, 4), fus, n_pages)
+    ok = 1
+    when wr < 0 { ok = 0 }
+    when ack != 1448232016 { ok = 0 }
+    when ea != app_bg_get(i, 9) + 1 { ok = 0 }
+    when eb != app_bg_get(i, 10) * 2 { ok = 0 }
+    when hash == 0 { ok = 0 }
+    when done != 1 { ok = 0 }
+    ? ok == 1 -> aid
+    -> 0 - 5
+}
+
+fn app_bg_clean {
+    when comp_win_count() == 0 && surf_count_active() == 0 && app_bridge_active_count() == 0 && app_count_active() == 0 && surf_space_pages_total() == 0 { -> 1 }
+    -> 0
+}
+
+# WAO-46: single unified automatic execution entry.
+fate_last_mode = 0
+fate_last_hash = 0
+fate_last_px = 0
+fate_last_live_a = 0
+fate_last_live_b = 0
+fate_last_busy_a = 0
+fate_last_busy_b = 0
+fate_last_ro = 0
+fate_last_clean = 0
+
+fate_sr_k = 0
+fate_sr_sh = 0 - 1
+fate_sr_top = 0
+fate_sr_bot = 0
+fate_sr_acc = 0
+fate_sr_ticket = 0
+fate_sr_core = 0
+fate_sr_ca = 0
+fate_sr_cb = 0
+
+# MultiNova split of one shared Space Surface across two background workers,
+# then MeshBrain zero-copy relay consumer. Returns split k (0 = not split).
+fn fate_split_relay uid mf_path ev_type ev_a ev_b n_pages {
+    fate_sr_k = 0
+    fate_sr_sh = 0 - 1
+    k = fg_plan_split(uid, n_pages)
+    ? k <= 0 -> 0
+    sh = surf_create_dynamic(64, 48, 2, 0, 0)
+    ? sh < 0 -> 0
+    fate_sr_sh = sh
+    surf_clear(sh, 0)
+    app_stage_route(1, 0, k, sh)
+    app_launch_vfs_pkg_bg(0, uid, mf_path, ev_type, ev_a, ev_b)
+    fate_last_live_a = app_bg_get(0, 14)
+    fate_last_busy_a = app_bg_get(0, 15)
+    app_stage_route(1, k, n_pages - k, sh)
+    app_launch_vfs_pkg_bg(1, uid, mf_path, ev_type, ev_a, ev_b)
+    fate_last_live_b = app_bg_get(1, 14)
+    fate_last_busy_b = app_bg_get(1, 15)
+    when app_bg_get(0, 7) > 0 && app_bg_get(1, 7) > 0 {
+        fate_last_ro = app_bridge_ro(app_bg_get(0, 7) / 64) * app_bridge_ro(app_bg_get(1, 7) / 64)
+    }
+    fate_sr_ca = app_bg_get(0, 4)
+    fate_sr_cb = app_bg_get(1, 4)
+    app_wait_vfs_pkg(0)
+    app_wait_vfs_pkg(1)
+    fate_sr_top = surf_get_px(sh, 5, 5)
+    fate_sr_bot = surf_get_px(sh, 5, 40)
+    fate_sr_acc = surf_get_px(sh, 0, 0)
+    fate_sr_ticket = fg_plan_relay(uid, uid)
+    app_stage_route(2, 0, n_pages, sh)
+    app_launch_vfs_pkg_bg(0, uid, mf_path, ev_type, ev_a, ev_b)
+    fate_sr_core = app_bg_get(0, 4)
+    app_wait_vfs_pkg(0)
+    surf_mark_dirty(sh, 0, 0, 64, 48)
+    comp_present()
+    fate_last_hash = app_bg_get(0, 13)
+    fate_last_px = surf_get_px(sh, 5, 5)
+    fate_sr_k = k
+    -> k
+}
+
+fn fate_exec uid mf_path ev_type ev_a ev_b est_work_us ipc_cost_us {
+    n_pages = (64 * 48 * 4 + 4095) / 4096
+    fate_last_hash = 0
+    fate_last_px = 0
+    fate_last_live_a = 0
+    fate_last_live_b = 0
+    fate_last_busy_a = 0
+    fate_last_busy_b = 0
+    fate_last_ro = 0
+    fate_last_clean = 0
+    mode = fg_decide_topology(uid, n_pages, est_work_us, ipc_cost_us)
+    fate_last_mode = mode
+    rc = 0
+    when mode == 1 {
+        when fate_split_relay(uid, mf_path, ev_type, ev_a, ev_b, n_pages) > 0 {
+            surf_free(fate_sr_sh)
+            fg_topo_feedback(1, 7000, n_pages)
+            rc = 1
+        }
+        when rc == 0 { mode = 2 }
+    }
+    when rc == 0 {
+        when mode == 2 { app_stage_route(3, 0, n_pages, 0 - 1) }
+        app_run_vfs_pkg_uid(uid, mf_path, ev_type, ev_a, ev_b)
+        fate_last_hash = app_last_hash
+        fate_last_px = app_last_px
+        fate_last_ro = app_last_ro
+        when mode == 2 {
+            fate_last_mode = 2
+            fg_topo_feedback(2, 12000, n_pages)
+            rc = 2
+        }
+    }
+    when app_bg_clean() == 1 { fate_last_clean = 1 }
+    -> rc
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -1396,7 +1714,6 @@ fn alg_bench {
 
     out "ALGBENCH start\n"
 
-    # 1) Fate + Math + Voyager Algebraic Group Optimization
     alg_reset_group(0)
     alg_reset_group(1)
     alg_reset_group(2)
@@ -1437,7 +1754,6 @@ fn alg_bench {
         fail = 1
     }
 
-    # 2) Algebraic Inverse & Zero-Leak Teardown Check (post-rendbench/appbench/imebench)
     w_cnt = comp_win_count()
     s_cnt = surf_count_active()
     inv_d = alg_inv_depth(0)
@@ -1452,7 +1768,6 @@ fn alg_bench {
         when fail == 0 { fail = 2 }
     }
 
-    # 3) Space-Backed Dynamic Surface (> 64 KB static pool: 256x128 = 131,072 B = 32 pages)
     ds = surf_create_dynamic(256, 128, 2, 0, 0)
     dmode = surf_backing_mode(ds)
     dpgs = surf_space_pages_total()
@@ -1490,7 +1805,6 @@ fn alg_bench {
         when fail == 0 { fail = 3 }
     }
 
-    # 4) VFS Packaged App Manifest Loader (valid + bad ABI rejection)
     pos = lc_put_str(app_vfs_buf, 0, 1020, "id=501\nname=vfsdemo\nentry=/gates/hello.wave\nabi=4\ncaps=193\ndeps=39\nfx=3\nmem=256\nframe=16000\n")
     fd = vfs_open("/tmp_pkg.mf", 577)
     when fd >= 0 {
@@ -1518,7 +1832,6 @@ fn alg_bench {
         when fail == 0 { fail = 4 }
     }
 
-    # 5) Cross-Process IPC & Surface Bridge
     bs = 0 - 1
     t_seq = 0
     t_ev = 0
@@ -1570,7 +1883,6 @@ fn alg_bench {
         when fail == 0 { fail = 5 }
     }
 
-    # 6) Fate passive SW/HW serialization-demand discovery (ALG_SERIAL)
     ok6 = alg_serial_selftest()
     out "  [6] fate_serial trace="
     out alg_ser_trace
@@ -1584,7 +1896,6 @@ fn alg_bench {
     }
 
 
-    # 7) Independent VFS userland .wave app cross-process loop
     rc7 = app_run_vfs_pkg("/apps/demo.mf", 2, 65, 20320)
     out "  [7] vfs_app_loop pid="
     out app_last_pid
@@ -1598,25 +1909,438 @@ fn alg_bench {
     out app_last_hash
     out " px="
     out app_last_px
-    out " frame_us="
-    out app_last_frame
-    out " wait="
-    out app_last_wait
-    out " dg="
-    out app_last_g0
-    out "/"
-    out app_last_g2
-    out "/"
-    out app_last_g3
+    out " accent="
+    out app_last_accent
+    out " ctrl="
+    out app_last_ctrl
+    out " ro="
+    out app_last_ro
+    out " pages="
+    out app_last_pages
     out " clean="
     out app_last_clean
-    when rc7 > 0 && app_last_pid > 0 && app_last_echo_a == 66 && app_last_echo_b == 40640 && app_last_hash != 0 && app_last_clean == 1 {
+    when rc7 > 0 && app_last_pid > 0 && app_last_echo_a == 66 && app_last_echo_b == 40640 && app_last_hash != 0 && app_last_clean == 1 && app_last_ro == 1 && app_last_px == 4278337888 && app_last_accent == 4278337889 {
         out " PASS\n"
     } otherwise {
         out " FAIL rc="
         out rc7
         out "\n"
         when fail == 0 { fail = 7 }
+    }
+
+    rc8a = app_run_vfs_pkg("/apps/demo.mf", 2, 65, 20320)
+    p1 = app_last_pid
+    c1 = app_last_ctrl
+    px1 = app_last_px
+    h1 = app_last_hash
+    e1a = app_last_echo_a
+    e1b = app_last_echo_b
+    ack1 = app_last_ack
+    ro1 = app_last_ro
+    cl1 = app_last_clean
+    rc8b = app_run_vfs_pkg("/apps/demo.mf", 2, 66, 22909)
+    p2 = app_last_pid
+    c2 = app_last_ctrl
+    px2 = app_last_px
+    h2 = app_last_hash
+    e2a = app_last_echo_a
+    e2b = app_last_echo_b
+    ack2 = app_last_ack
+    ro2 = app_last_ro
+    cl2 = app_last_clean
+    out "  [8] mp_zero_copy pid="
+    out p1
+    out "/"
+    out p2
+    out " ctrl="
+    out c1
+    out "/"
+    out c2
+    out " ack="
+    out ack1
+    out "/"
+    out ack2
+    out " echo="
+    out e1a
+    out "/"
+    out e1b
+    out ","
+    out e2a
+    out "/"
+    out e2b
+    out " px="
+    out px1
+    out "/"
+    out px2
+    out " hash="
+    out h1
+    out "/"
+    out h2
+    out " ro="
+    out ro1
+    out "/"
+    out ro2
+    out " clean="
+    out cl1
+    out "/"
+    out cl2
+    when rc8a > 0 && rc8b > 0 && c1 != 0 && c2 != 0 && c1 != c2 && p1 != p2 && ack1 == 1448232016 && ack2 == 1448232016 && e1a == 66 && e1b == 40640 && e2a == 67 && e2b == 45818 && px1 != px2 && h1 != h2 && px1 == 4278337888 && ro1 == 1 && ro2 == 1 && cl1 == 1 && cl2 == 1 {
+        out " PASS\n"
+    } otherwise {
+        out " FAIL rc="
+        out rc8a
+        out "/"
+        out rc8b
+        out "\n"
+        when fail == 0 { fail = 8 }
+    }
+    cpus9 = fb_h_online_cpus()
+    fw9 = fb_h_fw_cpus()
+    rc9a = app_launch_vfs_pkg_bg(0, 1000, "/apps/demo.mf", 2, 65, 20320)
+    live_a = app_bg_get(0, 14)
+    busy_a = app_bg_get(0, 15)
+    rc9b = app_launch_vfs_pkg_bg(1, 2000, "/apps/demo.mf", 2, 66, 22909)
+    live_b = app_bg_get(1, 14)
+    busy_b = app_bg_get(1, 15)
+    core_a = app_bg_get(0, 4)
+    core_b = app_bg_get(1, 4)
+    ca = app_bg_ctrl(0)
+    cb = app_bg_ctrl(1)
+    uid_a = 0
+    uid_b = 0
+    ec_a = 0
+    ec_b = 0
+    eu_a = 0
+    eu_b = 0
+    dom_a = 0
+    dom_b = 0
+    tk_a = 0
+    tk_b = 0
+    ro_a = 0
+    ro_b = 0
+    when ca != 0 {
+        uid_a = peek32(ca - abi_data() + 72)
+        core_a = peek32(ca - abi_data() + 76)
+        dom_a = peek32(ca - abi_data() + 80)
+        tk_a = peek32(ca - abi_data() + 84)
+        ro_a = app_bridge_ro(app_bg_get(0, 7) / 64)
+    }
+    when cb != 0 {
+        uid_b = peek32(cb - abi_data() + 72)
+        core_b = peek32(cb - abi_data() + 76)
+        dom_b = peek32(cb - abi_data() + 80)
+        tk_b = peek32(cb - abi_data() + 84)
+        ro_b = app_bridge_ro(app_bg_get(1, 7) / 64)
+    }
+    w9a = app_wait_vfs_pkg(0)
+    w9b = app_wait_vfs_pkg(1)
+    when ca != 0 {
+        eu_a = peek32(ca - abi_data() + 92)
+        ec_a = peek32(ca - abi_data() + 96)
+    }
+    when cb != 0 {
+        eu_b = peek32(cb - abi_data() + 92)
+        ec_b = peek32(cb - abi_data() + 96)
+    }
+    pxa = 0
+    pxb = 0
+    h_a = app_bg_get(0, 13)
+    h_b = app_bg_get(1, 13)
+    pxa = app_bg_get(0, 15)
+    pxb = app_bg_get(1, 15)
+    m_same = fg_domain_can_merge(1000, 1000)
+    m_cross = fg_domain_can_merge(1000, 2000)
+    d_a = fg_domain_dispatches(1000)
+    d_b = fg_domain_dispatches(2000)
+    used_a = fg_domain_pages_used(1000)
+    used_b = fg_domain_pages_used(2000)
+    cl_a = app_bg_clean()
+    out "  [9] fate_smp_mp cpus="
+    out cpus9
+    out " fw="
+    out fw9
+    out " apic="
+    out fb_h_core_apic(0)
+    out "/"
+    out fb_h_core_apic(1)
+    out "/"
+    out fb_h_core_apic(2)
+    out "/"
+    out fb_h_core_apic(3)
+    out " pid="
+    out app_bg_get(0, 1)
+    out "/"
+    out app_bg_get(1, 1)
+    out " uid="
+    out uid_a
+    out "/"
+    out uid_b
+    out " dom="
+    out dom_a
+    out "/"
+    out dom_b
+    out " core="
+    out core_a
+    out "/"
+    out core_b
+    out " echo_core="
+    out ec_a
+    out "/"
+    out ec_b
+    out " echo_uid="
+    out eu_a
+    out "/"
+    out eu_b
+    out " ticket="
+    out tk_a
+    out "/"
+    out tk_b
+    out " ctrl="
+    out ca
+    out "/"
+    out cb
+    out " px="
+    out pxa
+    out "/"
+    out pxb
+    out " hash="
+    out h_a
+    out "/"
+    out h_b
+    out " live="
+    out live_a
+    out "/"
+    out live_b
+    out " busy="
+    out busy_a
+    out "/"
+    out busy_b
+    out " ro="
+    out ro_a
+    out "/"
+    out ro_b
+    out " merge="
+    out m_same
+    out "/"
+    out m_cross
+    out " disp="
+    out d_a
+    out "/"
+    out d_b
+    out " used="
+    out used_a
+    out "/"
+    out used_b
+    out " clean="
+    out cl_a
+    ok9 = 1
+    when rc9a <= 0 || rc9b <= 0 || w9a <= 0 || w9b <= 0 { ok9 = 0 }
+    when ca == 0 || cb == 0 || ca == cb { ok9 = 0 }
+    when uid_a != 1000 || uid_b != 2000 { ok9 = 0 }
+    when eu_a != 1000 || eu_b != 2000 { ok9 = 0 }
+    when ec_a != core_a || ec_b != core_b { ok9 = 0 }
+    when h_a == 0 || h_b == 0 || h_a == h_b { ok9 = 0 }
+    when pxa == 0 || pxb == 0 || pxa == pxb { ok9 = 0 }
+    when ro_a != 1 || ro_b != 1 { ok9 = 0 }
+    when m_same != 1 || m_cross != 0 { ok9 = 0 }
+    when d_a < 1 || d_b < 1 { ok9 = 0 }
+    when used_a != 0 || used_b != 0 { ok9 = 0 }
+    when cl_a != 1 { ok9 = 0 }
+    when cpus9 >= 2 {
+        when core_a < 1 || core_b < 1 || core_a == core_b { ok9 = 0 }
+        when live_a != 1 || live_b != 1 { ok9 = 0 }
+        when busy_a != 1 || busy_b != 1 { ok9 = 0 }
+    }
+    when cpus9 == 1 {
+        when core_a != 0 || core_b != 0 { ok9 = 0 }
+    }
+    when ok9 == 1 { out " PASS\n" } otherwise {
+        out " FAIL rc="
+        out rc9a
+        out "/"
+        out rc9b
+        out " wait="
+        out w9a
+        out "/"
+        out w9b
+        out "\n"
+        when fail == 0 { fail = 9 }
+    }
+
+    sk10 = fate_split_relay(1000, "/apps/demo.mf", 2, 65, 20320, 3)
+    sh10 = fate_sr_sh
+    ro10 = fate_last_ro
+    h_rel = fate_last_hash
+    px_rel = 0
+    ac_rel = 0
+    when sh10 >= 0 {
+        px_rel = surf_get_px(sh10, 5, 5)
+        ac_rel = surf_get_px(sh10, 0, 0)
+        surf_free(sh10)
+    }
+    mg10 = fg_plan_merge(1000, 1000, 3, 12000)
+    sh11 = surf_create_dynamic(64, 48, 2, 0, 0)
+    surf_clear(sh11, 0)
+    app_stage_route(3, 0, 3, sh11)
+    r10d = app_launch_vfs_pkg_bg(0, 1000, "/apps/demo.mf", 2, 65, 20320)
+    w10d = app_wait_vfs_pkg(0)
+    h_mrg = app_bg_get(0, 13)
+    px_mrg = surf_get_px(sh11, 5, 5)
+    ac_mrg = surf_get_px(sh11, 0, 0)
+    surf_free(sh11)
+    dn_r = fg_plan_relay(1000, 2000)
+    dn_m = fg_plan_merge(1000, 2000, 3, 12000)
+    us10 = fg_domain_pages_used(1000)
+    cl10 = app_bg_clean()
+    col10 = 4278337888
+    out "  [10] fate_topo split_k="
+    out sk10
+    out " core="
+    out fate_sr_ca
+    out "/"
+    out fate_sr_cb
+    out " live="
+    out fate_last_live_a
+    out "/"
+    out fate_last_live_b
+    out " busy="
+    out fate_last_busy_a
+    out "/"
+    out fate_last_busy_b
+    out " top="
+    out fate_sr_top
+    out " bot="
+    out fate_sr_bot
+    out " accent="
+    out fate_sr_acc
+    out " relay_ticket="
+    out fate_sr_ticket
+    out " relay_core="
+    out fate_sr_core
+    out " px_relay="
+    out px_rel
+    out "/"
+    out ac_rel
+    out " merge="
+    out mg10
+    out " px_merge="
+    out px_mrg
+    out "/"
+    out ac_mrg
+    out " hash_relay="
+    out h_rel
+    out " hash_merge="
+    out h_mrg
+    out " deny="
+    out dn_r
+    out "/"
+    out dn_m
+    out " cnt="
+    out fg_topo_count(544)
+    out "/"
+    out fg_topo_count(548)
+    out "/"
+    out fg_topo_count(556)
+    out "/"
+    out fg_topo_count(552)
+    out " ro="
+    out ro10
+    out " used="
+    out us10
+    out " clean="
+    out cl10
+    ok10 = 1
+    when sh10 < 0 || sh11 < 0 || sk10 != 2 { ok10 = 0 }
+    when sk10 <= 0 || sk10 <= 0 || sk10 <= 0 || r10d <= 0 || sk10 <= 0 || sk10 <= 0 || sk10 <= 0 || w10d <= 0 { ok10 = 0 }
+    when fate_sr_top != col10 || fate_sr_bot != col10 || fate_sr_acc != col10 + 1 { ok10 = 0 }
+    when fate_sr_ticket <= tk_b || mg10 != 1 { ok10 = 0 }
+    when px_rel != col10 + 257 || ac_rel != col10 + 258 { ok10 = 0 }
+    when h_rel == 0 || h_rel != h_mrg || px_rel != px_mrg || ac_rel != ac_mrg { ok10 = 0 }
+    when dn_r >= 0 || dn_m >= 0 || ro10 != 1 || us10 != 0 || cl10 != 1 { ok10 = 0 }
+    when cpus9 >= 2 {
+        when fate_sr_ca < 1 || fate_sr_cb < 1 || fate_sr_ca == fate_sr_cb { ok10 = 0 }
+        when fate_last_live_a != 1 || fate_last_live_b != 1 || fate_last_busy_a != 1 || fate_last_busy_b != 1 { ok10 = 0 }
+    }
+    when ok10 == 1 { out " PASS\n" } otherwise {
+        out " FAIL rc="
+        out sk10
+        out "/"
+        out sk10
+        out "/"
+        out sk10
+        out "/"
+        out r10d
+        out " wait="
+        out sk10
+        out "/"
+        out sk10
+        out "/"
+        out sk10
+        out "/"
+        out w10d
+        out "\n"
+        when fail == 0 { fail = 10 }
+    }
+
+    r11s = fate_exec(1000, "/apps/demo.mf", 2, 65, 20320, 2000, 4000)
+    m11s = fate_last_mode
+    h11m = fate_last_hash
+    ro11m = fate_last_ro
+    r11b = fate_exec(1000, "/apps/demo.mf", 2, 65, 20320, 18000, 2000)
+    m11b = fate_last_mode
+    lv11a = fate_last_live_a
+    lv11b = fate_last_live_b
+    bz11a = fate_last_busy_a
+    bz11b = fate_last_busy_b
+    h11s = fate_last_hash
+    ro11 = fate_last_ro * ro11m
+    t11b = fg_topo_thresh()
+    g11 = fg_topo_self_opt()
+    rg11 = fg_rebalance_domains()
+    b11a = fg_domain_budget(1000)
+    b11b = fg_domain_budget(2000)
+    us11 = fg_domain_pages_used(1000) + fg_domain_pages_used(2000)
+    cl11 = app_bg_clean()
+    out "  [11] fate_autonomy m_small="
+    out m11s
+    out " m_big="
+    out m11b
+    out " live="
+    out lv11a
+    out "/"
+    out lv11b
+    out " busy="
+    out bz11a
+    out "/"
+    out bz11b
+    out " hash_s="
+    out h11s
+    out " hash_m="
+    out h11m
+    out " thresh="
+    out t11b
+    out "->"
+    out fg_topo_thresh()
+    out " budget="
+    out b11a
+    out "/"
+    out b11b
+    out " ro="
+    out ro11
+    out " used="
+    out us11
+    out " clean="
+    out cl11
+    ok11 = 1
+    when m11s != 2 || m11b != 1 || r11s != 2 || r11b != 1 { ok11 = 0 }
+        when h11s == 0 || h11s != h11m || g11 <= 0 || fg_topo_thresh() >= t11b { ok11 = 0 }
+    when rg11 <= 0 || b11a <= b11b || b11b < 64 || fg_domain_dispatches(1000) <= fg_domain_dispatches(2000) || ro11 != 1 || us11 != 0 || cl11 != 1 { ok11 = 0 }
+    when cpus9 >= 2 {
+        when lv11a != 1 || lv11b != 1 || bz11a != 1 || bz11b != 1 { ok11 = 0 }
+    }
+    when ok11 == 1 { out " PASS\n" } otherwise {
+        out " FAIL\n"
+        when fail == 0 { fail = 11 }
     }
 
     alg_status_print()

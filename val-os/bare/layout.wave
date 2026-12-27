@@ -23,6 +23,10 @@ fn abi_dispatch -> abi_lang() + 8
 fn abi_op_ticks -> 75
 fn abi_op_hz -> 82
 fn abi_user_bridge -> abi_data() - sp_chunk_size()
+# Per-process private RW control page, and the zero-copy user Surface window below it.
+fn abi_user_ctrl -> abi_user_bridge() - sp_chunk_size()
+fn abi_user_surf_pages -> 30
+fn abi_user_surf -> abi_user_ctrl() - abi_user_surf_pages() * sp_chunk_size()
 fn abi_io -> abi_data() + 0x40000
 fn sp_chunk_size -> 4096
 fn sp_pages bytes -> (bytes + sp_chunk_size() - 1) / sp_chunk_size()

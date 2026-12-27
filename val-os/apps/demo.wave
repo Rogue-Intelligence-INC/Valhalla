@@ -1,24 +1,96 @@
 # Standalone VFS userland app. Runs in its own process address space.
-# Shared user bridge is VA 0x6FF000 = linear offset -4096 (peek/poke are
-# linear offsets from abi_data 0x700000). App mailbox starts at page +2048,
-# past the language-dispatch leaf (ends near +0x40).
-br = 0 - 2048
-magic = peek32(br + 0)
-ev_type = peek32(br + 24)
-ev_a = peek32(br + 28)
-ev_b = peek32(br + 32)
+# Private RW control page: VA 0x6FE000 = user linear -8192.
+# Zero-copy Space/Tile Surface window: VA 0x6E0000 = user linear -131072.
+# The language-dispatch page VA 0x6FF000 is read-only and never used for data.
+# Fate-1 route fields in the control page: +72 uid, +76 assigned_core,
+# +80 domain_id, +84 serial_ticket, +88 next_pid.
+cp = 0 - 8192
+magic = peek32(cp + 0)
+w = peek32(cp + 8)
+h = peek32(cp + 12)
+ev_type = peek32(cp + 16)
+ev_a = peek32(cp + 20)
+ev_b = peek32(cp + 24)
+surf = 0 - peek32(cp + 28)
 when magic == 1448232015 {
-    argb = 4278190080 + ev_type * 65536 + (ev_a % 256) * 256 + (ev_b % 256)
-    poke32(br + 36, 1448232016)
-    poke32(br + 40, 1)
-    poke32(br + 44, 2)
-    poke32(br + 48, 2)
-    poke32(br + 52, 8)
-    poke32(br + 56, 6)
-    poke32(br + 60, argb)
-    poke32(br + 64, 12000)
-    poke32(br + 68, ev_a + 1)
-    poke32(br + 72, ev_b * 2)
-    poke32(br + 76, 1)
+    when w > 0 && h > 0 && surf < 0 {
+        col = 4278190080 + ev_type * 65536 + (ev_a % 256) * 256 + (ev_b % 256)
+        rop = peek32(cp + 100)
+        when rop == 0 {
+        # Deterministic full-surface zero-copy render, repeated so two
+        # processes dispatched to different AP cores overlap in time.
+        pass = 0
+        loop {
+            when pass >= 48 { break }
+            y = 0
+            loop {
+                when y >= h { break }
+                x = 0
+                loop {
+                    when x >= w { break }
+                    poke32(surf + (y * w + x) * 4, col)
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            pass = pass + 1
+        }
+        y = 4
+        loop {
+            when y >= 20 || y >= h { break }
+            x = 4
+            loop {
+                when x >= 28 || x >= w { break }
+                poke32(surf + (y * w + x) * 4, col)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        poke32(surf, col + 1)
+        }
+        # route_op 1: split tile slice [off, off+cnt) of the shared Space Surface.
+        # route_op 2: relay consumer, in-place +257 over the mapped pages.
+        # route_op 3: merged stage-1 render + stage-2 filter in one process.
+        when rop >= 1 && rop <= 3 {
+            poff = peek32(cp + 104)
+            lim = peek32(cp + 108) * 4096
+            rest = peek32(cp + 32) - poff * 4096
+            when lim > rest { lim = rest }
+            npx = lim / 4
+            pass = 0
+            loop {
+                when pass >= 48 || rop == 2 { break }
+                k = 0
+                loop {
+                    when k >= npx { break }
+                    v = col
+                    when poff * 1024 + k == 0 { v = col + 1 }
+                    when rop == 3 { v = v + 257 }
+                    poke32(surf + k * 4, v)
+                    k = k + 1
+                }
+                pass = pass + 1
+            }
+            when rop == 2 {
+                k = 0
+                loop {
+                    when k >= npx { break }
+                    poke32(surf + k * 4, peek32(surf + k * 4) + 257)
+                    k = k + 1
+                }
+            }
+        }
+        poke32(cp + 36, 1448232016)
+        poke32(cp + 40, 0)
+        poke32(cp + 44, 0)
+        poke32(cp + 48, w)
+        poke32(cp + 52, h)
+        poke32(cp + 56, 12000)
+        poke32(cp + 60, ev_a + 1)
+        poke32(cp + 64, ev_b * 2)
+        poke32(cp + 92, peek32(cp + 72))
+        poke32(cp + 96, peek32(cp + 76))
+        poke32(cp + 68, 1)
+    }
 }
 syscall.exit(0)

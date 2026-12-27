@@ -69,7 +69,14 @@ fn sm_fb_sync apic_id {
     fw = peek32(12548)
     al = peek32(12552)
     poke32(0x2F01040 - abi_data(), fw)
-    poke32(0x2F01044 - abi_data(), al)
+    onl = peek32(12500)
+    when onl < 1 {
+        onl = 1
+    }
+    poke32(0x2F01044 - abi_data(), onl)
+    when peek32(0x2F02000 - abi_data()) == 0x46435055 {
+        poke32(0x2F0200C - abi_data(), al)
+    }
     poke32(12612, fw)
     poke32(12616, al)
     ? peek32(0x2F00000 - abi_data()) != 0x46425553 -> 0

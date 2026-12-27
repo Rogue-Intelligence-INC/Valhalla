@@ -1,8 +1,7 @@
-# Processor bring-up. Wave walks ACPI, enables the local APIC, and starts each application processor.
-# The machine wrapper only installs the trampoline and sends INIT/SIPI.
 
 use val/hw
 use val/dev
+use val/fate_bus
 
 cpu_n = 1
 cpu_online = 1
@@ -221,7 +220,6 @@ fn val_cpu_boot {
     when rsdp != 0 { madt = acpi_find_madt(rsdp) }
     when madt != 0 { cpu_n = cpu_scan_count(madt) }
     when cpu_n < 1 { cpu_n = 1 }
-    # Discovered CPU count; 12504 remains the process-table limit.
     poke32(12548, cpu_n)
     bsp = cpu_lapic_on()
     syscall.hw(68, 0, 0)
@@ -232,6 +230,7 @@ fn val_cpu_boot {
     when full_bsp >= 0 { bsp = full_bsp }
     poke32(12500, 1)
     cpu_online = 1
+    fb_h_cpu_note(0, bsp, 1)
     when madt != 0 {
         len = acpi_u32(madt + 4)
         off = 44
@@ -247,7 +246,10 @@ fn val_cpu_boot {
                 id = cpu_entry_id(madt, off, kind)
                 when kind != 9 || cpu_x2apic_needed == 1 {
                     when id != bsp {
-                        when syscall.hw(69, id, 0) == 1 { cpu_online = cpu_online + 1 }
+                        when syscall.hw(69, id, 0) == 1 {
+                            fb_h_cpu_note(cpu_online, id, 1)
+                            cpu_online = cpu_online + 1
+                        }
                     }
                 }
                 seen = seen + 1
@@ -256,6 +258,7 @@ fn val_cpu_boot {
         }
     }
     poke32(12500, cpu_online)
+    fb_h_publish_cpus(cpu_n, cpu_online)
     cpu_ready = 1
     cpu_note_print()
     -> cpu_online

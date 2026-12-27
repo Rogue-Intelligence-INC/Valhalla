@@ -1,46 +1,4 @@
 use bare/layout
-# Process management for the native kernel: table, scheduling, child
-# switching, AP-side process runs, and exec. Replaces the proc logic
-# formerly in bare/kernel.c. Dynamic records and side arrays live in the
-# independent table arena. Section numbers resolve from a single block root:
-#   0 procs, 1 child_regs, 2 child_rip, 3 child_rsp, 4 child_rflags,
-#   5 child_live, 6 child_fds, 7 child_cwd, 8 ipc_n, 9 proc_path,
-#   10 fds, 11 saved_fds, 12 ap_saved_fds, 13 cwd, 14 saved_cwd,
-#   15 ap_saved_cwd, 16 &g_cur, 17 &g_ring3, 18 &g_nest, 19 &g_bg,
-#   20 &g_next_pid, 21 &g_proc_lim, 22 &g_slice, 23 &g_slice_lim,
-#   24 &g_user, 25 &g_idle, 26 &g_resume_parent, 27 &g_child_rc,
-#   28 &g_exit_status, 29 &g_ap_exited, 30 &g_child_rip, 31 &g_child_rsp,
-#   32 &g_child_rflags, 33 parent_regs, 34 cur_regs, 35 child_sys_regs,
-#   36..39 exec_a0..a3, 40 reserved, 41 &g_in_ksvc, 42 mmu_map_os,
-#   43 mmu_map_proc, 44 publish_dispatch, 45 psvc_ask, 46 tile_select_pool,
-#   47 idle_back, 48 resume_parent_now, 49 restore_child_now, 50 idle_save,
-#   51 enter_user, 52 copy_user_str, 53 ksvc_decide, 54 sys_load_wave_adapter,
-#   55 os_boot, 56 smp_on_ap, 57 smp_assign, 58 smp_fresh_set,
-#   59 smp_fresh_get, 60 smp_sys_regs_ptr, 61 kern_lock,
-#   62 kern_release_all, 63 ap_enter_user, 64 ap_resume_user,
-#   65 &g_watch_tick, 66 &g_watch_hit, 67 cpu_ticks, 68 &vfs_ready,
-#   69 &g_in_vfs, 70 &g_crash_busy, 71 crash_flush, 72 &g_input_wait,
-#   73 &psvc_ready, 74 smp_core_free, 75 mmu_user_stack_phys,
-#   76 proc_ap_slot, 77 &ap_saved_cur, 78 &ap_saved_ring,
-#   79 &ap_saved_nest, 80 &ap_saved_bg, 81 wavec_name buffer,
-#   82 &ksvc_ready, 83 kern_held_by_ap, 84 serial_write,
-#   85 user_from_ring, 86 user_addr, 87 cpu_halt,
-#   88 ipc_from slot, 89 ipc_data slot, 90 allocator, 91 free,
-#   92 fd_wave_abi, 93 fd_wave_state, 94 table arena base, 95 arena end,
-#   96 process area base, 97 process stride, 98 process mem offset,
-#   99 slot tail, 100 realize image, 101 time refresh, 103 proc ABI, 104/105 IRQ save/restore. 33..35 reference
-#   permanent kernel frames and 10 is the external FD slot.
-# State: +0 runtime table ptr, +8 proc stride, +16 path max,
-# +32 initial process capacity, +48 block base (owns both capacities),
-# +72 allocator, +88 free, +104 arena base,
-# +120 arena end, +136 fd ABI, +152 fd state, +168 process base,
-# +176 process stride, +184 process mem offset, +192 slot tail (through stack),
-# +216 reader count, +224 retired proc blocks, +232 commit lock,
-# +240 retired FD nodes, +248 writer gate owner (cpu+1),
-# +264 per-reader view buckets, +272 bucket count,
-# +280..+312 Fate certificate counters. All capacities are 64-bit runtime values.
-# Proc record fields: pid0 ppid4 uid8 caps12 state16 pool20
-# code_phys24 mem_phys32 exit_status40 core48.
 
 use val/fate_bus
 
@@ -165,9 +123,6 @@ fn pr_copy_str dst src cap {
     }
     -> 0
 }
-# Dynamic process block header.  The first 256 bytes contain 18 section
-# offsets; section 10 (current fds) and 13 (cwd) are external stable slots.
-# All other sections live in this one allocation and are replaced together.
 fn pr_align8 value -> (value + 7) / 8 * 8
 fn pr_section_addr state idx {
     block = pr_block(state)
@@ -198,7 +153,6 @@ fn pr_caps_valid state pcap fdcap {
     -> 1
 }
 fn pr_allocation_bytes state pcap fdcap {
-    # Upper bound includes the header and alignment padding for every section.
     bytes = 512
     bytes = bytes + pcap * pr_pstride(state)
     bytes = bytes + pcap * 128
@@ -212,20 +166,6 @@ fn pr_allocation_bytes state pcap fdcap {
     bytes = bytes + pr_pathmax(state) * 2
     -> bytes
 }
-# Fate lifecycle (pure Wave): serialized signal + closed state machine.
-# Identity: CpuId = APIC identity; View = Option<(block, fd, gen, depth)>.
-# Signal: readers, wlock, published_gen, retired sets.
-# Reader: pr_enter binds this CPU's view on 0->1 (depth nesting reuses it);
-#         pr_leave clears on 1->0. All pr_read/pr_block/pr_fd_current reads
-#         resolve from the bound view, so one op sees one generation.
-# Writer: under wlock, publish new block/FD + retire old, then explicitly
-#         pr_view_switch the writer's own view to the published generation.
-#         Other readers stay bound to their old generation until they leave.
-# Reclaim: live(g) := (g == published) || (readers > 0);
-#          reclaimable(g) := retired(g) && readers == 0 (quiescent reap).
-# 0 is typed None: never published, never a valid bound view or arena address.
-# View node (40 bytes): +0 cpu(u32), +4 depth(u32), +8 gen(u32), +16 block,
-# +24 fd, +32 next. The hash bucket chain is never freed while the OS lives.
 fn pr_in_arena state ptr {
     lo = pr_at(state + 104)
     hi = pr_at(state + 120)
@@ -243,17 +183,6 @@ fn pr_violation state {
     poke32(state + 296 - abi_data(), peek32(state + 296 - abi_data()) + 1)
     -> 0
 }
-# ── 分阶段提交的读入侧（通用形式在进程域的实例）─────────────────
-# P = (D, I, K, F, W, R, T)
-#   D 槽位/视图   I cpu 身份、块、FD    K 视图容量、块与指针有效性
-#   F 提交(读入)  R 0 / -1             T 每请求一次
-# 写集 ≺：v+16 ≺ v+24 ≺ v+8 ≺ v+4 ≺ +216 ≺ +284 ≺ +308
-# 提交点 C = 释放写锁；对取锁读者构成原子可见性。
-# 证书读者(op39)不取锁，对它只是采样，不是快照。
-# 顺序律：读到 depth>0 者，其 (gen stamped ∧ block valid) 必已成立。
-# 硬约束：块/FD 无效时记 violations，并在提交点拒绝本次读入（返回 -1），不改 depth / 视图 / gen。
-# b == 0 仍是首次发布前的合法 None，不拒绝。
-# ──────────────────────────────────────────────────────────────
 fn pr_enter state {
     flags = bare.call(pr_read(state, 104))
     pr_wlock(state)
@@ -268,7 +197,6 @@ fn pr_enter state {
     when depth == 0 {
         b = pr_at(state + 48)
         f = pr_at(pr_dyn_slot(state, 10))
-        # Before the first publication the block binding is None (0).
         bad = 0
         when b != 0 && pr_valid_block(state, b) == 0 {
             pr_violation(state)
@@ -326,24 +254,13 @@ fn pr_leave state {
     bare.call(pr_read(state, 105), flags)
     -> 0
 }
-# ── 分阶段提交的发布侧 ────────────────────────────────────────
-# 写集 ≺：+280(gen) ≺ +288(pub) ≺ +304(stale) ≺ 视图节点转移 ≺ +292(switch)
-# 提交点 C = 调用者释放写锁（本函数自身不取锁，两处调用点均在锁内）。
-# 脆弱等价（仅作前提，不作证明）：gen = pub + 1
-#   ① 全程序仅此处推进 gen   ② 与 pub 同点复位为 1 / 0   ③ pub 无独立读者
-#   任一条被破坏即失效，故保留冗余字段，不改为派生。
-# 顺序律：先推进代际再改视图，读者不会看到"代已变而视图未切"。
-# ──────────────────────────────────────────────────────────────
 fn pr_view_switch state newblock newfd {
-    # 消费描述符 5（分阶段提交）：经 Tile 句柄校验提交点种类须为 1（锁释放）。
-    # 句柄为 0 / family 不符时不做判定，行为与既有实现完全一致。
     d = peek64(888832 + 1024)
     when d != 0 {
         when peek64(d + 80) == 5 {
             when peek64(d + 88) != 1 { pr_violation(state) }
         }
     }
-    # Explicit writer transition: advance generation and switch writer's view.
     gen = peek32(state + 280 - abi_data()) + 1
     poke32(state + 280 - abi_data(), gen)
     poke32(state + 288 - abi_data(), peek32(state + 288 - abi_data()) + 1)
@@ -375,9 +292,6 @@ fn pr_wunlock state {
     bare.cas32(state + 232, 1, 0)
     -> 0
 }
-# Writer gate (+248 = owner CPU + 1, 0 = free). Readers only pin their own
-# generational view; a writer owns this gate for the whole mutation so no
-# second writer can publish while it reads/mutates the authoritative view.
 fn pr_writer_acquire state {
     me = pr_cpu(state) + 1
     loop {
@@ -399,15 +313,12 @@ fn pr_writer_release state {
 }
 fn pr_retire state oldblock {
     ? oldblock == 0 -> 0
-    # A reader view can still resolve the retired generation. Keep its
-    # capacity fields intact and chain the block through spare header space.
     pr_put(oldblock + 184, pr_at(state + 224))
     pr_put(state + 224, oldblock)
     -> 0
 }
 fn pr_retire_fd state oldfd {
     ? oldfd == 0 -> 0
-    # Raw FD arrays have no reusable header. If quiescent, free now.
     when peek32(state + 216 - abi_data()) == 0 {
         pending = pr_at(state + 240)
         pr_put(state + 240, 0)
@@ -424,7 +335,6 @@ fn pr_retire_fd state oldfd {
     }
     node = bare.call(pr_at(state + 72), 16, 8)
     when node == 0 {
-        # Allocation failed: leak old block rather than risking UAF.
         -> 0
     }
     pr_put(node, oldfd)
@@ -468,7 +378,6 @@ fn pr_reap state {
 fn pr_copy_section state oldblock newblock idx oldpcap oldfdcap {
     oldoff = pr_at(oldblock + 32 + idx * 8)
     newoff = pr_at(newblock + 32 + idx * 8)
-    # Child descriptor rows change stride when descriptor capacity grows.
     when idx == 6 && oldfdcap != pr_at(newblock + 16) {
         row = 0
         stride = pr_at(newblock + 16) * 228
@@ -590,9 +499,6 @@ fn pr_ensure_tables state pcap fdcap {
     when rc == 0 { pr_reap(state) }
     -> rc
 }
-# The FD allocator prepares a zeroed replacement before calling us. The
-# kernel syscall lock serializes FD owners; wlock serializes publication.
-# Old FD arrays are retired (not freed) so active readers never UAF.
 fn pr_commit_fds state new cap {
     fs = pr_at(state + 152)
     ? new == 0 || cap <= 0 || fs == 0 -> 0 - 1
@@ -665,24 +571,10 @@ fn pr_ram {
     kb = pr_cmos(48) + pr_cmos(49) * 256
     blk = pr_cmos(52) + pr_cmos(53) * 256
     bytes = 1048576 + kb * 1024
-    # CMOS 0x30/0x31 (decimal 48/49) saturates at 65535 KB for machines above 64 MB;
-    # 0x34/0x35 (decimal 52/53) reports 64 KB blocks above 16 MB and must not be added to it.
     when kb == 65535 { bytes = 16777216 + blk * 65536 }
     ? bytes < 67108864 + 4194304 -> 67108864 + 4194304
     -> bytes
 }
-# ── 探测代数 H：不交区间划分 + 认证事实块 ───────────────────────
-# M = [0,1MB) ⊎ [1MB, 1MB+kb*1KB)        (kb < 65535)
-#   = [0,16MB) ⊎ [16MB, 16MB+blk*64KB)   (kb == 65535, saturated)
-# 两支互斥且穷尽，故“不同表示绝不相加”是定义性真。认证结果落在共享块
-# 12560..12619, the single source of every resource bound B; Fate only orders inside this bound.
-# H certification block layout (every 64-bit field 8-byte aligned, no overlap; 12548/12552 core counts sit below 12556):
-#   12560 u32 magic 0x56414C48   12564 u32 flags (reserved, written 0)
-#   12568 u64 ram_end            12576 u64 floor
-#   12584 u64 tile_budget        12592 u64 ram_limit (exclusive bound lim)
-#   12600 u32 certify fallback count   12604 u32 commit-point bound violations
-#   12608 u32 certify generation       12612 u32 firmware CPU count snapshot (12548)
-#   12616 u32 allocated core count snapshot (12552)
 fn pr_h_certify state {
     kb = pr_cmos(48) + pr_cmos(49) * 256
     blk = pr_cmos(52) + pr_cmos(53) * 256
@@ -697,8 +589,6 @@ fn pr_h_certify state {
     bad = 0
     when lo != 1048576 { when lo != 16777216 { bad = 1 } }
     when hi <= lo || hi > ceiling || hi < floor { bad = 1 }
-    # Populate decentralized FateBus H-Block from BIOS E820 (with CMOS
-    # disjoint-union fallback) and keep P0 12560..12619 compat block in sync.
     -> fb_h_certify(hi, bad)
 }
 fn pr_ram_end {
@@ -718,17 +608,8 @@ fn pr_ram_limit state {
     membytes = pr_at(state + 192)
     ? stride == 0 -> 1
     needed = base + memoff + membytes
-    # slot 1 occupies [base, base + memoff + membytes); slot 0 is the
-    # kernel-backed bootstrap process.  Thus an exact fit permits two rows.
     ? ram < needed -> 1
-    # lim is the exclusive upper bound: admitted user slots are 1..lim-1, and
-    # pr_alloc rejects slot >= lim. Slot s occupies
-    # [base + (s-1)*stride, base + (s-1)*stride + memoff + membytes).
-    # max valid s = floor((ram - needed)/stride) + 1, so lim = that + 1.
-    # Include the physical slot stack, not just the linear data segment.
     lim = (ram - needed) / stride + 2
-    # Commit-point projection: check the last admitted slot s = lim - 1,
-    # whose area is base + (lim - 2) * stride.
     loop {
         when lim <= 2 { break }
         area = base + (lim - 2) * stride
@@ -747,7 +628,6 @@ fn pr_boot_table state {
     ? block == 0 -> 0 - 1
     rows = pr_read(state, 0)
     ? rows == 0 -> 0 - 1
-    # Reset process rows only. Kernel frames stay at their original addresses.
     total = pr_procmax(state) * pr_pstride(state)
     ? total <= 0 -> 0 - 1
     p = rows - abi_data()
@@ -790,6 +670,19 @@ fn pr_grow_proc state {
 fn pr_pick_core state {
     fi = peek64(884736 + 88)
     n = peek32(12552)
+    onl = peek32(12500)
+    when onl > n { n = onl }
+    pend = peek32(0x2F03810 - abi_data())
+    when pend > 0 {
+        poke32(0x2F03810 - abi_data(), 0)
+        want = pend - 1
+        when want > 0 && want < n {
+            when pr_s32(state, 73) != 0 && pr_s32(state, 17) == 0 && pr_s32(state, 16) == 0 {
+                -> want
+            }
+        }
+        when want == 0 { -> 0 }
+    }
     when n < 1 { n = 1 }
     when pr_s32(state, 73) == 0 { -> 0 }
     when pr_s32(state, 17) != 0 { -> 0 }
@@ -839,7 +732,6 @@ fn pr_alloc state {
             pr_f32_put(state, slot, 20, pool)
             pr_f32_put(state, slot, 48, pr_pick_core(state))
             area = pr_at(state + 168) + (slot - 1) * pr_at(state + 176)
-            # Commit-point guard: never publish a region outside certified H.
             when area + pr_at(state + 184) + pr_at(state + 192) > pr_ram_end() {
                 pr_bound_violation()
                 -> 0 - 1
@@ -973,7 +865,6 @@ fn pr_on_tick state frame {
     -> 0
 }
 fn pr_user_bridge state {
-    # Rebind after the selected view is active. Never expose a kernel callback.
     poke64(abi_refresh(), 0)
     bare.call(pr_read(state, 101))
     poke64(abi_dispatch(), abi_user_bridge())
@@ -1020,8 +911,6 @@ fn pr_slot_by_pid state pid {
         i = i + 1
     }
 }
-# op 6 only selects a slot. C owns the direct idle_save continuation and
-# calls op 8 to resume; never save a continuation through bare.call here.
 fn pr_idle_run state {
     when pr_s32(state, 25) != 0 { -> 0 }
     when pr_s32(state, 18) != 0 { -> 0 }
@@ -1203,8 +1092,6 @@ fn pr_ap_run state core {
         pr_suspend(state)
         bare.call(pr_read(state, 63), ip, sp)
     } otherwise {
-        # The SMP GS save area is permanent, private to this AP and has
-        # 128 bytes of registers followed by the AP control fields.
         frame = bare.call(pr_read(state, 60), core)
         ? frame == 0 -> 0 - 1
         flags = peek64(pr_read(state, 4) + slot * 8 - abi_data())
@@ -1212,7 +1099,6 @@ fn pr_ap_run state core {
         pr_suspend(state)
         bare.call(pr_read(state, 64), frame, ip, sp, flags)
     }
-    # ap_park_land returns on the parked kernel stack.
     pr_resume(state)
     -> 0
 }
@@ -1249,7 +1135,6 @@ fn pr_has_wave0 addr {
         i = i + 1
     }
 }
-# bg is the native exec background flag; op22 keeps path/argv in b/c.
 fn pr_exec state pathp argvp bg {
     when bg != 0 {
         when pr_s32(state, 17) != 0 { -> 0 - 1 }
@@ -1315,7 +1200,6 @@ fn pr_exec state pathp argvp bg {
     ? slot < 0 -> 0 - 1
     pr_copy_str(pr_read(state, 9) + slot * pr_pathmax(state), load, pr_pathmax(state))
     pr_f32_put(state, 0, 16, 2)
-    # Keep the caller mapped through VFS reads. No partial child view is visible.
     poke32(pr_read(state, 5) + slot * 4 - abi_data(), 0)
     area = pr_f64(state, slot, 24)
     kin = 0
@@ -1368,6 +1252,7 @@ fn pr_exec state pathp argvp bg {
             stack_at = bare.call(pr_read(state, 75), core)
         } otherwise {
             core_count = peek32(12552)
+            when peek32(12500) > core_count { core_count = peek32(12500) }
             when core_count < 1 { core_count = 1 }
             again = bare.call(pr_read(state, 45), 4, core_count, peek64(884736 + 88), 0)
             when again > 0 {
@@ -1662,11 +1547,6 @@ fn proc_core_impl op state a b c d e {
     -> 0
 }
 
-# A reader cannot retain a block pointer over a context switch.
-# Fate read-epoch: every exported proc_* op (except init 20) pins its own
-# generational view; writers additionally serialize on the writer gate so the
-# authoritative block cannot migrate underneath an in-flight mutation.
-# AP non-returning transfers leave both pins in pr_suspend before userspace entry.
 fn pr_suspend state {
     pr_leave(state)
     pr_writer_release(state)

@@ -1,27 +1,10 @@
 use bare/layout
-# Decentralized FateBus: Directory Page + H-Block + O-Ring + P-DoubleBuf + Cert-Block.
-# Physically separated 4 KiB+ pages inside unused [0x2F00000, 0x3000000) window
-# (between MMU_POOL_END = 0x2F00000 and KSVC_CODE = 0x3000000).
-# Every 64-bit field is strictly 8-byte aligned; zero single-page contention.
-#
-# Physical map:
-#   0x2F00000  Directory Page (4 KiB): magic 0x46425553 ("FBUS"), region pointers,
-#              APIC-id -> O-Ring slot lookup table at +0x100 (256 x u32).
-#   0x2F01000  H-Block (8 KiB): immutable hardware truth snapshot + up to 64
-#              normalized sorted disjoint usable E820 intervals (32 B each).
-#   0x2F04000  P-DoubleBuf (16 KiB): double-buffered policy + explicit 4-step
-#              atomic publication protocol (prepare -> validate -> publish -> retire).
-#   0x2F08000  Cert-Block (16 KiB): per-domain independent 64-byte certificates.
-#   0x2F10000  O-Ring Table (64 x 4 KiB = 256 KiB): per-CPU lock-free ring pages
-#              indexed strictly by real APIC id via Directory lookup table.
 
-# ── Physical memory helpers (Wave M window base = abi_data()) ───────────
 fn fb_r32 phys -> peek32(phys - abi_data())
 fn fb_w32 phys v { poke32(phys - abi_data(), v) }
 fn fb_r64 phys -> peek64(phys - abi_data())
 fn fb_w64 phys v { poke64(phys - abi_data(), v) }
 
-# ── Region bases ──────────────────────────────────────────────────────
 fn fb_dir_base -> 0x2F00000
 fn fb_h_base -> 0x2F01000
 fn fb_p_base -> 0x2F04000
@@ -29,12 +12,10 @@ fn fb_cert_base -> 0x2F08000
 fn fb_oring_base -> 0x2F10000
 fn fb_e820_base -> 0x5000
 
-# ── Directory Page initialization (idempotent) ────────────────────────
 fn fb_ensure_init {
     dir = fb_dir_base()
     ? fb_r32(dir) == 0x46425553 -> 1
 
-    # Initialize Directory header (publish magic last)
     fb_w32(dir + 4, 1)
     fb_w64(dir + 8, fb_h_base())
     fb_w64(dir + 16, fb_oring_base())
@@ -45,7 +26,6 @@ fn fb_ensure_init {
     fb_w32(dir + 48, 4096)
     fb_w32(dir + 52, 0)
 
-    # Clear APIC-id -> O-Ring slot lookup table (256 entries, 0xFFFFFFFF = unmapped)
     i = 0
     loop {
         when i >= 256 { break }
@@ -53,7 +33,6 @@ fn fb_ensure_init {
         i = i + 1
     }
 
-    # Initialize P-DoubleBuf header
     pb = fb_p_base()
     fb_w32(pb + 4, 0)
     fb_w64(pb + 8, 0)
@@ -67,19 +46,16 @@ fn fb_ensure_init {
     fb_w64(pb + 56, 0)
     fb_w32(pb, 0x50425546)
 
-    # Initialize Cert-Block header
     cb = fb_cert_base()
     fb_w32(cb + 4, 0)
     fb_w32(cb + 8, 64)
     fb_w32(cb + 12, 0)
     fb_w32(cb, 0x43455254)
 
-    # Publish Directory magic last
     fb_w32(dir, 0x46425553)
     -> 1
 }
 
-# ── O-Ring: APIC-id indexed per-CPU lock-free ring buffers ────────────
 fn fb_oring_slot apic_id {
     fb_ensure_init()
     dir = fb_dir_base()
@@ -120,22 +96,79 @@ fn fb_oring_push apic_id kind a b c {
     -> 1
 }
 
-# ── H-Block: CPU count refresh helper ─────────────────────────────────
+fn fb_h_cpu_tbl -> fb_h_base() + 4096
+fn fb_h_cpu_ent i -> fb_h_base() + 4160 + i * 16
+
 fn fb_h_refresh_cpus {
     fb_ensure_init()
     hb = fb_h_base()
     fw = peek32(12548)
+    online = peek32(12500)
     alloc = peek32(12552)
+    when fw < 1 { fw = 1 }
+    when online < 1 { online = 1 }
     fb_w32(hb + 64, fw)
-    fb_w32(hb + 68, alloc)
+    fb_w32(hb + 68, online)
+    t = fb_h_cpu_tbl()
+    when fb_r32(t) == 0x46435055 {
+        fb_w32(t + 4, fw)
+        fb_w32(t + 8, online)
+        fb_w32(t + 12, alloc)
+    }
     poke32(12612, fw)
     poke32(12616, alloc)
-    -> alloc
+    -> online
 }
 
-# ── H-Block: E820 interval helpers (stored in H-Block + 0x80) ─────────
-# Each usable entry is 32 bytes: +0 base, +8 end, +16 length, +24 zone_flags.
-# Scratch non-usable entries live at H-Block + 0x900 (16 bytes: +0 base, +8 end).
+fn fb_h_cpu_note idx apic online {
+    ? idx < 0 || idx >= 64 -> 0
+    e = fb_h_cpu_ent(idx)
+    fb_w32(e + 0, apic)
+    fb_w32(e + 4, idx)
+    fb_w32(e + 8, online)
+    ring = fb_oring_slot(apic)
+    slot = 0
+    when ring != 0 { slot = (ring - fb_oring_base()) / 4096 + 1 }
+    fb_w32(e + 12, slot)
+    -> 1
+}
+
+fn fb_h_publish_cpus fw online {
+    fb_ensure_init()
+    when fw < 1 { fw = 1 }
+    when online < 1 { online = 1 }
+    t = fb_h_cpu_tbl()
+    fb_w32(t + 4, fw)
+    fb_w32(t + 8, online)
+    fb_w32(t + 12, peek32(12552))
+    fb_w32(t + 16, fb_r32(t + 16) + 1)
+    fb_w32(t, 0x46435055)
+    fb_w32(fb_h_base() + 64, fw)
+    fb_w32(fb_h_base() + 68, online)
+    -> online
+}
+
+fn fb_h_online_cpus {
+    fb_ensure_init()
+    n = fb_r32(fb_h_base() + 68)
+    when n < 1 { n = peek32(12500) }
+    when n < 1 { n = 1 }
+    -> n
+}
+
+fn fb_h_fw_cpus {
+    fb_ensure_init()
+    n = fb_r32(fb_h_base() + 64)
+    when n < 1 { n = 1 }
+    -> n
+}
+
+fn fb_h_core_apic i {
+    ? i < 0 || i >= 64 -> 0 - 1
+    ? fb_r32(fb_h_cpu_tbl()) != 0x46435055 -> 0 - 1
+    -> fb_r32(fb_h_cpu_ent(i) + 0)
+}
+
 fn fb_u_addr i -> fb_h_base() + 128 + i * 32
 fn fb_r_addr i -> fb_h_base() + 2304 + i * 16
 
@@ -147,9 +180,6 @@ fn fb_zone_flags b e {
     -> z
 }
 
-# Certify H-Block from BIOS E820 handoff at 0x5000, falling back to CMOS
-# (cmos_hi, cmos_bad) if E820 magic is absent or yields 0 usable intervals.
-# Syncs the P0 12560..12619 compatibility block so existing callers work unchanged.
 fn fb_h_certify cmos_hi cmos_bad {
     fb_ensure_init()
     hb = fb_h_base()
@@ -201,7 +231,6 @@ fn fb_h_certify cmos_hi cmos_bad {
         }
     }
 
-    # Subtract any overlapping non-usable (type != 1) intervals from usable intervals
     ri = 0
     loop {
         when ri >= r_cnt { break }
@@ -224,7 +253,6 @@ fn fb_h_certify cmos_hi cmos_bad {
                         when rb > ub && re >= ue {
                             fb_w64(ua + 8, rb)
                         } otherwise {
-                            # Split [ub, ue) into [ub, rb) and [re, ue)
                             fb_w64(ua + 8, rb)
                             when u_cnt < 64 {
                                 na = fb_u_addr(u_cnt)
@@ -243,7 +271,6 @@ fn fb_h_certify cmos_hi cmos_bad {
         ri = ri + 1
     }
 
-    # Compact out empty intervals
     w = 0
     i = 0
     loop {
@@ -263,7 +290,6 @@ fn fb_h_certify cmos_hi cmos_bad {
     }
     u_cnt = w
 
-    # Insertion sort by base ascending
     i = 1
     loop {
         when i >= u_cnt { break }
@@ -288,7 +314,6 @@ fn fb_h_certify cmos_hi cmos_bad {
         i = i + 1
     }
 
-    # Merge adjacent or overlapping usable intervals
     m_cnt = 0
     when u_cnt > 0 {
         m_cnt = 1
@@ -313,7 +338,6 @@ fn fb_h_certify cmos_hi cmos_bad {
         }
     }
 
-    # Compute zone tags, total_usable, and low_ram_end (< 4 GiB contiguous top)
     low_ram_end = 0
     total_usable = 0
     u_16m = 0
@@ -331,7 +355,6 @@ fn fb_h_certify cmos_hi cmos_bad {
         fb_w64(ia + 24, zf)
         total_usable = total_usable + l
 
-        # Partition bytes across <16M, [16M, 4G), >=4G
         when b < 0x1000000 {
             s_end = e
             when s_end > 0x1000000 { s_end = 0x1000000 }
@@ -350,7 +373,6 @@ fn fb_h_certify cmos_hi cmos_bad {
             u_hi = u_hi + (e - s_beg)
         }
 
-        # Main contiguous low-4G RAM region containing 1 MiB (0x100000), clamped <= 4 GiB
         when b <= 0x100000 && e > 0x100000 {
             cand = e
             when cand > 0x100000000 { cand = 0x100000000 }
@@ -359,7 +381,6 @@ fn fb_h_certify cmos_hi cmos_bad {
         i = i + 1
     }
 
-    # Conservative fallback to P0 CMOS disjoint-union probe if E820 unavailable or invalid
     when raw_magic != 0x45383230 || m_cnt == 0 || low_ram_end < floor {
         src = 2
         low_ram_end = cmos_hi
@@ -380,7 +401,6 @@ fn fb_h_certify cmos_hi cmos_bad {
         poke32(12600, peek32(12600) + 1)
     }
 
-    # Tile budget in Wave address space; tile arena ends at 0xCF000
     cap = 0
     when low_ram_end > abi_data() + 0x100000 + 847872 {
         cap = low_ram_end - abi_data() - 0x100000
@@ -403,7 +423,6 @@ fn fb_h_certify cmos_hi cmos_bad {
     fb_w64(hb + 96, u_hi)
     fb_w32(hb, 0x56414C48)
 
-    # Keep P0 12560..12619 compatibility block in sync
     poke64(12568, low_ram_end)
     poke64(12576, floor)
     poke32(12564, src)
@@ -429,7 +448,6 @@ fn fb_h_record_violation {
     -> 0
 }
 
-# ── P-DoubleBuf: 4-step atomic policy publication protocol ────────────
 fn fb_p_slot_addr idx -> fb_p_base() + 256 + idx * 4096
 
 fn fb_p_checksum gen i_m e_m r_m mode lim flags {
@@ -451,7 +469,6 @@ fn fb_policy_read_end {
     -> 0
 }
 
-# Step 1: prepare candidate policy in inactive slot
 fn fb_policy_prepare i_m e_m r_m mode lim flags {
     fb_ensure_init()
     pb = fb_p_base()
@@ -476,7 +493,6 @@ fn fb_policy_prepare i_m e_m r_m mode lim flags {
     -> next_gen
 }
 
-# Step 2: validate staged candidate against H-Block bounds & checksum
 fn fb_policy_validate {
     fb_ensure_init()
     pb = fb_p_base()
@@ -513,7 +529,6 @@ fn fb_policy_validate {
     -> 1
 }
 
-# Step 3: atomically publish staged policy (gen + 1)
 fn fb_policy_publish expected_gen {
     fb_ensure_init()
     pb = fb_p_base()
@@ -532,7 +547,6 @@ fn fb_policy_publish expected_gen {
     -> expected_gen
 }
 
-# Step 4: retire old_gen only when readers == 0
 fn fb_policy_retire old_gen {
     fb_ensure_init()
     pb = fb_p_base()
@@ -553,12 +567,6 @@ fn fb_policy_retire old_gen {
     -> 1
 }
 
-# ── Cert-Block: per-domain 64-byte independent certificate directory ──
-# Entry layout (64 bytes, 8-byte aligned):
-#   +0  u32 domain_id   +4  u32 flags       +8  u64 used
-#   +16 u64 cap         +24 u64 max         +32 u64 gen
-#   +40 u32 violations  +44 u32 reclaims    +48 u32 d_eff_x1000
-#   +52 u32 active_q    +56 u64 reserved
 fn fb_cert_entry idx -> fb_cert_base() + 64 + idx * 64
 
 fn fb_cert_find domain_id {
@@ -616,19 +624,16 @@ fn fb_cert_update domain_id used cap max_v viol reclaims d_eff active_q {
     -> ea
 }
 
-# ── Boot-time self-test: verify 4-step policy protocol + certs + O-Ring ──
 fn fb_boot_selftest ram_limit {
     fb_ensure_init()
     dir = fb_dir_base()
     ? fb_r32(dir + 52) != 0 -> 1
 
-    # Register initial domain certs: 1 = proc, 2 = tile
     hb = fb_h_base()
     t_cap = fb_r64(hb + 40)
     fb_cert_register(1, ram_limit, ram_limit)
     fb_cert_register(2, t_cap, 847872)
 
-    # Verify prepare -> validate -> publish(gen+1) -> retire(old_gen) with 0 violations
     pb = fb_p_base()
     old_gen = fb_r64(pb + 8)
     g1 = fb_policy_prepare(800, 100, 100, 0, ram_limit, 1)
@@ -638,7 +643,6 @@ fn fb_boot_selftest ram_limit {
     ? fb_policy_retire(old_gen) != 1 -> 0
     ? fb_r32(pb + 44) != 0 -> 0
 
-    # Push initial boot observation to BSP APIC 0 O-Ring
     fb_oring_push(0, 1, fb_r64(hb + 16), ram_limit, g1)
     fb_w32(dir + 52, 1)
     -> 1

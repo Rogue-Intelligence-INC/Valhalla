@@ -1,0 +1,317 @@
+use val/fate_bus
+use val/alg_group
+
+fn fd_base -> 0x2F03800
+fn fd_dom d -> 0x2F03820 + d * 64
+
+fn fd_r32 a -> peek32(a - abi_data())
+fn fd_w32 a v {
+    poke32(a - abi_data(), v)
+}
+
+fn fd_init {
+    b = fd_base()
+    ? fd_r32(b) == 0x46444F4D -> 1
+    i = 4
+    loop {
+        when i >= 544 { break }
+        fd_w32(b + i, 0)
+        i = i + 4
+    }
+    fd_w32(b, 0x46444F4D)
+    -> 1
+}
+
+fn fg_domain_find uid {
+    fd_init()
+    d = 0
+    loop {
+        ? d >= 8 -> 0 - 1
+        e = fd_dom(d)
+        when fd_r32(e + 4) == 1 && fd_r32(e + 0) == uid { -> d }
+        d = d + 1
+    }
+    -> 0 - 1
+}
+
+fn fg_domain_ensure uid {
+    fd_init()
+    d = fg_domain_find(uid)
+    ? d >= 0 -> d
+    d = 0
+    loop {
+        ? d >= 8 -> 0 - 1
+        e = fd_dom(d)
+        when fd_r32(e + 4) == 0 {
+            online = fb_h_online_cpus()
+            fd_w32(e + 0, uid)
+            fd_w32(e + 4, 1)
+            fd_w32(e + 8, 1)
+            fd_w32(e + 12, 1)
+            fd_w32(e + 16, online)
+            fd_w32(e + 20, 256 * online)
+            fd_w32(e + 24, 0)
+            fd_w32(e + 28, 0)
+            fd_w32(e + 32, 0)
+            fd_w32(e + 36, 0)
+            fd_w32(e + 40, 0)
+            fd_w32(e + 44, 0)
+            fd_w32(e + 48, 0)
+            fd_w32(e + 52, 0)
+            fd_w32(fd_base() + 4, fd_r32(fd_base() + 4) + 1)
+            -> d
+        }
+        d = d + 1
+    }
+    -> 0 - 1
+}
+
+fn fg_domain_field uid off {
+    d = fg_domain_ensure(uid)
+    ? d < 0 -> 0
+    -> fd_r32(fd_dom(d) + off)
+}
+fn fg_domain_id uid -> fg_domain_ensure(uid)
+fn fg_domain_dispatches uid -> fg_domain_field(uid, 32)
+fn fg_domain_pages_used uid -> fg_domain_field(uid, 24)
+fn fg_domain_can_merge uid_a uid_b {
+    ? uid_a != uid_b -> 0
+    -> 1
+}
+
+fn fg_pick_core uid {
+    fd_init()
+    online = fb_h_online_cpus()
+    ? online <= 1 -> 0
+    b = fd_base()
+    start = fd_r32(b + 12) % (online - 1)
+    best = 0 - 1
+    best_load = 0
+    k = 0
+    loop {
+        when k >= online - 1 { break }
+        core = 1 + (start + k) % (online - 1)
+        when syscall.hw(70, core, 0) != 0 {
+            load = 0
+            apic = fb_h_core_apic(core)
+            when apic >= 0 {
+                ring = fb_oring_slot(apic)
+                when ring != 0 { load = fb_r64(ring + 0) - fb_r64(ring + 8) }
+            }
+            when best < 0 || load < best_load {
+                best = core
+                best_load = load
+            }
+        }
+        k = k + 1
+    }
+    when best < 0 {
+        best = 1 + start
+    }
+    fd_w32(b + 12, (best % (online - 1)) + 1)
+    -> best
+}
+
+fn fg_submit_intent uid pages {
+    d = fg_domain_ensure(uid)
+    ? d < 0 -> 0 - 1
+    e = fd_dom(d)
+    when pages < 0 { pages = 0 }
+    when fd_r32(e + 24) + pages > fd_r32(e + 20) {
+        fd_w32(e + 48, fd_r32(e + 48) + 1)
+        -> 0 - 2
+    }
+    core = fg_pick_core(uid)
+    b = fd_base()
+    ticket = fd_r32(b + 8) + 1
+    fd_w32(b + 8, ticket)
+    fd_w32(b + 16, core + 1)
+    fd_w32(b + 20, core)
+    fd_w32(b + 24, fd_r32(b + 24) + 1)
+    fd_w32(e + 24, fd_r32(e + 24) + pages)
+    fd_w32(e + 28, fd_r32(e + 28) + 1)
+    fd_w32(e + 32, fd_r32(e + 32) + 1)
+    fd_w32(e + 40, core)
+    fd_w32(e + 44, ticket)
+    apic = fb_h_core_apic(core)
+    when apic < 0 { apic = core }
+    fb_oring_push(apic, 9, uid, core, ticket)
+    -> ticket * 16 + core
+}
+
+fn fg_complete_intent uid pid core frame_us pages {
+    d = fg_domain_ensure(uid)
+    ? d < 0 -> 0 - 1
+    e = fd_dom(d)
+    used = fd_r32(e + 24) - pages
+    when used < 0 { used = 0 }
+    fd_w32(e + 24, used)
+    when fd_r32(e + 28) > 0 { fd_w32(e + 28, fd_r32(e + 28) - 1) }
+    ema = fd_r32(e + 36)
+    when frame_us < 0 { frame_us = 0 }
+    when ema == 0 { ema = frame_us } otherwise { ema = (ema * 3 + frame_us) / 4 }
+    fd_w32(e + 36, ema)
+    fd_w32(e + 52, fd_r32(e + 52) + 1)
+    fd_w32(fd_base() + 28, fd_r32(fd_base() + 28) + 1)
+    fd_w32(fd_base() + 16, 0)
+    alg_serial_observe(2, uid % 1000, frame_us, 0, 0)
+    apic = fb_h_core_apic(core)
+    when apic < 0 { apic = core }
+    fb_oring_push(apic, 10, uid, pid, frame_us)
+    -> ema
+}
+
+fn fd_bump off {
+    fd_w32(fd_base() + off, fd_r32(fd_base() + off) + 1)
+}
+fn fg_topo_count off -> fd_r32(fd_base() + off)
+
+fn fg_plan_split uid total_pages {
+    fd_init()
+    ? fb_h_online_cpus() < 2 || total_pages < 2 -> 0
+    fd_bump(544)
+    -> (total_pages + 1) / 2
+}
+
+fn fg_plan_relay uid_from uid_to {
+    fd_init()
+    when fg_domain_can_merge(uid_from, uid_to) == 0 {
+        fd_bump(552)
+        -> 0 - 1
+    }
+    ticket = fd_r32(fd_base() + 8) + 1
+    fd_w32(fd_base() + 8, ticket)
+    fd_bump(548)
+    -> ticket
+}
+
+fn fg_plan_merge uid_a uid_b total_pages ipc_cost_us {
+    fd_init()
+    when fg_domain_can_merge(uid_a, uid_b) == 0 {
+        fd_bump(552)
+        -> 0 - 1
+    }
+    ? total_pages > 4 && ipc_cost_us <= 0 -> 0
+    fd_bump(556)
+    -> 1
+}
+
+fn fd_topo_ready {
+    fd_init()
+    when fd_r32(fd_base() + 560) == 0 {
+        fd_w32(fd_base() + 560, 6000)
+    }
+    -> 1
+}
+
+fn fg_topo_thresh {
+    fd_topo_ready()
+    -> fd_r32(fd_base() + 560)
+}
+fn fg_domain_budget uid -> fg_domain_field(uid, 20)
+
+fn fg_decide_topology uid total_pages est_work_us ipc_cost_us {
+    fd_topo_ready()
+    fg_domain_ensure(uid)
+    online = fb_h_online_cpus()
+    thresh = fd_r32(fd_base() + 560)
+    when online >= 2 && total_pages >= 2 && est_work_us >= thresh && est_work_us > ipc_cost_us * 2 {
+        -> 1
+    }
+    when ipc_cost_us > 0 || est_work_us < thresh {
+        -> 2
+    }
+    -> 0
+}
+
+fn fg_topo_feedback mode measured_us total_pages {
+    fd_topo_ready()
+    when measured_us < 0 { measured_us = 0 }
+    off = 0
+    when mode == 1 { off = 568 }
+    when mode == 2 { off = 572 }
+    when off != 0 {
+        old = fd_r32(fd_base() + off)
+        when old == 0 { old = measured_us } otherwise { old = (old * 3 + measured_us) / 4 }
+        fd_w32(fd_base() + off, old)
+    }
+    apic = fb_h_core_apic(0)
+    when apic < 0 { apic = 0 }
+    fb_oring_push(apic, 11, mode, measured_us, total_pages)
+    -> 1
+}
+
+fn fg_topo_self_opt {
+    fd_topo_ready()
+    b = fd_base()
+    se = fd_r32(b + 568)
+    me = fd_r32(b + 572)
+    th = fd_r32(b + 560)
+    when se != 0 && me != 0 {
+        when se < me {
+            th = th - 500
+            when th < 1500 { th = 1500 }
+        } otherwise {
+            th = th + 500
+            when th > 24000 { th = 24000 }
+        }
+        fd_w32(b + 560, th)
+    }
+    fd_w32(b + 564, fd_r32(b + 564) + 1)
+    apic = fb_h_core_apic(0)
+    when apic < 0 { apic = 0 }
+    fb_oring_push(apic, 12, th, se, me)
+    -> fd_r32(b + 564)
+}
+
+fn fd_weight e {
+    w = 1 + fd_r32(e + 32) * 4 + fd_r32(e + 36) / 2000
+    when w < 1 { w = 1 }
+    when w > 64 { w = 64 }
+    -> w
+}
+
+fn fg_rebalance_domains {
+    fd_topo_ready()
+    online = fb_h_online_cpus()
+    when online < 1 { online = 1 }
+    n = 0
+    sumw = 0
+    d = 0
+    loop {
+        when d >= 8 { break }
+        e = fd_dom(d)
+        when fd_r32(e + 4) == 1 {
+            w = fd_weight(e)
+            fd_w32(e + 56, w)
+            n = n + 1
+            sumw = sumw + w
+        }
+        d = d + 1
+    }
+    when n > 0 && sumw > 0 {
+        pool = 256 * online * n
+        rest = pool - 64 * n
+        when rest < 0 { rest = 0 }
+        cap = pool - 64 * (n - 1)
+        d = 0
+        loop {
+            when d >= 8 { break }
+            e = fd_dom(d)
+            when fd_r32(e + 4) == 1 {
+                w = fd_r32(e + 56)
+                bud = 64 + rest * w / sumw
+                when bud > cap { bud = cap }
+                when bud < 64 { bud = 64 }
+                fd_w32(e + 20, bud)
+                cm = online * w / sumw
+                when cm < 1 { cm = 1 }
+                when cm > online { cm = online }
+                fd_w32(e + 16, cm)
+            }
+            d = d + 1
+        }
+    }
+    fd_w32(fd_base() + 576, fd_r32(fd_base() + 576) + 1)
+    -> fd_r32(fd_base() + 576)
+}
