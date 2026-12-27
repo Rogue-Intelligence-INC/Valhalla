@@ -1,0 +1,342 @@
+# /apps/img_raw.wave - standalone VFS image decoder module (BMP / PPM P6 / TGA).
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# Bidirectional Fate block: +112 quality, +116 grain, +120 fast,
+# +124 mod_ops, +128 mod_us, +132 mod_fmt, +136 src_off, +140 src_len, +144 media_op.
+# Decoded ARGB32 lands at surf+0 with stride = surface width; raw file bytes sit at surf+src_off.
+
+fn rd16 a -> peek(a) + peek(a + 1) * 256
+fn rd32 a -> peek(a) + peek(a + 1) * 256 + peek(a + 2) * 65536 + peek(a + 3) * 16777216
+fn wr16 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+}
+fn wr32 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+    poke(a + 2, (v / 65536) % 256)
+    poke(a + 3, (v / 16777216) % 256)
+}
+fn is_ws c -> c == 32 || c == 10 || c == 13 || c == 9
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+sw = peek32(cp + 8)
+sh = peek32(cp + 12)
+src_off = peek32(cp + 136)
+src_len = peek32(cp + 140)
+mop = peek32(cp + 144)
+fast = peek32(cp + 120)
+fmt = 0
+ops = 0
+iw = 0
+ih = 0
+ok = 0
+when magic == 1448232015 && sw > 0 && sh > 0 {
+    src = surf + src_off
+    when mop >= 1 && mop <= 3 {
+        # Encode roundtrip: build a real 24-bit file from the ARGB32 pixels at surf+0.
+        iw = peek32(cp + 20) % 256
+        ih = peek32(cp + 24) % 256
+        when iw <= 0 || iw > sw { iw = 16 }
+        when ih <= 0 || ih > sh { ih = 16 }
+        when mop == 1 {
+            stride = ((iw * 3 + 3) / 4) * 4
+            poke(src, 66)
+            poke(src + 1, 77)
+            wr32(src + 2, 54 + stride * ih)
+            wr32(src + 6, 0)
+            wr32(src + 10, 54)
+            wr32(src + 14, 40)
+            wr32(src + 18, iw)
+            wr32(src + 22, ih)
+            wr16(src + 26, 1)
+            wr16(src + 28, 24)
+            k = 30
+            loop {
+                when k >= 54 { break }
+                poke(src + k, 0)
+                k = k + 1
+            }
+            r = 0
+            loop {
+                when r >= ih { break }
+                y = ih - 1 - r
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    p = surf + (y * sw + x) * 4
+                    q = src + 54 + r * stride + x * 3
+                    poke(q, peek(p))
+                    poke(q + 1, peek(p + 1))
+                    poke(q + 2, peek(p + 2))
+                    x = x + 1
+                }
+                r = r + 1
+            }
+            src_len = 54 + stride * ih
+        }
+        when mop == 2 {
+            poke(src, 80)
+            poke(src + 1, 54)
+            poke(src + 2, 10)
+            n = 3
+            poke(src + n, 48 + (iw / 10) % 10)
+            poke(src + n + 1, 48 + iw % 10)
+            poke(src + n + 2, 32)
+            poke(src + n + 3, 48 + (ih / 10) % 10)
+            poke(src + n + 4, 48 + ih % 10)
+            poke(src + n + 5, 10)
+            poke(src + n + 6, 50)
+            poke(src + n + 7, 53)
+            poke(src + n + 8, 53)
+            poke(src + n + 9, 10)
+            n = n + 10
+            y = 0
+            loop {
+                when y >= ih { break }
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    p = surf + (y * sw + x) * 4
+                    poke(src + n, peek(p + 2))
+                    poke(src + n + 1, peek(p + 1))
+                    poke(src + n + 2, peek(p))
+                    n = n + 3
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            src_len = n
+        }
+        when mop == 3 {
+            k = 0
+            loop {
+                when k >= 18 { break }
+                poke(src + k, 0)
+                k = k + 1
+            }
+            poke(src + 2, 2)
+            wr16(src + 12, iw)
+            wr16(src + 14, ih)
+            poke(src + 16, 24)
+            poke(src + 17, 32)
+            n = 18
+            y = 0
+            loop {
+                when y >= ih { break }
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    p = surf + (y * sw + x) * 4
+                    poke(src + n, peek(p))
+                    poke(src + n + 1, peek(p + 1))
+                    poke(src + n + 2, peek(p + 2))
+                    n = n + 3
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            src_len = n
+        }
+    }
+    when mop == 4 || mop == 5 {
+        zi = 0
+        loop {
+            when zi >= 4096 { break }
+            poke(src + zi, 0)
+            zi = zi + 1
+        }
+    }
+    when mop == 4 {
+        poke(src, 66)
+        poke(src + 1, 77)
+        poke(src + 10, 54)
+        poke(src + 14, 40)
+        poke(src + 18, 32)
+        poke(src + 22, 32)
+        poke(src + 26, 1)
+        poke(src + 28, 24)
+        r = 0
+        loop {
+            when r >= 32 { break }
+            x = 0
+            loop {
+                when x >= 32 { break }
+                q = src + 54 + r * 96 + x * 3
+                poke(q, 10 + x)
+                poke(q + 1, 51 - r)
+                poke(q + 2, 61 + x - r)
+                x = x + 1
+            }
+            r = r + 1
+        }
+        src_len = 3126
+    }
+    when mop == 5 {
+        poke(src, 80)
+        poke(src + 1, 54)
+        poke(src + 2, 10)
+        poke(src + 3, 49)
+        poke(src + 4, 54)
+        poke(src + 5, 32)
+        poke(src + 6, 49)
+        poke(src + 7, 54)
+        poke(src + 8, 10)
+        poke(src + 9, 50)
+        poke(src + 10, 53)
+        poke(src + 11, 53)
+        poke(src + 12, 10)
+        y = 0
+        loop {
+            when y >= 16 { break }
+            x = 0
+            loop {
+                when x >= 16 { break }
+                q = src + 13 + (y * 16 + x) * 3
+                poke(q, 100 + x)
+                poke(q + 1, 50 + y)
+                poke(q + 2, 7 + x + y)
+                x = x + 1
+            }
+            y = y + 1
+        }
+        src_len = 781
+    }
+    b0 = peek(src)
+    b1 = peek(src + 1)
+    when b0 == 66 && b1 == 77 {
+        fmt = 1
+        boff = rd32(src + 10)
+        iw = rd32(src + 18)
+        ih = rd32(src + 22)
+        bpp = rd16(src + 28)
+        comp = rd32(src + 30)
+        when bpp == 24 && comp == 0 && iw > 0 && ih > 0 && iw <= sw && ih <= sh && boff >= 54 {
+            stride = ((iw * 3 + 3) / 4) * 4
+            when boff + stride * ih <= src_len || src_len == 0 {
+                r = 0
+                loop {
+                    when r >= ih { break }
+                    y = ih - 1 - r
+                    x = 0
+                    loop {
+                        when x >= iw { break }
+                        q = src + boff + r * stride + x * 3
+                        p = surf + (y * sw + x) * 4
+                        poke(p, peek(q))
+                        poke(p + 1, peek(q + 1))
+                        poke(p + 2, peek(q + 2))
+                        poke(p + 3, 255)
+                        ops = ops + 1
+                        x = x + 1
+                    }
+                    r = r + 1
+                }
+                ok = 1
+            }
+        }
+    }
+    when b0 == 80 && b1 == 54 {
+        fmt = 2
+        pos = 2
+        vals = 0
+        iw = 0
+        ih = 0
+        mx = 0
+        loop {
+            when pos >= 128 || vals >= 3 { break }
+            c = peek(src + pos)
+            when c == 35 {
+                loop {
+                    when pos >= 128 || peek(src + pos) == 10 { break }
+                    pos = pos + 1
+                }
+            }
+            when is_ws(peek(src + pos)) == 1 {
+                pos = pos + 1
+            }
+            c = peek(src + pos)
+            when c >= 48 && c <= 57 {
+                v = 0
+                loop {
+                    c = peek(src + pos)
+                    when c < 48 || c > 57 { break }
+                    v = v * 10 + c - 48
+                    pos = pos + 1
+                }
+                when vals == 0 { iw = v }
+                when vals == 1 { ih = v }
+                when vals == 2 { mx = v }
+                vals = vals + 1
+            }
+        }
+        pos = pos + 1
+        when vals == 3 && mx == 255 && iw > 0 && ih > 0 && iw <= sw && ih <= sh {
+            y = 0
+            loop {
+                when y >= ih { break }
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    q = src + pos + (y * iw + x) * 3
+                    p = surf + (y * sw + x) * 4
+                    poke(p, peek(q + 2))
+                    poke(p + 1, peek(q + 1))
+                    poke(p + 2, peek(q))
+                    poke(p + 3, 255)
+                    ops = ops + 1
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            ok = 1
+        }
+    }
+    when fmt == 0 && peek(src + 2) == 2 && peek(src + 1) == 0 {
+        fmt = 3
+        idl = peek(src)
+        iw = rd16(src + 12)
+        ih = rd16(src + 14)
+        bpp = peek(src + 16)
+        top = (peek(src + 17) / 32) % 2
+        when bpp == 24 && iw > 0 && ih > 0 && iw <= sw && ih <= sh {
+            y = 0
+            loop {
+                when y >= ih { break }
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    q = src + 18 + idl + (y * iw + x) * 3
+                    dy = y
+                    when top == 0 { dy = ih - 1 - y }
+                    p = surf + (dy * sw + x) * 4
+                    poke(p, peek(q))
+                    poke(p + 1, peek(q + 1))
+                    poke(p + 2, peek(q + 2))
+                    poke(p + 3, 255)
+                    ops = ops + 1
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            ok = 1
+        }
+    }
+    when ok == 0 { fmt = 0 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 4 + iw * ih + fast * 0)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, 0)
+    poke32(cp + 44, 0)
+    poke32(cp + 48, iw)
+    poke32(cp + 52, ih)
+    poke32(cp + 56, ops * 4 + 100)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

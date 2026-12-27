@@ -1,0 +1,833 @@
+# /apps/img_jpeg.wave - standalone VFS baseline JPEG decoder module (DQT/SOF0/DHT/SOS, integer IDCT).
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +116 grain, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=5,
+# +136 src_off, +140 src_len, +144 media_op (4 = self-generate 16x16 JPEG on page 2, then decode).
+# Scratch on page 1 at surf+4096: quant +0, huff bits +256, huff vals +320, comp info +1400,
+# coefficients +1500, component planes +1800, encoder tables +2700.
+
+gb = 0
+gbit_n = 0
+bad = 0
+src = 0
+scr = 0
+ops = 0
+wacc = 0
+wn = 0
+wp = 0
+iw = 0
+ih = 0
+full = 1
+cur = 0
+
+fn p2 n {
+    r = 1
+    i = 0
+    loop {
+        when i >= n { break }
+        r = r * 2
+        i = i + 1
+    }
+    -> r
+}
+fn be16 a -> peek(a) * 256 + peek(a + 1)
+fn rd32s a {
+    v = peek32(a)
+    when v >= 2147483648 { v = v - 4294967296 }
+    -> v
+}
+fn clamp8 v {
+    when v > 255 { v = 255 }
+    when v < 0 { v = 0 }
+    -> v
+}
+fn rdiv n d {
+    when n >= 0 { -> (n + d / 2) / d }
+    -> 0 - (((0 - n) + d / 2) / d)
+}
+fn zz k {
+    when k == 0 { -> 0 }
+    when k == 1 { -> 1 }
+    when k == 2 { -> 8 }
+    when k == 3 { -> 16 }
+    when k == 4 { -> 9 }
+    when k == 5 { -> 2 }
+    when k == 6 { -> 3 }
+    when k == 7 { -> 10 }
+    when k == 8 { -> 17 }
+    when k == 9 { -> 24 }
+    when k == 10 { -> 32 }
+    when k == 11 { -> 25 }
+    when k == 12 { -> 18 }
+    when k == 13 { -> 11 }
+    when k == 14 { -> 4 }
+    when k == 15 { -> 5 }
+    when k == 16 { -> 12 }
+    when k == 17 { -> 19 }
+    when k == 18 { -> 26 }
+    when k == 19 { -> 33 }
+    when k == 20 { -> 40 }
+    when k == 21 { -> 48 }
+    when k == 22 { -> 41 }
+    when k == 23 { -> 34 }
+    when k == 24 { -> 27 }
+    when k == 25 { -> 20 }
+    when k == 26 { -> 13 }
+    when k == 27 { -> 6 }
+    when k == 28 { -> 7 }
+    when k == 29 { -> 14 }
+    when k == 30 { -> 21 }
+    when k == 31 { -> 28 }
+    when k == 32 { -> 35 }
+    when k == 33 { -> 42 }
+    when k == 34 { -> 49 }
+    when k == 35 { -> 56 }
+    when k == 36 { -> 57 }
+    when k == 37 { -> 50 }
+    when k == 38 { -> 43 }
+    when k == 39 { -> 36 }
+    when k == 40 { -> 29 }
+    when k == 41 { -> 22 }
+    when k == 42 { -> 15 }
+    when k == 43 { -> 23 }
+    when k == 44 { -> 30 }
+    when k == 45 { -> 37 }
+    when k == 46 { -> 44 }
+    when k == 47 { -> 51 }
+    when k == 48 { -> 58 }
+    when k == 49 { -> 59 }
+    when k == 50 { -> 52 }
+    when k == 51 { -> 45 }
+    when k == 52 { -> 38 }
+    when k == 53 { -> 31 }
+    when k == 54 { -> 39 }
+    when k == 55 { -> 46 }
+    when k == 56 { -> 53 }
+    when k == 57 { -> 60 }
+    when k == 58 { -> 61 }
+    when k == 59 { -> 54 }
+    when k == 60 { -> 47 }
+    when k == 61 { -> 55 }
+    when k == 62 { -> 62 }
+    -> 63
+}
+fn cosv u x {
+    when u == 0 { -> 2896 }
+    when u == 1 {
+        when x == 0 || x == 7 { v = 4017 }
+        when x == 1 || x == 6 { v = 3406 }
+        when x == 2 || x == 5 { v = 2276 }
+        when x == 3 || x == 4 { v = 799 }
+        when x >= 4 { v = 0 - v }
+        -> v
+    }
+    when u == 2 {
+        when x == 0 || x == 3 || x == 4 || x == 7 { v = 3784 } otherwise { v = 1567 }
+        when x == 2 || x == 3 || x == 4 || x == 5 { v = 0 - v }
+        -> v
+    }
+    when u == 3 {
+        when x == 0 || x == 7 { v = 3406 }
+        when x == 1 || x == 6 { v = 799 }
+        when x == 2 || x == 5 { v = 4017 }
+        when x == 3 || x == 4 { v = 2276 }
+        when x == 1 || x == 2 || x == 5 || x == 6 || x == 7 { v = 0 - v }
+        -> v
+    }
+    when u == 4 {
+        v = 2896
+        when x == 1 || x == 2 || x == 5 || x == 6 { v = 0 - v }
+        -> v
+    }
+    when u == 5 {
+        when x == 0 || x == 7 { v = 2276 }
+        when x == 1 || x == 6 { v = 4017 }
+        when x == 2 || x == 5 { v = 799 }
+        when x == 3 || x == 4 { v = 3406 }
+        when x == 1 || x == 4 || x == 5 || x == 7 { v = 0 - v }
+        -> v
+    }
+    when u == 6 {
+        when x == 0 || x == 3 || x == 4 || x == 7 { v = 1567 } otherwise { v = 3784 }
+        when x == 1 || x == 2 || x == 5 || x == 6 { v = 0 - v }
+        -> v
+    }
+    when x == 0 || x == 7 { v = 799 }
+    when x == 1 || x == 6 { v = 2276 }
+    when x == 2 || x == 5 { v = 3406 }
+    when x == 3 || x == 4 { v = 4017 }
+    when x == 1 || x == 3 || x == 5 || x == 7 { v = 0 - v }
+    -> v
+}
+
+# ---- entropy bit reader (MSB first, 0xFF 0x00 unstuffing, marker stops the stream) ----
+fn jbyte {
+    when gb >= 4096 { bad = 1 }
+    when bad == 1 { -> 0 }
+    v = peek(src + gb)
+    when v == 255 {
+        nx = peek(src + gb + 1)
+        when nx == 0 { gb = gb + 2 } otherwise {
+            # marker reached: feed 1 bits without consuming it
+            -> 255
+        }
+    } otherwise {
+        gb = gb + 1
+    }
+    -> v
+}
+fn jbit {
+    when gbit_n == 0 {
+        cur = jbyte()
+        gbit_n = 8
+    }
+    gbit_n = gbit_n - 1
+    -> (cur / p2(gbit_n)) % 2
+}
+fn jbits n {
+    v = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        v = v * 2 + jbit()
+        i = i + 1
+    }
+    -> v
+}
+fn extend v s {
+    when s == 0 { -> 0 }
+    when v < p2(s - 1) { -> v - p2(s) + 1 }
+    -> v
+}
+# Canonical Huffman decode from table t (0=DC0, 1=DC1, 2=AC0, 3=AC1).
+fn hdec t {
+    code = 0
+    l = 1
+    first = 0
+    idx = 0
+    loop {
+        when l > 16 { break }
+        code = code * 2 + jbit()
+        cnt = peek(scr + 256 + t * 16 + l - 1)
+        when cnt > 0 && code - first < cnt { -> peek(scr + 320 + t * 256 + idx + code - first) }
+        idx = idx + cnt
+        first = (first + cnt) * 2
+        l = l + 1
+        when bad == 1 { break }
+    }
+    bad = 1
+    -> 0
+}
+
+# ---- IDCT ----
+fn coef i -> rd32s(scr + 1500 + i * 4)
+fn setcoef i v { poke32(scr + 1500 + i * 4, v) }
+fn idct_full {
+    # tmp stored at scr + 3600 (64 * 4 bytes)
+    v = 0
+    loop {
+        when v >= 8 { break }
+        x = 0
+        loop {
+            when x >= 8 { break }
+            s = 0
+            u = 0
+            loop {
+                when u >= 8 { break }
+                s = s + cosv(u, x) * coef(v * 8 + u)
+                ops = ops + 1
+                u = u + 1
+            }
+            poke32(scr + 3600 + (v * 8 + x) * 4, s)
+            x = x + 1
+        }
+        v = v + 1
+    }
+    y = 0
+    loop {
+        when y >= 8 { break }
+        x = 0
+        loop {
+            when x >= 8 { break }
+            s = 0
+            v = 0
+            loop {
+                when v >= 8 { break }
+                s = s + cosv(v, y) * rd32s(scr + 3600 + (v * 8 + x) * 4)
+                ops = ops + 1
+                v = v + 1
+            }
+            poke(scr + 3860 + y * 8 + x, clamp8(rdiv(s, 67108864) + 128))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    -> 0
+}
+fn idct_fast {
+    # DC + 2x2 low-frequency IDCT, each of the 4 results fills a 4x4 quadrant.
+    yy = 0
+    loop {
+        when yy >= 2 { break }
+        xx = 0
+        loop {
+            when xx >= 2 { break }
+            s = 0
+            v = 0
+            loop {
+                when v >= 2 { break }
+                u = 0
+                loop {
+                    when u >= 2 { break }
+                    s = s + cosv(u, xx * 4 + 2) * cosv(v, yy * 4 + 2) * coef(v * 8 + u)
+                    ops = ops + 1
+                    u = u + 1
+                }
+                v = v + 1
+            }
+            poke(scr + 3930 + yy * 2 + xx, clamp8(rdiv(s, 67108864) + 128))
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    y = 0
+    loop {
+        when y >= 8 { break }
+        x = 0
+        loop {
+            when x >= 8 { break }
+            poke(scr + 3860 + y * 8 + x, peek(scr + 3930 + (y / 4) * 2 + x / 4))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    -> 0
+}
+
+fn decode_block ci {
+    i = 0
+    loop {
+        when i >= 64 { break }
+        setcoef(i, 0)
+        i = i + 1
+    }
+    dt = peek(scr + 1400 + ci * 16 + 2)
+    at = peek(scr + 1400 + ci * 16 + 3)
+    qt = peek(scr + 1400 + ci * 16 + 1)
+    t = hdec(dt)
+    d = 0
+    when t > 0 { d = extend(jbits(t), t) }
+    pred = rd32s(scr + 1400 + ci * 16 + 8) + d
+    poke32(scr + 1400 + ci * 16 + 8, pred)
+    setcoef(0, pred * peek(scr + qt * 64))
+    k = 1
+    loop {
+        when k >= 64 || bad == 1 { break }
+        rs = hdec(2 + at)
+        r = rs / 16
+        s = rs % 16
+        when s == 0 {
+            when r == 15 { k = k + 16 } otherwise { k = 64 }
+        } otherwise {
+            k = k + r
+            when k < 64 {
+                v = extend(jbits(s), s)
+                setcoef(zz(k), v * peek(scr + qt * 64 + k))
+            }
+            k = k + 1
+        }
+        ops = ops + 1
+    }
+    when full == 1 { idct_full() } otherwise { idct_fast() }
+    -> 0
+}
+
+fn decode_jpeg {
+    when peek(src) != 255 || peek(src + 1) != 216 { -> 0 }
+    pos = 2
+    ncomp = 0
+    scans = 0
+    loop {
+        when pos >= 4096 || bad == 1 { break }
+        when peek(src + pos) != 255 { bad = 1 }
+        m = peek(src + pos + 1)
+        when m == 217 { break }
+        seglen = be16(src + pos + 2)
+        p = src + pos + 4
+        pend = src + pos + 2 + seglen
+        when m == 219 {
+            loop {
+                when p >= pend { break }
+                pq = peek(p) / 16
+                tq = peek(p) % 16
+                p = p + 1
+                when pq != 0 || tq > 3 { bad = 1 }
+                k = 0
+                loop {
+                    when k >= 64 { break }
+                    poke(scr + tq * 64 + k, peek(p + k))
+                    k = k + 1
+                }
+                p = p + 64
+            }
+        }
+        when m == 192 {
+            when peek(p) != 8 { bad = 1 }
+            ih = be16(p + 1)
+            iw = be16(p + 3)
+            ncomp = peek(p + 5)
+            when ncomp != 3 || iw <= 0 || ih <= 0 || iw > 16 || ih > 16 { bad = 1 }
+            k = 0
+            loop {
+                when k >= 3 { break }
+                when peek(p + 6 + k * 3 + 1) != 17 { bad = 1 }
+                poke(scr + 1400 + k * 16, peek(p + 6 + k * 3))
+                poke(scr + 1400 + k * 16 + 1, peek(p + 6 + k * 3 + 2))
+                k = k + 1
+            }
+        }
+        when m == 196 {
+            loop {
+                when p >= pend || bad == 1 { break }
+                tc = peek(p) / 16
+                th = peek(p) % 16
+                p = p + 1
+                when tc > 1 || th > 1 { bad = 1 }
+                t = tc * 2 + th
+                n = 0
+                k = 0
+                loop {
+                    when k >= 16 { break }
+                    poke(scr + 256 + t * 16 + k, peek(p + k))
+                    n = n + peek(p + k)
+                    k = k + 1
+                }
+                p = p + 16
+                when n > 256 { bad = 1 }
+                k = 0
+                loop {
+                    when k >= n { break }
+                    poke(scr + 320 + t * 256 + k, peek(p + k))
+                    k = k + 1
+                }
+                p = p + n
+            }
+        }
+        when m == 218 {
+            ns = peek(p)
+            when ns != 3 { bad = 1 }
+            k = 0
+            loop {
+                when k >= ns { break }
+                cid = peek(p + 1 + k * 2)
+                ta = peek(p + 2 + k * 2)
+                ci = 0
+                loop {
+                    when ci >= 3 { break }
+                    when peek(scr + 1400 + ci * 16) == cid {
+                        poke(scr + 1400 + ci * 16 + 2, ta / 16)
+                        poke(scr + 1400 + ci * 16 + 3, ta % 16)
+                    }
+                    ci = ci + 1
+                }
+                k = k + 1
+            }
+            scans = 1
+            gb = pos + 2 + seglen
+            gbit_n = 0
+            break
+        }
+        pos = pos + 2 + seglen
+    }
+    when scans == 0 || bad == 1 || ncomp != 3 { -> 0 }
+    k = 0
+    loop {
+        when k >= 3 { break }
+        poke32(scr + 1400 + k * 16 + 8, 0)
+        k = k + 1
+    }
+    by = 0
+    loop {
+        when by * 8 >= ih || bad == 1 { break }
+        bx = 0
+        loop {
+            when (bx * 8 >= iw) || bad == 1 { break }
+            ci = 0
+            loop {
+                when ci >= 3 { break }
+                decode_block(ci)
+                y = 0
+                loop {
+                    when y >= 8 { break }
+                    x = 0
+                    loop {
+                        when x >= 8 { break }
+                        poke(scr + 1800 + ci * 256 + (by * 8 + y) * 16 + bx * 8 + x, peek(scr + 3860 + y * 8 + x))
+                        x = x + 1
+                    }
+                    y = y + 1
+                }
+                ci = ci + 1
+            }
+            bx = bx + 1
+        }
+        by = by + 1
+    }
+    when bad == 1 { -> 0 }
+    -> 1
+}
+
+# ---- self-generated 16x16 baseline JPEG (media_op == 4) ----
+fn wput v n {
+    i = n - 1
+    loop {
+        when i < 0 { break }
+        wacc = wacc * 2 + (v / p2(i)) % 2
+        wn = wn + 1
+        when wn == 8 {
+            poke(wp, wacc)
+            wp = wp + 1
+            when wacc == 255 {
+                poke(wp, 0)
+                wp = wp + 1
+            }
+            wacc = 0
+            wn = 0
+        }
+        i = i - 1
+    }
+    -> 0
+}
+fn wflush {
+    loop {
+        when wn == 0 { break }
+        wput(1, 1)
+    }
+    -> 0
+}
+fn cat v {
+    a = v
+    when a < 0 { a = 0 - a }
+    c = 0
+    loop {
+        when a == 0 { break }
+        c = c + 1
+        a = a / 2
+    }
+    -> c
+}
+fn amp v c {
+    when v >= 0 { -> v }
+    -> v + p2(c) - 1
+}
+# encoder tables at scr+2700: DC code/len for symbols 0..11 (3 bytes each), AC code for symbol value (2 bytes) + len
+fn build_dc {
+    code = 0
+    k = 0
+    l = 1
+    loop {
+        when l > 16 { break }
+        cnt = 0
+        when l == 2 { cnt = 1 }
+        when l == 3 { cnt = 5 }
+        when l >= 4 && l <= 9 { cnt = 1 }
+        i = 0
+        loop {
+            when i >= cnt { break }
+            sym = k
+            poke(scr + 2700 + sym * 3, code / 256)
+            poke(scr + 2700 + sym * 3 + 1, code % 256)
+            poke(scr + 2700 + sym * 3 + 2, l)
+            k = k + 1
+            code = code + 1
+            i = i + 1
+        }
+        code = code * 2
+        l = l + 1
+    }
+    -> 0
+}
+fn acsym j {
+    # rotated order: 2,3,..., then 0, 240, 1
+    when j == 159 { -> 0 }
+    when j == 160 { -> 240 }
+    when j == 161 { -> 1 }
+    r = 0
+    s = 0
+    jj = j + 1
+    r = jj / 10
+    s = jj % 10 + 1
+    -> r * 16 + s
+}
+fn build_ac {
+    j = 0
+    loop {
+        when j >= 162 { break }
+        sym = acsym(j)
+        poke(scr + 2760 + sym * 2, j / 256)
+        poke(scr + 2760 + sym * 2 + 1, j % 256)
+        poke(scr + 3300 + sym, 8)
+        j = j + 1
+    }
+    -> 0
+}
+fn gcoef comp bx by idx {
+    b0 = 80
+    b1 = 0 - 20
+    b2 = 10
+    when comp == 1 {
+        b0 = 0 - 30
+        b1 = 40
+        b2 = 0 - 10
+    }
+    when comp == 2 {
+        b0 = 20
+        b1 = 10
+        b2 = 50
+    }
+    when idx == 0 { -> b0 + bx * 24 - by * 16 + comp * 8 }
+    when idx == 1 { -> b1 + bx * 5 }
+    when idx == 8 { -> b2 - by * 7 }
+    when idx == 9 { -> 12 - comp * 6 + bx * 3 }
+    when idx == 2 { -> 9 + by * 4 }
+    when idx == 16 { -> 0 - 7 - bx * 2 }
+    when idx == 27 { -> 5 + comp }
+    -> 0
+}
+fn emit_block comp bx by {
+    pd = rd32s(scr + 3560 + comp * 4)
+    dc = gcoef(comp, bx, by, 0)
+    diff = dc - pd
+    poke32(scr + 3560 + comp * 4, dc)
+    c = cat(diff)
+    wput(peek(scr + 2700 + c * 3) * 256 + peek(scr + 2700 + c * 3 + 1), peek(scr + 2700 + c * 3 + 2))
+    when c > 0 { wput(amp(diff, c), c) }
+    run = 0
+    k = 1
+    loop {
+        when k >= 64 { break }
+        v = gcoef(comp, bx, by, zz(k))
+        when v == 0 { run = run + 1 }
+        when v != 0 {
+            loop {
+                when run <= 15 { break }
+                wput(peek(scr + 2760 + 240 * 2) * 256 + peek(scr + 2760 + 240 * 2 + 1), 8)
+                run = run - 16
+            }
+            s = cat(v)
+            sym = run * 16 + s
+            wput(peek(scr + 2760 + sym * 2) * 256 + peek(scr + 2760 + sym * 2 + 1), peek(scr + 3300 + sym))
+            wput(amp(v, s), s)
+            run = 0
+        }
+        k = k + 1
+    }
+    when run > 0 { wput(peek(scr + 2760) * 256 + peek(scr + 2760 + 1), peek(scr + 3300)) }
+    -> 0
+}
+fn gen_jpeg {
+    zi = 0
+    loop {
+        when zi >= 4096 { break }
+        poke(src + zi, 0)
+        zi = zi + 1
+    }
+    build_dc()
+    build_ac()
+    wp = src
+    poke(wp, 255)
+    poke(wp + 1, 216)
+    wp = wp + 2
+    # DQT: one 8-bit table, all ones
+    poke(wp, 255)
+    poke(wp + 1, 219)
+    poke(wp + 2, 0)
+    poke(wp + 3, 67)
+    poke(wp + 4, 0)
+    k = 0
+    loop {
+        when k >= 64 { break }
+        poke(wp + 5 + k, 1)
+        k = k + 1
+    }
+    wp = wp + 69
+    # SOF0
+    poke(wp, 255)
+    poke(wp + 1, 192)
+    poke(wp + 2, 0)
+    poke(wp + 3, 17)
+    poke(wp + 4, 8)
+    poke(wp + 5, 0)
+    poke(wp + 6, 16)
+    poke(wp + 7, 0)
+    poke(wp + 8, 16)
+    poke(wp + 9, 3)
+    k = 0
+    loop {
+        when k >= 3 { break }
+        poke(wp + 10 + k * 3, k + 1)
+        poke(wp + 11 + k * 3, 17)
+        poke(wp + 12 + k * 3, 0)
+        k = k + 1
+    }
+    wp = wp + 19
+    # DHT: DC table 0 then AC table 0
+    dstart = wp
+    poke(wp, 255)
+    poke(wp + 1, 196)
+    wp = wp + 4
+    poke(wp, 0)
+    wp = wp + 1
+    k = 0
+    loop {
+        when k >= 16 { break }
+        cnt = 0
+        when k + 1 == 2 { cnt = 1 }
+        when k + 1 == 3 { cnt = 5 }
+        when k + 1 >= 4 && k + 1 <= 9 { cnt = 1 }
+        poke(wp, cnt)
+        wp = wp + 1
+        k = k + 1
+    }
+    k = 0
+    loop {
+        when k >= 12 { break }
+        poke(wp, k)
+        wp = wp + 1
+        k = k + 1
+    }
+    poke(wp, 16)
+    wp = wp + 1
+    k = 0
+    loop {
+        when k >= 16 { break }
+        cnt = 0
+        when k + 1 == 8 { cnt = 162 }
+        poke(wp, cnt)
+        wp = wp + 1
+        k = k + 1
+    }
+    k = 0
+    loop {
+        when k >= 162 { break }
+        poke(wp, acsym(k))
+        wp = wp + 1
+        k = k + 1
+    }
+    dl = wp - dstart - 2
+    poke(dstart + 2, dl / 256)
+    poke(dstart + 3, dl % 256)
+    # SOS
+    poke(wp, 255)
+    poke(wp + 1, 218)
+    poke(wp + 2, 0)
+    poke(wp + 3, 12)
+    poke(wp + 4, 3)
+    k = 0
+    loop {
+        when k >= 3 { break }
+        poke(wp + 5 + k * 2, k + 1)
+        poke(wp + 6 + k * 2, 0)
+        k = k + 1
+    }
+    poke(wp + 11, 0)
+    poke(wp + 12, 63)
+    poke(wp + 13, 0)
+    wp = wp + 14
+    wacc = 0
+    wn = 0
+    k = 0
+    loop {
+        when k >= 3 { break }
+        poke32(scr + 3560 + k * 4, 0)
+        k = k + 1
+    }
+    by = 0
+    loop {
+        when by >= 2 { break }
+        bx = 0
+        loop {
+            when bx >= 2 { break }
+            comp = 0
+            loop {
+                when comp >= 3 { break }
+                emit_block(comp, bx, by)
+                comp = comp + 1
+            }
+            bx = bx + 1
+        }
+        by = by + 1
+    }
+    wflush()
+    poke(wp, 255)
+    poke(wp + 1, 217)
+    wp = wp + 2
+    -> 0
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+sw = peek32(cp + 8)
+sh = peek32(cp + 12)
+src_off = peek32(cp + 136)
+mop = peek32(cp + 144)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+scr = surf + 4096
+fmt = 0
+ops = 0
+ok = 0
+bad = 0
+full = 1
+when qual <= 2 || fast == 1 { full = 0 }
+when magic == 1448232015 && sw >= 16 && sh >= 16 && src_off >= 4096 {
+    src = surf + src_off
+    zi = 0
+    loop {
+        when zi >= 3600 { break }
+        poke(scr + zi, 0)
+        zi = zi + 1
+    }
+    when mop == 4 { gen_jpeg() }
+    ok = decode_jpeg()
+    when ok == 1 {
+        y = 0
+        loop {
+            when y >= ih { break }
+            x = 0
+            loop {
+                when x >= iw { break }
+                yy = peek(scr + 1800 + y * 16 + x)
+                cb = peek(scr + 1800 + 256 + y * 16 + x) - 128
+                cr = peek(scr + 1800 + 512 + y * 16 + x) - 128
+                rr = clamp8(yy + rdiv(91881 * cr, 65536))
+                gg = clamp8(yy - rdiv(22554 * cb + 46802 * cr, 65536))
+                bb = clamp8(yy + rdiv(116130 * cb, 65536))
+                p = surf + (y * sw + x) * 4
+                poke(p, bb)
+                poke(p + 1, gg)
+                poke(p + 2, rr)
+                poke(p + 3, 255)
+                ops = ops + 1
+                x = x + 1
+            }
+            y = y + 1
+        }
+        fmt = 5
+    }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 4 + iw * ih)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, 0)
+    poke32(cp + 44, 0)
+    poke32(cp + 48, iw)
+    poke32(cp + 52, ih)
+    poke32(cp + 56, ops * 4 + 100)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

@@ -1394,6 +1394,18 @@ fn app_run_vfs_pkg_uid uid mf_path ev_type ev_a ev_b {
     poke32(st + 184, rop)
     poke32(st + 188, roff)
     poke32(st + 192, rcnt)
+    poke32(st + 196, fg_mod_hint_quality(uid))
+    poke32(st + 200, 1)
+    poke32(st + 204, fg_mod_hint_fast(uid))
+    poke32(st + 208, 0)
+    poke32(st + 212, 0)
+    poke32(st + 216, 0)
+    poke32(st + 220, app_media_off)
+    poke32(st + 224, app_media_len)
+    poke32(st + 228, app_media_op)
+    app_media_off = 0
+    app_media_len = 0
+    app_media_op = 0
     i = 0
     loop {
         when i >= n_pages { break }
@@ -1448,6 +1460,11 @@ fn app_run_vfs_pkg_uid uid mf_path ev_type ev_a ev_b {
         c = app_found_ctrl(slot) - abi_data()
         app_last_ctrl = app_found_ctrl(slot)
         app_last_ro = app_bridge_ro(slot / 64)
+        app_last_mops = peek32(c + 124)
+        app_last_mus = peek32(c + 128)
+        app_last_mfmt = peek32(c + 132)
+        app_last_mcore = peek32(c + 76)
+        app_last_mqual = peek32(c + 112)
         ack = peek32(c + 36)
         fus = peek32(c + 56)
         ea = peek32(c + 60)
@@ -1507,6 +1524,28 @@ fn app_run_vfs_pkg_uid uid mf_path ev_type ev_a ev_b {
 
 buf app_bg 128
 app_bg_slot = 0 - 1
+app_media_off = 0
+app_media_len = 0
+app_media_op = 0
+app_last_mops = 0
+app_last_mus = 0
+app_last_mfmt = 0
+app_last_mcore = 0
+app_last_mqual = 0
+fn app_media_set off len op {
+    app_media_off = off
+    app_media_len = len
+    app_media_op = op
+    -> 1
+}
+fn img_sp_poke sid off v {
+    poke(surf_px_addr(sid, off), v % 256)
+}
+fn img_go sid path op {
+    app_media_set(8192, 4096, op)
+    app_stage_route(0, 0, 3, sid)
+    -> app_run_vfs_pkg_uid(1000, path, 2, 65, 20320)
+}
 
 # One-shot route plan for the next VFS launch: route_op, tile page offset/count,
 # and an existing shared Space Surface sid (-1 = allocate a private one).
@@ -2341,6 +2380,147 @@ fn alg_bench {
     when ok11 == 1 { out " PASS\n" } otherwise {
         out " FAIL\n"
         when fail == 0 { fail = 11 }
+    }
+
+    sh12 = surf_create_dynamic(64, 48, 2, 0, 0)
+    img_go(sh12, "/apps/img_raw.mf", 4)
+    f12a = app_last_mfmt
+    o12a = app_last_mops
+    c12a = app_last_mcore
+    ro12 = app_last_ro
+    p12a = surf_get_px(sh12, 0, 0)
+    p12b = surf_get_px(sh12, 3, 2)
+    img_go(sh12, "/apps/img_raw.mf", 5)
+    f12b = app_last_mfmt
+    o12b = app_last_mops
+    p12c = surf_get_px(sh12, 2, 3)
+    ro12 = ro12 * app_last_ro
+    q12_0 = fg_mod_hint_quality(1000)
+    img_go(sh12, "/apps/img_ops.mf", 0)
+    ohi12 = app_last_mops
+    f12c = app_last_mfmt
+    qh12 = app_last_mqual
+    hhi12 = app_last_hash
+    q12_1 = fg_mod_bidir_feedback(1000, ohi12, 22000, 10)
+    img_go(sh12, "/apps/img_ops.mf", 0)
+    olo12 = app_last_mops
+    ql12 = app_last_mqual
+    hlo12 = app_last_hash
+    q12_2 = fg_mod_bidir_feedback(1000, olo12, 6000, 10)
+    ro12 = ro12 * app_last_ro
+    comp_present()
+    surf_free(sh12)
+    us12 = fg_domain_pages_used(1000) + surf_space_pages_total()
+    cl12 = app_bg_clean()
+    out "  [12] vfs_img_mod "
+    out f12a
+    out "/"
+    out p12a
+    out "/"
+    out p12b
+    out "/"
+    out o12a
+    out " ppm="
+    out f12b
+    out "/"
+    out p12c
+    out "/"
+    out o12b
+    out " q="
+    out q12_0
+    out "->"
+    out q12_1
+    out "->"
+    out q12_2
+    out " mq="
+    out qh12
+    out "/"
+    out ql12
+    out " ops="
+    out ohi12
+    out "/"
+    out olo12
+    out " hash="
+    out hhi12
+    out "/"
+    out hlo12
+    out " ro="
+    out ro12
+    out " used="
+    out us12
+    out " clean="
+    out cl12
+    ok12 = 1
+    when f12a != 1 || p12a != 4280161290 || p12b != 4280489485 || o12a <= 0 { ok12 = 0 }
+    when f12b != 2 || p12c != 4284888332 || o12b <= 0 { ok12 = 0 }
+    when f12c != 10 || q12_0 != 3 || q12_1 != 2 || q12_2 != 3 || qh12 != 3 || ql12 != 2 { ok12 = 0 }
+    when olo12 <= 0 || olo12 >= ohi12 || hhi12 == hlo12 || ro12 != 1 || us12 != 0 || cl12 != 1 { ok12 = 0 }
+    when ok12 == 1 { out " PASS\n" } otherwise {
+        out " FAIL\n"
+        when fail == 0 { fail = 12 }
+    }
+
+    sh13 = surf_create_dynamic(64, 48, 2, 0, 0)
+    img_go(sh13, "/apps/img_png.mf", 4)
+    f13a = app_last_mfmt
+    o13a = app_last_mops
+    p13a = surf_get_px(sh13, 0, 0)
+    p13b = surf_get_px(sh13, 3, 2)
+    ro13 = app_last_ro
+    img_go(sh13, "/apps/img_jpeg.mf", 4)
+    f13b = app_last_mfmt
+    ohi13 = app_last_mops
+    p13c = surf_get_px(sh13, 0, 0)
+    p13d = surf_get_px(sh13, 9, 9)
+    q13_0 = fg_mod_hint_quality(1000)
+    q13_1 = fg_mod_bidir_feedback(1000, ohi13, 22000, 5)
+    img_go(sh13, "/apps/img_jpeg.mf", 4)
+    olo13 = app_last_mops
+    ql13 = app_last_mqual
+    q13_2 = fg_mod_bidir_feedback(1000, olo13, 6000, 5)
+    ro13 = ro13 * app_last_ro
+    surf_free(sh13)
+    us13 = fg_domain_pages_used(1000) + surf_space_pages_total()
+    cl13 = app_bg_clean()
+    out "  [13] vfs_img_comp png="
+    out f13a
+    out "/"
+    out p13a
+    out "/"
+    out p13b
+    out "/"
+    out o13a
+    out " jpeg="
+    out f13b
+    out "/"
+    out p13c
+    out "/"
+    out p13d
+    out " q="
+    out q13_0
+    out "->"
+    out q13_1
+    out "->"
+    out q13_2
+    out " mq="
+    out ql13
+    out " ops="
+    out ohi13
+    out "/"
+    out olo13
+    out " ro="
+    out ro13
+    out " used="
+    out us13
+    out " clean="
+    out cl13
+    ok13 = 1
+    when f13a != 4 || p13a != 4279511100 || p13b != 4280103489 || o13a <= 0 { ok13 = 0 }
+    when f13b != 5 || p13c == 0 || p13d == 0 || p13c == 4278190080 || p13d == 4278190080 || p13c == p13d || ohi13 <= 0 { ok13 = 0 }
+    when q13_0 != 3 || q13_1 != 2 || q13_2 != 3 || ql13 != 2 || olo13 <= 0 || olo13 >= ohi13 || ro13 != 1 || us13 != 0 || cl13 != 1 { ok13 = 0 }
+    when ok13 == 1 { out " PASS\n" } otherwise {
+        out " FAIL\n"
+        when fail == 0 { fail = 13 }
     }
 
     alg_status_print()

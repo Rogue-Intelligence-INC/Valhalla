@@ -10,6 +10,10 @@ if ($LASTEXITCODE -ne 0) { throw "val.wave compile failed" }
 & $wave0 gates/hello.wave -o out/hello_run.wave
 & $wave0 apps/demo.wave -o out/demo_run.wave
 if ($LASTEXITCODE -ne 0) { throw "demo.wave compile failed" }
+foreach ($imgmod in @("img_raw", "img_ops", "img_png", "img_jpeg")) {
+    & $wave0 "apps/$imgmod.wave" -o "out/$($imgmod)_run.wave"
+    if ($LASTEXITCODE -ne 0) { throw "$imgmod.wave compile failed" }
+}
 if ($LASTEXITCODE -ne 0) { throw "hello.wave compile failed" }
 & $wave0 gates/rule.wave -o out/rule_run.wave
 if ($LASTEXITCODE -ne 0) { throw "rule.wave compile failed" }

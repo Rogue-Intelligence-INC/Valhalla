@@ -1,0 +1,510 @@
+gb = 0
+gbit_n = 0
+bad = 0
+outn = 0
+zs = 0
+zlen = 0
+scr = 0
+wacc = 0
+wn = 0
+wp = 0
+src = 0
+iw = 0
+ih = 0
+bpp = 0
+ad_s1 = 1
+ad_s2 = 0
+# /apps/img_png.wave - standalone VFS PNG decoder module (stored + fixed Huffman DEFLATE, filters 0..4).
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +116 grain, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=4,
+# +136 src_off, +140 src_len, +144 media_op (4 = self-generate 16x16 PNG on page 2, then decode).
+# Scratch (inflated filtered scanlines) lives on page 1 at surf+4096.
+
+fn p2 n {
+    r = 1
+    i = 0
+    loop {
+        when i >= n { break }
+        r = r * 2
+        i = i + 1
+    }
+    -> r
+}
+fn be32 a -> peek(a) * 16777216 + peek(a + 1) * 65536 + peek(a + 2) * 256 + peek(a + 3)
+fn wrbe32 a v {
+    poke(a, (v / 16777216) % 256)
+    poke(a + 1, (v / 65536) % 256)
+    poke(a + 2, (v / 256) % 256)
+    poke(a + 3, v % 256)
+}
+fn bxor a b {
+    r = 0
+    p = 1
+    i = 0
+    loop {
+        when i >= 32 { break }
+        when ((a / p) % 2) != ((b / p) % 2) { r = r + p }
+        p = p * 2
+        i = i + 1
+    }
+    -> r
+}
+fn crc_upd c a n {
+    k = 0
+    loop {
+        when k >= n { break }
+        c = bxor(c, peek(a + k))
+        j = 0
+        loop {
+            when j >= 8 { break }
+            when c % 2 == 1 { c = bxor(c / 2, 3988292384) } otherwise { c = c / 2 }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    -> c
+}
+# LSB-first bit reader over the zlib stream at zs.
+fn gbit {
+    when gb < 0 || gb >= zlen { bad = 1 }
+    v = 0
+    when bad == 0 { v = (peek(zs + gb) / p2(gbit_n)) % 2 }
+    gbit_n = gbit_n + 1
+    when gbit_n == 8 {
+        gbit_n = 0
+        gb = gb + 1
+    }
+    -> v
+}
+fn gbits n {
+    v = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        v = v + gbit() * p2(i)
+        i = i + 1
+    }
+    -> v
+}
+fn galign {
+    when gbit_n != 0 {
+        gbit_n = 0
+        gb = gb + 1
+    }
+    -> 0
+}
+# Fixed Huffman literal/length symbol (codes packed MSB first).
+fn fsym {
+    c = 0
+    i = 0
+    loop {
+        when i >= 7 { break }
+        c = c * 2 + gbit()
+        i = i + 1
+    }
+    when c <= 23 { -> c + 256 }
+    c = c * 2 + gbit()
+    when c >= 48 && c <= 191 { -> c - 48 }
+    when c >= 192 && c <= 199 { -> c - 192 + 280 }
+    c = c * 2 + gbit()
+    when c >= 400 && c <= 511 { -> c - 400 + 144 }
+    bad = 1
+    -> 0
+}
+fn lbase s {
+    when s <= 264 { -> s - 254 }
+    when s <= 268 { -> 11 + (s - 265) * 2 }
+    when s <= 272 { -> 19 + (s - 269) * 4 }
+    when s <= 276 { -> 35 + (s - 273) * 8 }
+    when s <= 280 { -> 67 + (s - 277) * 16 }
+    when s <= 284 { -> 131 + (s - 281) * 32 }
+    -> 258
+}
+fn lextra s {
+    when s <= 264 || s >= 285 { -> 0 }
+    -> (s - 265) / 4 + 1
+}
+fn dbase s {
+    when s <= 3 { -> s + 1 }
+    e = (s - 4) / 2
+    -> 1 + p2(e + 1) + (s % 2) * p2(e)
+}
+fn dextra s {
+    when s <= 3 { -> 0 }
+    -> (s - 2) / 2
+}
+fn put_out v {
+    when outn >= 4000 { bad = 1 }
+    when bad == 0 { poke(scr + outn, v % 256) }
+    outn = outn + 1
+    ad_s1 = (ad_s1 + v % 256) % 65521
+    ad_s2 = (ad_s2 + ad_s1) % 65521
+    -> 0
+}
+fn inflate {
+    fin = 0
+    loop {
+        when fin == 1 || bad == 1 { break }
+        bf = gbit()
+        bt = gbits(2)
+        when bt == 0 {
+            galign()
+            when gb + 4 > zlen { bad = 1 }
+            ln = peek(zs + gb) + peek(zs + gb + 1) * 256
+            gb = gb + 4
+            k = 0
+            loop {
+                when k >= ln || bad == 1 { break }
+                when gb >= zlen { bad = 1 }
+                put_out(peek(zs + gb))
+                gb = gb + 1
+                k = k + 1
+            }
+        }
+        when bt == 1 {
+            loop {
+                when bad == 1 { break }
+                s = fsym()
+                when s == 256 || bad == 1 { break }
+                when s < 256 { put_out(s) }
+                when s > 256 {
+                    when s > 285 { bad = 1 }
+                    ln = lbase(s) + gbits(lextra(s))
+                    dc = 0
+                    i = 0
+                    loop {
+                        when i >= 5 { break }
+                        dc = dc * 2 + gbit()
+                        i = i + 1
+                    }
+                    when dc > 29 { bad = 1 }
+                    dist = dbase(dc) + gbits(dextra(dc))
+                    when dist > outn { bad = 1 }
+                    k = 0
+                    loop {
+                        when k >= ln || bad == 1 { break }
+                        put_out(peek(scr + outn - dist))
+                        k = k + 1
+                    }
+                }
+            }
+        }
+        when bt >= 2 { bad = 1 }
+        when bf == 1 { fin = 1 }
+    }
+    -> 0
+}
+fn paeth a b c {
+    p = a + b - c
+    pa = p - a
+    pb = p - b
+    pc = p - c
+    when pa < 0 { pa = 0 - pa }
+    when pb < 0 { pb = 0 - pb }
+    when pc < 0 { pc = 0 - pc }
+    when pa <= pb && pa <= pc { -> a }
+    when pb <= pc { -> b }
+    -> c
+}
+
+# LSB-first bit writer for the self-generated stream.
+fn wbit v {
+    wacc = wacc + (v % 2) * p2(wn)
+    wn = wn + 1
+    when wn == 8 {
+        poke(wp, wacc)
+        wp = wp + 1
+        wacc = 0
+        wn = 0
+    }
+    -> 0
+}
+fn wbits v n {
+    i = 0
+    loop {
+        when i >= n { break }
+        wbit((v / p2(i)) % 2)
+        i = i + 1
+    }
+    -> 0
+}
+fn whuff code n {
+    i = n - 1
+    loop {
+        when i < 0 { break }
+        wbit((code / p2(i)) % 2)
+        i = i - 1
+    }
+    -> 0
+}
+fn gen_png {
+    zi = 0
+    loop {
+        when zi >= 4096 { break }
+        poke(src + zi, 0)
+        zi = zi + 1
+    }
+    iw = 16
+    ih = 16
+    bpp = 3
+    rb = iw * bpp
+    # filtered scanlines: even rows Sub (1), odd rows Up (2)
+    y = 0
+    loop {
+        when y >= ih { break }
+        row = scr + y * (rb + 1)
+        ft = 2
+        when y % 2 == 0 { ft = 1 }
+        poke(row, ft)
+        i = 0
+        loop {
+            when i >= rb { break }
+            x = i / 3
+            ch = i % 3
+            v = 60 + x + y
+            when ch == 0 { v = 20 + x * 3 }
+            when ch == 1 { v = 40 + y * 5 }
+            a = 0
+            when i >= 3 {
+                xa = (i - 3) / 3
+                a = 60 + xa + y
+                when ch == 0 { a = 20 + xa * 3 }
+                when ch == 1 { a = 40 + y * 5 }
+            }
+            b = 0
+            when y > 0 {
+                b = 60 + x + y - 1
+                when ch == 0 { b = 20 + x * 3 }
+                when ch == 1 { b = 40 + (y - 1) * 5 }
+            }
+            f = v
+            when ft == 1 { f = v - a }
+            when ft == 2 { f = v - b }
+            poke(row + 1 + i, (f + 256) % 256)
+            i = i + 1
+        }
+        y = y + 1
+    }
+    rawlen = ih * (rb + 1)
+    # signature + IHDR
+    poke(src, 137)
+    poke(src + 1, 80)
+    poke(src + 2, 78)
+    poke(src + 3, 71)
+    poke(src + 4, 13)
+    poke(src + 5, 10)
+    poke(src + 6, 26)
+    poke(src + 7, 10)
+    wrbe32(src + 8, 13)
+    poke(src + 12, 73)
+    poke(src + 13, 72)
+    poke(src + 14, 68)
+    poke(src + 15, 82)
+    wrbe32(src + 16, iw)
+    wrbe32(src + 20, ih)
+    poke(src + 24, 8)
+    poke(src + 25, 2)
+    poke(src + 26, 0)
+    poke(src + 27, 0)
+    poke(src + 28, 0)
+    crc = crc_upd(4294967295, src + 12, 17)
+    wrbe32(src + 29, bxor(crc, 4294967295))
+    # IDAT
+    poke(src + 37, 73)
+    poke(src + 38, 68)
+    poke(src + 39, 65)
+    poke(src + 40, 84)
+    poke(src + 41, 120)
+    poke(src + 42, 1)
+    wp = src + 43
+    wacc = 0
+    wn = 0
+    wbit(1)
+    wbits(1, 2)
+    k = 0
+    loop {
+        when k >= rawlen { break }
+        v = peek(scr + k)
+        when v <= 143 { whuff(48 + v, 8) } otherwise { whuff(400 + v - 144, 9) }
+        k = k + 1
+    }
+    whuff(0, 7)
+    when wn != 0 {
+        poke(wp, wacc)
+        wp = wp + 1
+        wacc = 0
+        wn = 0
+    }
+    s1 = 1
+    s2 = 0
+    k = 0
+    loop {
+        when k >= rawlen { break }
+        s1 = (s1 + peek(scr + k)) % 65521
+        s2 = (s2 + s1) % 65521
+        k = k + 1
+    }
+    wrbe32(wp, s2 * 65536 + s1)
+    wp = wp + 4
+    idlen = wp - (src + 41)
+    wrbe32(src + 33, idlen)
+    crc = crc_upd(4294967295, src + 37, idlen + 4)
+    wrbe32(wp, bxor(crc, 4294967295))
+    wp = wp + 4
+    wrbe32(wp, 0)
+    poke(wp + 4, 73)
+    poke(wp + 5, 69)
+    poke(wp + 6, 78)
+    poke(wp + 7, 68)
+    wrbe32(wp + 8, 2923585666)
+    src_len = wp + 12 - src
+    -> 0
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+sw = peek32(cp + 8)
+sh = peek32(cp + 12)
+src_off = peek32(cp + 136)
+src_len = peek32(cp + 140)
+mop = peek32(cp + 144)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+scr = surf + 4096
+fmt = 0
+ops = 0
+ok = 0
+bad = 0
+ad_s1 = 1
+ad_s2 = 0
+when magic == 1448232015 && sw > 0 && sh > 0 && src_off >= 4096 {
+    src = surf + src_off
+    when mop == 4 { gen_png() }
+    when peek(src) == 137 && peek(src + 1) == 80 && peek(src + 2) == 78 && peek(src + 3) == 71 && peek(src + 4) == 13 && peek(src + 5) == 10 && peek(src + 6) == 26 && peek(src + 7) == 10 {
+        pos = 8
+        zs = 0
+        zlen = 0
+        bpp = 0
+        seen = 0
+        loop {
+            ln = be32(src + pos)
+            t0 = peek(src + pos + 4)
+            t1 = peek(src + pos + 5)
+            t2 = peek(src + pos + 6)
+            t3 = peek(src + pos + 7)
+            when t0 == 73 && t1 == 72 && t2 == 68 && t3 == 82 {
+                iw = be32(src + pos + 8)
+                ih = be32(src + pos + 12)
+                bd = peek(src + pos + 16)
+                ct = peek(src + pos + 17)
+                il = peek(src + pos + 20)
+                when ct == 2 { bpp = 3 }
+                when ct == 6 { bpp = 4 }
+                when bd != 8 || bpp == 0 || il != 0 || iw <= 0 || ih <= 0 || iw > sw || ih > sh { bad = 1 }
+                when ih * (iw * 4 + 1) > 4000 { bad = 1 }
+                seen = 1
+            }
+            when t0 == 73 && t1 == 68 && t2 == 65 && t3 == 84 {
+                when zs == 0 {
+                    zs = src + pos + 8
+                    zlen = ln
+                    zidat = src + pos + 8
+                    zidlen = ln
+                }
+            }
+            when t0 == 73 && t1 == 69 && t2 == 78 && t3 == 68 { break }
+            pos = pos + 12 + ln
+            when pos + 12 + ln > 4096 || ln > 4096 { bad = 1 }
+            when bad == 1 { break }
+        }
+        when seen == 1 && zs != 0 && bad == 0 && zlen > 6 {
+            cmf = peek(zs)
+            flg = peek(zs + 1)
+            when cmf % 16 != 8 || (cmf * 256 + flg) % 31 != 0 || (flg / 32) % 2 == 1 { bad = 1 }
+            zs = zs + 2
+            zlen = zidlen - 6
+            gb = 0
+            gbit_n = 0
+            outn = 0
+            when bad == 0 { inflate() }
+            rb = iw * bpp
+            when outn != ih * (rb + 1) { bad = 1 }
+            when bad == 0 {
+                # unfilter in place
+                y = 0
+                loop {
+                    when y >= ih { break }
+                    row = scr + y * (rb + 1)
+                    ft = peek(row)
+                    when ft > 4 { bad = 1 }
+                    i = 0
+                    loop {
+                        when i >= rb { break }
+                        x = peek(row + 1 + i)
+                        a = 0
+                        b = 0
+                        c = 0
+                        when i >= bpp { a = peek(row + 1 + i - bpp) }
+                        when y > 0 {
+                            b = peek(row + 1 + i - rb - 1)
+                            when i >= bpp { c = peek(row + 1 + i - rb - 1 - bpp) }
+                        }
+                        v = x
+                        when ft == 1 { v = x + a }
+                        when ft == 2 { v = x + b }
+                        when ft == 3 { v = x + (a + b) / 2 }
+                        when ft == 4 { v = x + paeth(a, b, c) }
+                        poke(row + 1 + i, v % 256)
+                        ops = ops + 1
+                        i = i + 1
+                    }
+                    y = y + 1
+                }
+                y = 0
+                loop {
+                    when y >= ih { break }
+                    row = scr + y * (rb + 1)
+                    x = 0
+                    loop {
+                        when x >= iw { break }
+                        q = row + 1 + x * bpp
+                        p = surf + (y * sw + x) * 4
+                        poke(p, peek(q + 2))
+                        poke(p + 1, peek(q + 1))
+                        poke(p + 2, peek(q))
+                        al = 255
+                        when bpp == 4 { al = peek(q + 3) }
+                        poke(p + 3, al)
+                        ops = ops + 1
+                        x = x + 1
+                    }
+                    y = y + 1
+                }
+                when qual >= 3 && fast == 0 {
+                    # full-accuracy path: verify zlib Adler-32 (computed while inflating) against the stored trailer.
+                    want = be32(zidat + zidlen - 4)
+                    ops = ops + outn
+                    when ad_s2 * 65536 + ad_s1 != want { bad = 1 }
+                }
+                when bad == 0 { ok = 1 }
+            }
+        }
+    }
+    when ok == 1 { fmt = 4 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 4 + iw * ih)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, 0)
+    poke32(cp + 44, 0)
+    poke32(cp + 48, iw)
+    poke32(cp + 52, ih)
+    poke32(cp + 56, ops * 4 + 100)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

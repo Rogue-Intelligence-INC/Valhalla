@@ -1,0 +1,221 @@
+# /apps/img_ops.wave - standalone VFS zero-copy image operator module.
+# Works in place on the same Space Surface (VA 0x6E0000 = -131072) decoded by img_raw.
+# Control page 0x6FE000 = -8192. +112 quality, +120 fast, +124 ops, +128 us, +132 fmt=10, +144 media_op.
+# media_op: 0 = quality-adaptive filter, 1 = scale 2x, 2 = rotate 90 CW, 3 = crop.
+# Image region is 32x32 ARGB32 stored with stride = surface width. Scratch page at surf+8192.
+
+fn clamp8 v {
+    when v > 255 { v = 255 }
+    when v < 0 { v = 0 }
+    -> v
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+sw = peek32(cp + 8)
+sh = peek32(cp + 12)
+qual = peek32(cp + 112)
+mop = peek32(cp + 144)
+iw = 32
+ih = 32
+scr = surf + 8192
+ops = 0
+when magic == 1448232015 && sw >= iw && sh * sw * 4 >= 8192 {
+    when mop == 0 {
+        when qual >= 3 {
+            # ultra: 3x3 integer box blur from scratch copy, then brightness +16
+            y = 0
+            loop {
+                when y >= ih { break }
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    c = 0
+                    loop {
+                        when c >= 4 { break }
+                        poke(scr + (y * iw + x) * 4 + c, peek(surf + (y * sw + x) * 4 + c))
+                        c = c + 1
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+            y = 0
+            loop {
+                when y >= ih { break }
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    c = 0
+                    loop {
+                        when c >= 3 { break }
+                        sum = 0
+                        dy = 0 - 1
+                        loop {
+                            when dy > 1 { break }
+                            dx = 0 - 1
+                            loop {
+                                when dx > 1 { break }
+                                yy = y + dy
+                                xx = x + dx
+                                when yy < 0 { yy = 0 }
+                                when yy >= ih { yy = ih - 1 }
+                                when xx < 0 { xx = 0 }
+                                when xx >= iw { xx = iw - 1 }
+                                sum = sum + peek(scr + (yy * iw + xx) * 4 + c)
+                                ops = ops + 1
+                                dx = dx + 1
+                            }
+                            dy = dy + 1
+                        }
+                        poke(surf + (y * sw + x) * 4 + c, clamp8(sum / 9 + 16))
+                        c = c + 1
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+        }
+        when qual <= 2 {
+            # balanced/fast: 1-tap brightness lift +16
+            y = 0
+            loop {
+                when y >= ih { break }
+                x = 0
+                loop {
+                    when x >= iw { break }
+                    c = 0
+                    loop {
+                        when c >= 3 { break }
+                        p = surf + (y * sw + x) * 4 + c
+                        poke(p, clamp8(peek(p) + 16))
+                        ops = ops + 1
+                        c = c + 1
+                    }
+                    x = x + 1
+                }
+                y = y + 1
+            }
+        }
+    }
+    when mop == 1 {
+        # scale 2x of top-left 16x16 into 32x32 (bilinear when quality >= 3, nearest otherwise)
+        y = 0
+        loop {
+            when y >= ih { break }
+            x = 0
+            loop {
+                when x >= iw { break }
+                c = 0
+                loop {
+                    when c >= 4 { break }
+                    poke(scr + (y * iw + x) * 4 + c, peek(surf + (y * sw + x) * 4 + c))
+                    c = c + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+        y = 0
+        loop {
+            when y >= ih { break }
+            x = 0
+            loop {
+                when x >= iw { break }
+                sx = x / 2
+                sy = y / 2
+                c = 0
+                loop {
+                    when c >= 3 { break }
+                    v = peek(scr + (sy * iw + sx) * 4 + c)
+                    when qual >= 3 {
+                        sx1 = sx + x % 2
+                        sy1 = sy + y % 2
+                        when sx1 > 15 { sx1 = 15 }
+                        when sy1 > 15 { sy1 = 15 }
+                        v = (v + peek(scr + (sy * iw + sx1) * 4 + c) + peek(scr + (sy1 * iw + sx) * 4 + c) + peek(scr + (sy1 * iw + sx1) * 4 + c)) / 4
+                        ops = ops + 3
+                    }
+                    poke(surf + (y * sw + x) * 4 + c, v)
+                    ops = ops + 1
+                    c = c + 1
+                }
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    when mop == 2 {
+        # rotate 90 clockwise of the 32x32 region, scratch assisted
+        y = 0
+        loop {
+            when y >= ih { break }
+            x = 0
+            loop {
+                when x >= iw { break }
+                c = 0
+                loop {
+                    when c >= 4 { break }
+                    poke(scr + (y * iw + x) * 4 + c, peek(surf + (y * sw + x) * 4 + c))
+                    c = c + 1
+                }
+                ops = ops + 1
+                x = x + 1
+            }
+            y = y + 1
+        }
+        y = 0
+        loop {
+            when y >= ih { break }
+            x = 0
+            loop {
+                when x >= iw { break }
+                c = 0
+                loop {
+                    when c >= 4 { break }
+                    poke(surf + (y * sw + x) * 4 + c, peek(scr + ((iw - 1 - x) * iw + y) * 4 + c))
+                    c = c + 1
+                }
+                ops = ops + 1
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    when mop == 3 {
+        # crop (4,4,16,16) to (0,0)
+        y = 0
+        loop {
+            when y >= 16 { break }
+            x = 0
+            loop {
+                when x >= 16 { break }
+                c = 0
+                loop {
+                    when c >= 4 { break }
+                    poke(surf + (y * sw + x) * 4 + c, peek(surf + ((y + 4) * sw + x + 4) * 4 + c))
+                    c = c + 1
+                }
+                ops = ops + 1
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 3 + 50)
+    poke32(cp + 132, 10)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, 0)
+    poke32(cp + 44, 0)
+    poke32(cp + 48, iw)
+    poke32(cp + 52, ih)
+    poke32(cp + 56, ops * 3 + 50)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

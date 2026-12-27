@@ -126,6 +126,12 @@ fn vm_user_pending dt ctrl flags {
         poke32(c + 100 + k * 4, peek32(st + 184 + k * 4))
         k = k + 1
     }
+    k = 0
+    loop {
+        when k >= 9 { break }
+        poke32(c + 112 + k * 4, peek32(st + 196 + k * 4))
+        k = k + 1
+    }
     -> n
 }
 fn vm_realize state code bytes bridge {    chunk = sp_chunk_size()

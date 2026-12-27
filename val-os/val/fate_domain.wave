@@ -315,3 +315,40 @@ fn fg_rebalance_domains {
     fd_w32(fd_base() + 576, fd_r32(fd_base() + 576) + 1)
     -> fd_r32(fd_base() + 576)
 }
+
+fn fg_mod_hint_quality uid {
+    fd_init()
+    b = fd_base()
+    when fd_r32(b + 580) == 0 { fd_w32(b + 580, 3) }
+    -> fd_r32(b + 580)
+}
+fn fg_mod_hint_fast uid {
+    fd_init()
+    -> fd_r32(fd_base() + 600)
+}
+fn fg_mod_bidir_gen -> fd_r32(fd_base() + 584)
+fn fg_mod_bidir_feedback uid ops us fmt {
+    q = fg_mod_hint_quality(uid)
+    b = fd_base()
+    when us < 0 { us = 0 }
+    fd_w32(b + 588, ops)
+    fd_w32(b + 592, us)
+    fd_w32(b + 596, fmt)
+    when us > 16000 {
+        q = q - 1
+        when q < 1 { q = 1 }
+        fd_w32(b + 600, 1)
+    }
+    when us <= 10000 {
+        q = q + 1
+        when q > 3 { q = 3 }
+        fd_w32(b + 600, 0)
+    }
+    fd_w32(b + 580, q)
+    fd_w32(b + 584, fd_r32(b + 584) + 1)
+    fg_domain_ensure(uid)
+    apic = fb_h_core_apic(0)
+    when apic < 0 { apic = 0 }
+    fb_oring_push(apic, 13, uid, us, q * 16 + fmt)
+    -> q
+}
