@@ -1,11 +1,12 @@
+use bare/layout
 # Native implementation for the existing hardware syscall ABI.
 unified {
     i: 0.8
 }
 
-fn hn_ref ctx i -> peek64(ctx - 0x600000 + i * 8)
-fn hn_get ctx i -> peek32(hn_ref(ctx, i) - 0x600000)
-fn hn_set ctx i v { poke32(hn_ref(ctx, i) - 0x600000, v) }
+fn hn_ref ctx i -> peek64(ctx - abi_data() + i * 8)
+fn hn_get ctx i -> peek32(hn_ref(ctx, i) - abi_data())
+fn hn_set ctx i v { poke32(hn_ref(ctx, i) - abi_data(), v) }
 fn hn_proc_get ctx slot field -> bare.call(hn_ref(ctx, 0), slot, field)
 fn hn_proc_set ctx slot field value -> bare.call(hn_ref(ctx, 1), slot, field, value)
 fn hn_mask32 v {
@@ -19,7 +20,7 @@ fn hn_i32 v {
     -> v
 }
 fn hn_pointer p {
-    ? p > 0 && p < 0x100000 -> p + 0x600000
+    ? p > 0 && p < 0x100000 -> p + abi_data()
     -> p
 }
 fn hn_span ctx p n wr {
@@ -34,12 +35,12 @@ fn hn_path ctx p {
     ? hn_span(ctx, p, 1, 0) == 0 -> 0
     path = hn_ref(ctx, 21)
     bare.call(hn_ref(ctx, 22), path, p, 192)
-    ? peek(path - 0x600000) == 0 -> 0
+    ? peek(path - abi_data()) == 0 -> 0
     -> path
 }
 fn hn_vfs ctx nr a c path {
     req = hn_ref(ctx, 23)
-    p = req - 0x600000
+    p = req - abi_data()
     cwd = hn_ref(ctx, 24)
     poke64(p, nr)
     poke64(p + 8, a)
@@ -77,7 +78,7 @@ fn hn_raw ctx op b c {
     ? op == 0 -> bare.call(hn_ref(ctx, 62), bus, slot, func, off)
     when op == 1 {
         req = hn_ref(ctx, 76)
-        p = req - 0x600000
+        p = req - abi_data()
         poke64(p, bus)
         poke64(p + 8, slot)
         poke64(p + 16, func)
@@ -108,8 +109,8 @@ fn hn_raw ctx op b c {
         when bare.call(hn_ref(ctx, 11)) != 0 {
             ? p == 0 -> 0 - 1
         }
-        when op == 15 { hn_copy(ctx, 0x600000 + off, p, n) }
-        otherwise { hn_copy(ctx, p, 0x600000 + off, n) }
+        when op == 15 { hn_copy(ctx, abi_data() + off, p, n) }
+        otherwise { hn_copy(ctx, p, abi_data() + off, n) }
         -> n
     }
     -> 0 - 1
@@ -120,7 +121,7 @@ fn hn_send ctx cur pid src {
     ? src == 0 || hn_span(ctx, src, 2, 0) == 0 -> 0 - 1
     dst = bare.call(hn_ref(ctx, 79), pid)
     ? dst < 0 -> 0 - 1
-    off = src - 0x600000
+    off = src - abi_data()
     n = peek(off) + peek(off + 1) * 256
     ? hn_span(ctx, src, 2 + n, 0) == 0 -> 0 - 1
     when n > 252 { n = 252 }
@@ -152,8 +153,8 @@ fn hn_proc ctx op b c cur user {
             state = hn_proc_get(ctx, i, 16)
             when hn_proc_get(ctx, i, 0) == hn_mask32(b) && (state == 1 || state == 2 || state == 4) {
                 when cur == i {
-                    poke64(hn_ref(ctx, 34) - 0x600000, 143)
-                    poke64(hn_ref(ctx, 35) - 0x600000, hn_proc_get(ctx, i, 0))
+                    poke64(hn_ref(ctx, 34) - abi_data(), 143)
+                    poke64(hn_ref(ctx, 35) - abi_data(), hn_proc_get(ctx, i, 0))
                     bare.call(hn_ref(ctx, 36))
                     -> 0
                 }
@@ -220,7 +221,7 @@ fn hn_input ctx dst wait_ticks {
         }
         when key >= 0 {
             bare.call(hn_ref(ctx, 58), key)
-            poke(dst - 0x600000, key)
+            poke(dst - abi_data(), key)
             hn_set(ctx, 59, 0)
             -> 1
         }
@@ -286,9 +287,9 @@ fn hw_native ctx nr raw b c unused_f unused_g {
         when op == 48 { i = 2 }
         when op == 49 { i = 3 }
         state = hn_ref(ctx, 71)
-        row = state - 0x600000 + i * 24
-        ? peek32(peek64(row) - 0x600000) == 0 -> 0 - 1
-        poke64(peek64(row + 8) - 0x600000, b)
+        row = state - abi_data() + i * 24
+        ? peek32(peek64(row) - abi_data()) == 0 -> 0 - 1
+        poke64(peek64(row + 8) - abi_data(), b)
         when op == 49 { bare.call(hn_ref(ctx, 55)) }
         bare.call(peek64(row + 16))
         -> 0
@@ -311,7 +312,7 @@ fn hw_native ctx nr raw b c unused_f unused_g {
         hn_set(ctx, 6, 0)
         hn_set(ctx, 5, 0)
         hn_proc_set(ctx, 0, 8, 0)
-        cwd = hn_ref(ctx, 24) - 0x600000
+        cwd = hn_ref(ctx, 24) - abi_data()
         poke(cwd, 47)
         poke(cwd + 1, 0)
         -> 0
@@ -353,9 +354,9 @@ fn hw_native ctx nr raw b c unused_f unused_g {
     }
     ? op == 79 -> hn_idle(ctx)
     when op == 90 {
-        ? peek32(0x2F0F000 - 0x600000) != 0x57434F4C -> 0 - 1
+        ? peek32(0x2F0F000 - abi_data()) != 0x57434F4C -> 0 - 1
         ? b < 0 || b > 1 -> 0 - 1
-        sd = 0x2F0F100 - 0x600000 + b * 128
+        sd = 0x2F0F100 - abi_data() + b * 128
         ? peek32(sd + 0) != 2 -> 0 - 1
         ? peek32(sd + 36) != 0 -> 0 - 1
         ? peek32(sd + 40) != 1 -> 0 - 1

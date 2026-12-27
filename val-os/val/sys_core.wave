@@ -1,16 +1,17 @@
+use bare/layout
 # Syscall routing retains the existing KSVC authorization and handler table.
 # State carries the runtime table and the route result under the kernel lock.
 unified {
     i: 0.8
 }
 
-fn sys_ref table slot -> peek64(table - 0x600000 + slot * 8)
-fn sys_value table slot -> peek64(sys_ref(table, slot) - 0x600000)
-fn sys_flag table slot -> peek32(sys_ref(table, slot) - 0x600000)
+fn sys_ref table slot -> peek64(table - abi_data() + slot * 8)
+fn sys_value table slot -> peek64(sys_ref(table, slot) - abi_data())
+fn sys_flag table slot -> peek32(sys_ref(table, slot) - abi_data())
 
 fn sys_mail table nr b c path other {
     req = sys_ref(table, 19)
-    off = req - 0x600000
+    off = req - abi_data()
     poke64(off, nr)
     poke64(off + 8, 0)
     poke64(off + 16, b)
@@ -24,7 +25,7 @@ fn sys_map_user table p n wr -> bare.call(sys_ref(table, 7), p, n, wr)
 fn sys_copy table dst src n -> bare.call(sys_ref(table, 9), dst, src, n)
 fn sys_path table dst src {
     bare.call(sys_ref(table, 8), dst, src, 192)
-    -> peek(dst - 0x600000) != 0
+    -> peek(dst - abi_data()) != 0
 }
 
 fn sys_fd_call table op a -> bare.call(sys_ref(table, 39), op, sys_ref(table, 40), a, 0)
@@ -32,7 +33,7 @@ fn sys_fd_max table -> sys_fd_call(table, 9, 0)
 fn sys_descriptor table fd {
     rec = sys_fd_call(table, 10, fd)
     ? rec == 0 -> 0
-    -> rec - 0x600000
+    -> rec - abi_data()
 }
 
 fn sys_read_file table fd ptr n {
@@ -48,7 +49,7 @@ fn sys_read_file table fd ptr n {
         loop {
             ? i >= n -> i
             ch = bare.call(sys_ref(table, 16))
-            poke(ptr - 0x600000 + i, ch)
+            poke(ptr - abi_data() + i, ch)
             i = i + 1
             ? ch == 10 || ch == 13 -> i
         }
@@ -58,9 +59,9 @@ fn sys_read_file table fd ptr n {
     when peek32(rec + 16) == 1 { -> bare.call(sys_ref(table, 14), node, ptr, n) }
     ? sys_flag(table, 20) == 0 -> 0 - 1
     when n > 4096 { n = 4096 }
-    poke64(sys_ref(table, 21) - 0x600000, n)
+    poke64(sys_ref(table, 21) - abi_data(), n)
     cwd = sys_ref(table, 26)
-    got = sys_mail(table, 0, node, peek32(rec + 8), rec + 0x600000 + 36, cwd)
+    got = sys_mail(table, 0, node, peek32(rec + 8), rec + abi_data() + 36, cwd)
     ? got < 0 -> 0 - 1
     when got > n { got = n }
     sys_copy(table, ptr, sys_ref(table, 22), got)
@@ -85,10 +86,10 @@ fn sys_write_file table fd ptr n {
     when peek32(rec + 16) == 1 { -> bare.call(sys_ref(table, 15), node, ptr, n) }
     ? sys_flag(table, 20) == 0 -> 0 - 1
     when n > 4096 { n = 4096 }
-    poke64(sys_ref(table, 21) - 0x600000, n)
+    poke64(sys_ref(table, 21) - abi_data(), n)
     sys_copy(table, sys_ref(table, 22), ptr, n)
     pos = peek32(rec + 8)
-    wrote = sys_mail(table, 1, node, pos, rec + 0x600000 + 36, sys_ref(table, 26))
+    wrote = sys_mail(table, 1, node, pos, rec + abi_data() + 36, sys_ref(table, 26))
     ? wrote < 0 -> 0 - 1
     poke32(rec + 8, pos + wrote)
     pos = peek32(rec + 8)
@@ -109,7 +110,7 @@ fn sys_open_file table ptr flags {
     poke32(rec + 24, sys_value(table, 27))
     poke32(rec + 28, sys_value(table, 28))
     poke32(rec + 32, sys_value(table, 24))
-    bare.call(sys_ref(table, 10), rec + 0x600000 + 36, sys_ref(table, 25))
+    bare.call(sys_ref(table, 10), rec + abi_data() + 36, sys_ref(table, 25))
     -> fd
 }
 
@@ -154,12 +155,12 @@ fn sys_file_operation table nr a b c {
         i = 0
         loop {
             when i + 1 >= b { break }
-            ch = peek(src - 0x600000 + i)
+            ch = peek(src - abi_data() + i)
             when ch == 0 { break }
-            poke(dest - 0x600000 + i, ch)
+            poke(dest - abi_data() + i, ch)
             i = i + 1
         }
-        poke(dest - 0x600000 + i, 0)
+        poke(dest - abi_data() + i, 0)
         -> a
     }
     ? ready == 0 -> 0 - 1
@@ -175,7 +176,7 @@ fn sys_file_operation table nr a b c {
         cap = c
         when cap < 0 || cap > 4096 { cap = 4096 }
         dest = sys_map_user(table, b, cap, 1)
-        when bare.call(sys_ref(table, 6)) == 0 && a > 0 && a < 0x100000 { a = a + 0x600000 }
+        when bare.call(sys_ref(table, 6)) == 0 && a > 0 && a < 0x100000 { a = a + abi_data() }
         ? dest == 0 || sys_path(table, path, a) == 0 -> 0 - 1
         got = sys_mail(table, 217, 0, cap, path, cwd)
         ? got < 0 || got > cap -> 0 - 1
@@ -198,7 +199,7 @@ fn sys_file_operation table nr a b c {
 }
 
 fn sys_copy_user table dst ptr cap {
-    d = dst - 0x600000
+    d = dst - abi_data()
     poke(d, 0)
     ? cap <= 0 -> 0
     ? ptr == 0 -> 0
@@ -216,7 +217,7 @@ fn sys_copy_user table dst ptr cap {
                 -> 0
             }
         }
-        ch = peek(ptr + i - 0x600000)
+        ch = peek(ptr + i - abi_data())
         when ch == 0 { break }
         poke(d + i, ch)
         i = i + 1
@@ -231,21 +232,21 @@ fn sys_load_wave table path entry_out {
     node = sys_mail(table, 2, 0, 0, path, cwd)
     ? node < 0 -> 0 - 1
     size = sys_value(table, 24)
-    ? size < 16 || size > 0x100010 -> 0 - 1
+    ? size <= 16 || size - 16 > abi_user_room() -> 0 - 1
     want = size
     when want > 4096 { want = 4096 }
-    count = sys_ref(table, 21) - 0x600000
+    count = sys_ref(table, 21) - abi_data()
     poke64(count, want)
     got = sys_mail(table, 0, node, 0, path, cwd)
     ? got < 16 || got > want -> 0 - 1
     io = sys_ref(table, 22)
-    header = io - 0x600000
-    ? peek32(header) != 0x45564157 -> 0 - 1
+    header = io - abi_data()
+    ? peek32(header) != 0x45564157 || peek(header + 4) != abi_version() -> 0 - 1
     entry = peek(header + 6) + 256 * peek(header + 7)
-    ? entry < 16 || entry > size -> 0 - 1
+    ? abi_valid(size - 16, entry - 16) == 0 -> 0 - 1
     payload = size - 16
     off = got - 16
-    code = sys_ref(table, 35)
+    code = peek64(entry_out + 8 - abi_data())
     sys_copy(table, code, io + 16, off)
     loop {
         when off >= payload { break }
@@ -257,24 +258,24 @@ fn sys_load_wave table path entry_out {
         sys_copy(table, code + off, io, got)
         off = off + got
     }
-    poke32(sys_ref(table, 34) - 0x600000, payload)
-    poke32(entry_out - 0x600000, entry - 16)
+    poke64(entry_out + 8 - abi_data(), payload)
+    poke32(entry_out - abi_data(), entry - 16)
     -> 0
 }
 
 fn sys_route state nr a b c {
-    table = peek64(state - 0x600000)
+    table = peek64(state - abi_data())
     auth = state + 8
     bare.call(sys_ref(table, 0))
     bare.call(sys_ref(table, 1))
-    poke64(auth - 0x600000, 0)
+    poke64(auth - abi_data(), 0)
     selector = sys_ref(table, 2)
     ? selector == 0 -> 0 - 1
     handler = bare.call(selector, nr, a, auth)
     ? handler == 0 -> 0 - 1
-    in_ksvc = sys_ref(table, 4) - 0x600000
-    ready = sys_ref(table, 5) - 0x600000
-    when peek32(in_ksvc) != 0 || peek32(ready) == 0 || peek64(auth - 0x600000) == 0 {
+    in_ksvc = sys_ref(table, 4) - abi_data()
+    ready = sys_ref(table, 5) - abi_data()
+    when peek32(in_ksvc) != 0 || peek32(ready) == 0 || peek64(auth - abi_data()) == 0 {
         -> bare.call(handler, nr, a, b, c)
     }
     ? bare.call(sys_ref(table, 3), nr, a, b, c) != 0 -> 0 - 1
@@ -285,7 +286,7 @@ fn sys_route state nr a b c {
 }
 
 fn sys_core_impl state nr a b c op unused_g {
-    table = peek64(state - 0x600000)
+    table = peek64(state - abi_data())
     ? op == 1 -> sys_file_operation(table, nr, a, b, c)
     ? op == 2 -> sys_copy_user(table, nr, a, b)
     ? op == 3 -> sys_load_wave(table, nr, a)

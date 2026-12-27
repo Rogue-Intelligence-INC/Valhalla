@@ -1,0 +1,36 @@
+# Val Compatibility Interface (VCI) / ABI v4 package probe (live module id=38).
+use val/module_contract
+use val/rights
+use val/syslog
+
+compat_ready = 0
+compat_abi_ver = 4
+
+fn compat_init {
+    when compat_ready == 1 { -> 1 }
+    ? mc_declare(38, 8, 2, 256, 1, 1, "status,check") < 0 -> 0 - 1
+    compat_ready = 1
+    -> 1
+}
+
+fn compat_check_abi ver {
+    when ver == compat_abi_ver { -> 1 }
+    -> 0
+}
+
+fn compat_can_spawn {
+    -> rights_can(1)
+}
+
+fn compat_status {
+    compat_init()
+    out "Compat: wave_abi=4 posix=subset wasm=planned
+"
+}
+
+fn compat_module op arg1 arg2 dst cap {
+    ? compat_init() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, compat_abi_ver) }
+    when op == 1 { -> mc_number(dst, cap, compat_check_abi(arg1)) }
+    -> 0 - 4
+}

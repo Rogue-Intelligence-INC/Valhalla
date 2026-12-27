@@ -1,0 +1,155 @@
+# Only merged into a disposable check image. All calls use the normal
+# generated dispatcher and the real registered services, as the login user.
+buf probe_clip 32
+buf probe_set 32
+buf probe_font 32
+buf probe_status 32
+buf probe_payload 256
+buf probe_empty 1
+
+fn probe_write n {
+    seed = 97
+    when peek(probe_payload) == seed { seed = seed + 1 }
+    j = 0
+    loop {
+        when j >= n { break }
+        poke(probe_payload + j, seed + j % 26)
+        j = j + 1
+    }
+    poke(probe_payload + n, 0)
+    rc = mods_dispatch(probe_clip, probe_set, 0, probe_payload, mods_result, 256)
+    ? rc < 0 || mods_parse_int(mods_result) != n || clip_len_get() != n -> 0 - 1
+    -> rc
+}
+
+fn probe_field x {
+    putchar(32)
+    dev_num(x)
+}
+
+# Outside timed regions. Verify full contents and the NUL tail, including
+# unaligned payload lengths. Use a different byte sequence each invocation.
+fn probe_contents n {
+    k = 0
+    loop {
+        when k > n { break }
+        ? peek(clip_buf + k) != peek(probe_payload + k) -> 0
+        k = k + 1
+    }
+    -> 1
+}
+
+fn probe_metrics obs {
+    emit "DETAIL"
+    probe_field(peek32(obs + 168))
+    probe_field(peek32(obs + 172))
+    probe_field(peek32(obs + 180))
+    probe_field(peek64(obs + 184))
+    probe_field(peek64(obs + 232))
+    probe_field(peek64(obs + 240))
+    probe_field(fb_r64(vg_incumbent() + 40))
+    probe_field(fb_r64(fa_opt_base() + 48))
+    putchar(10)
+}
+
+fn probe_trace phase step n id refid {
+    idx = fr_find(id)
+    obs = fr_obs(idx)
+    other = fr_obs(fr_find(refid))
+    emit "OBS"
+    probe_field(phase)
+    probe_field(step)
+    probe_field(n)
+    probe_field(fr_epochs())
+    probe_field(fb_r64(fr_desc(idx) + 40))
+    probe_field(peek64(obs + 144))
+    probe_field(peek64(obs + 152))
+    probe_field(peek32(obs + 68))
+    probe_field(peek32(obs + 136))
+    probe_field(peek32(obs + 140))
+    probe_field(fr_budget_of(id))
+    probe_field(peek32(other + 68))
+    probe_field(fr_budget_of(refid))
+    probe_field(fb_r32(sp_desc(0) + 80))
+    putchar(10)
+    probe_metrics(obs)
+}
+
+fn probe_signals {
+    mods_init()
+    mc_text(probe_clip, 32, "clip")
+    mc_text(probe_set, 32, "set")
+    mc_text(probe_font, 32, "font")
+    mc_text(probe_status, 32, "status")
+    poke(probe_empty, 0)
+    ci = mods_find(probe_clip)
+    fi = mods_find(probe_font)
+    ? ci < 0 || fi < 0 -> 0 - 1
+    id = mods_id(ci)
+    refid = mods_id(fi)
+    ? fr_find(id) < 0 || fr_find(refid) < 0 -> 0 - 1
+    probe_trace(0, 0, 0, id, refid)
+    phase = 1
+    loop {
+        when phase > 6 { break }
+        j = 0
+        loop {
+            when j >= 12 { break }
+            n = 32
+            when phase == 2 { n = 12 + j * 7 }
+            when phase == 3 { n = 16 + (j % 2) * 64 }
+            when phase == 5 { n = 0 }
+            when n > 0 {
+                ? probe_write(n) < 0 -> 0 - 2
+                ? probe_contents(n) == 0 -> 0 - 6
+            }
+            ? mods_dispatch(probe_font, probe_status, 0, probe_empty, mods_result, 256) < 0 -> 0 - 3
+            fg_step(1)
+            probe_trace(phase, j + 1, n, id, refid)
+            j = j + 1
+        }
+        phase = phase + 1
+    }
+    -> 0
+}
+
+# Time equal, checked work inside QEMU. Serial I/O, boot, login, and printing
+# are outside each batch. Row 0 is warmup. Use the normal Fate-2 budget tick.
+fn probe_batches {
+    hz = bridge.freq()
+    ? hz <= 0 -> 0 - 4
+    r = 0
+    loop {
+        when r >= 9 { break }
+        bytes = 0
+        i = 0
+        t = bridge.ticks()
+        loop {
+            when i >= 256 { break }
+            n = 12 + (i % 12) * 7
+            ? probe_write(n) < 0 -> 0 - 5
+            bytes = bytes + n
+            i = i + 1
+            when i % 8 == 0 { fr_fate_loop_tick(fr_epochs() + 1) }
+        }
+        spent = bridge.ticks() - t
+        emit "BATCH"
+        probe_field(r)
+        probe_field(i)
+        probe_field(bytes)
+        probe_field(spent)
+        probe_field(hz)
+        putchar(10)
+        ? probe_contents(n) == 0 -> 0 - 7
+        probe_metrics(fr_obs(fr_find(mods_id(mods_find(probe_clip)))))
+        r = r + 1
+    }
+    -> 0
+}
+
+fn probe_run {
+    rc = probe_signals()
+    when rc == 0 { rc = probe_batches() }
+    emit "PROBE_END "
+    out rc
+}

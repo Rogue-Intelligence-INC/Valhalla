@@ -5,56 +5,187 @@ dhal_inited = 0
 dhal_backend = 2
 dhal_sw = 1024
 dhal_sh = 768
+dhal_pitch = 0
+dhal_bpp = 4
+dhal_fb_addr = 0
 dhal_frame_t0 = 0
 dhal_last_frame_us = 1000
 dhal_total_blit_px = 0
+dhal_frame_blit_px = 0
+dhal_frames = 0
+dhal_last_hash = 1469598103
 dhal_src_rx = 0
 dhal_src_ry = 0
 dhal_src_rw = 0
 dhal_src_rh = 0
 buf dhal_head_hash 8
 
-fn dhal_init {
-    ? dhal_inited == 1 -> 1
-    dhal_inited = 1
+fn dhal_reprobe {
     w = peek32(desk_win + 1024)
     h = peek32(desk_win + 1028)
     when w >= 320 && h >= 200 {
         dhal_sw = w
         dhal_sh = h
     }
+    dhal_pitch = peek32(desk_win + 1032)
+    dhal_fb_addr = peek32(desk_win + 1036)
+    bpp = peek32(desk_win + 1072)
+    when bpp == 3 || bpp == 4 { dhal_bpp = bpp } otherwise { dhal_bpp = 4 }
     m = peek32(desk_win + 1056)
-    when m == 2 || m == 3 { dhal_backend = 0 } otherwise { dhal_backend = 2 }
+    when m == 3 && dhal_fb_addr != 0 && dhal_pitch != 0 {
+        dhal_backend = 0
+    } otherwise {
+        when m == 2 { dhal_backend = 1 }
+        otherwise { dhal_backend = 2 }
+    }
+    -> dhal_backend
+}
+
+fn dhal_init {
+    ? dhal_inited == 1 -> 1
+    dhal_inited = 1
+    dhal_reprobe()
+    -> 1
+}
+
+fn dhal_set_backend b {
+    dhal_init()
+    when b == 0 {
+        when dhal_fb_addr != 0 && dhal_pitch != 0 { dhal_backend = 0 }
+        otherwise { dhal_backend = 2 }
+    }
+    when b == 1 { dhal_backend = 1 }
+    when b >= 2 { dhal_backend = 2 }
+    -> dhal_backend
+}
+
+fn dhal_begin_frame {
+    dhal_init()
+    dhal_frame_t0 = bridge.ticks()
+    dhal_frame_blit_px = 0
+    dhal_last_hash = 1469598103
     -> 1
 }
 
 fn dhal_present_rect surf_buf surf_w dst_x dst_y {
     dhal_init()
+    rx = dhal_src_rx
+    ry = dhal_src_ry
     rw = dhal_src_rw
     rh = dhal_src_rh
     ? rw <= 0 || rh <= 0 -> 0
+    when dst_x < 0 {
+        rx = rx - dst_x
+        rw = rw + dst_x
+        dst_x = 0
+    }
+    when dst_y < 0 {
+        ry = ry - dst_y
+        rh = rh + dst_y
+        dst_y = 0
+    }
     when dst_x + rw > dhal_sw { rw = dhal_sw - dst_x }
     when dst_y + rh > dhal_sh { rh = dhal_sh - dst_y }
     ? rw <= 0 || rh <= 0 -> 0
     px = rw * rh
+    ser_t0 = bridge.ticks()
+    when alg_ready() == 1 { alg_serial_enter(1, dhal_backend) }
+    dhal_frame_blit_px = dhal_frame_blit_px + px
     dhal_total_blit_px = dhal_total_blit_px + px
-    when dhal_backend == 0 {
-        y = 0
-        loop {
-            when y >= rh { break }
-            c = peek32(surf_buf + ((dhal_src_ry + y) * surf_w + dhal_src_rx) * 4)
-            val_layer(3, dst_x, dst_y + y, rw, 1, c, 0)
-            y = y + 1
+    h = dhal_last_hash
+    y = 0
+    loop {
+        when y >= rh { break }
+        srow = surf_buf + ((ry + y) * surf_w + rx) * 4
+        py = dst_y + y
+        when dhal_backend == 0 {
+            drow = dhal_fb_addr + py * dhal_pitch + dst_x * dhal_bpp
+            x = 0
+            loop {
+                when x >= rw { break }
+                rgb = peek32(srow + x * 4) % 16777216
+                h = (h * 16777619 + rgb + 1) % 2147483647
+                when dhal_bpp == 4 {
+                    hw_w32(drow + x * 4, rgb)
+                } otherwise {
+                    p3 = drow + x * 3
+                    hw_w8(p3, rgb % 256)
+                    hw_w8(p3 + 1, (rgb / 256) % 256)
+                    hw_w8(p3 + 2, (rgb / 65536) % 256)
+                }
+                x = x + 1
+            }
+        } otherwise {
+            when dhal_backend == 1 {
+                x = 0
+                loop {
+                    when x >= rw { break }
+                    run_x = x
+                    rgb = peek32(srow + x * 4) % 16777216
+                    h = (h * 16777619 + rgb + 1) % 2147483647
+                    x = x + 1
+                    loop {
+                        when x >= rw { break }
+                        nrgb = peek32(srow + x * 4) % 16777216
+                        when nrgb != rgb { break }
+                        h = (h * 16777619 + nrgb + 1) % 2147483647
+                        x = x + 1
+                    }
+                    gx = dst_x + run_x
+                    gw = x - run_x
+                    gl.rect gx py gw 1 rgb
+                }
+            } otherwise {
+                x = 0
+                loop {
+                    when x >= rw { break }
+                    rgb = peek32(srow + x * 4) % 16777216
+                    h = (h * 16777619 + rgb + 1) % 2147483647
+                    x = x + 1
+                }
+            }
         }
-    } otherwise {
-        poke32(dhal_head_hash, peek32(surf_buf + (dhal_src_ry * surf_w + dhal_src_rx) * 4))
+        y = y + 1
+    }
+    dhal_last_hash = h
+    poke32(dhal_head_hash, h)
+    when alg_ready() == 1 {
+        alg_serial_leave(1, dhal_backend, (bridge.ticks() - ser_t0) * 1000, 0)
     }
     -> px
 }
 
 fn dhal_end_frame px_drawn {
+    when dhal_backend == 1 { gl.present }
     us = (bridge.ticks() - dhal_frame_t0) * 1000
-    when us <= 0 { us = 250 + px_drawn / 8 }
+    when us <= 0 { us = 200 + px_drawn / 8 }
     dhal_last_frame_us = us
+    dhal_frames = dhal_frames + 1
     -> us
+}
+
+fn dhal_status_print {
+    dhal_init()
+    out "DisplayHAL backend="
+    when dhal_backend == 0 { out "vbe_lfb" }
+    when dhal_backend == 1 { out "virtio_gpu" }
+    when dhal_backend >= 2 { out "headless_fb" }
+    out " res="
+    out dhal_sw
+    out "x"
+    out dhal_sh
+    out " bpp="
+    bpp_bits = dhal_bpp * 8
+    out bpp_bits
+    out " frames="
+    out dhal_frames
+    out " total_px="
+    out dhal_total_blit_px
+    out " last_us="
+    out dhal_last_frame_us
+    out " hash="
+    out dhal_last_hash
+    out "
+"
+    -> 0
 }

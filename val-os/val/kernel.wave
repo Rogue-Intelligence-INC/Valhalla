@@ -18,6 +18,7 @@ use val/dev
 use val/fs
 use val/task_wal
 use val/svc_mgr
+use val/mods
 
 val_mode = 2
 val_batch = 1
@@ -136,7 +137,7 @@ fn val_large {
     val_driver_adapt()
     val_adapt_build()
     val_driver_live()
-    ok = 1
+    ok = ad_held == 0
     when fate.i() < 0 { ok = 0 }
     when fate.i() > 1000 { ok = 0 }
     when fate.e() < 0 { ok = 0 }
@@ -186,11 +187,15 @@ fn val_large {
             loop {
                 when i >= dev_count() { break }
                 rec = dev_rec(i)
-                k = 0
-                loop {
-                    when k >= 32 { break }
-                    poke(rec + k, peek(0x1212000 + i * 32 + k))
-                    k = k + 1
+                old_rec = 0x1212000 + i * 32
+                # Never resurrect a lost device or undo a freshly validated view.
+                when peek64(old_rec) == peek64(rec) && peek32(rec + 16) != 14 && peek32(rec + 16) != 15 && peek32(old_rec + 16) != 15 {
+                    k = 0
+                    loop {
+                        when k >= 32 { break }
+                        poke(rec + k, peek(old_rec + k))
+                        k = k + 1
+                    }
                 }
                 i = i + 1
             }
@@ -348,6 +353,7 @@ fn val_boot {
     svcmgr_boot_all()
     llm_boot()
     disp_gov_init()
+    mods_init()
     fg_boot_complete()
     timer_tick_sync()
     fadp_capture_good_and_save()
@@ -365,6 +371,7 @@ fn val_boot_quiet {
     svcmgr_boot_all()
     llm_boot()
     disp_gov_init()
+    mods_init()
     fg_boot_complete()
     timer_tick_sync()
     fadp_capture_good_and_save()

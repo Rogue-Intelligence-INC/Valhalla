@@ -1,22 +1,23 @@
+use bare/layout
 # Kernel-side mailboxes for the existing Wave service images.
 unified {
     i: 0.8
 }
 
-fn vn_ref table field -> peek64(table - 0x600000 + field * 8)
+fn vn_ref table field -> peek64(table - abi_data() + field * 8)
 
-fn vn_get32 table field -> peek32(vn_ref(table, field) - 0x600000)
-fn vn_get64 table field -> peek64(vn_ref(table, field) - 0x600000)
+fn vn_get32 table field -> peek32(vn_ref(table, field) - abi_data())
+fn vn_get64 table field -> peek64(vn_ref(table, field) - abi_data())
 fn vn_set32 table field value {
-    poke32(vn_ref(table, field) - 0x600000, value)
+    poke32(vn_ref(table, field) - abi_data(), value)
 }
 fn vn_set64 table field value {
-    poke64(vn_ref(table, field) - 0x600000, value)
+    poke64(vn_ref(table, field) - abi_data(), value)
 }
 
 fn vn_copy dst src bytes {
-    d = dst - 0x600000
-    s = src - 0x600000
+    d = dst - abi_data()
+    s = src - abi_data()
     i = 0
     loop {
         when i + 8 > bytes { break }
@@ -31,8 +32,8 @@ fn vn_copy dst src bytes {
 }
 
 fn vn_path dst src {
-    d = dst - 0x600000
-    s = src - 0x600000
+    d = dst - abi_data()
+    s = src - abi_data()
     i = 0
     when src != 0 {
         loop {
@@ -111,13 +112,13 @@ fn vn_leave_service table ring proc target {
 
 fn vn_mem_ptr p {
     ? p == 0 -> 0
-    ? p > 0 && p < 0x100000 -> p + 0x600000
+    ? p > 0 && p < 0x100000 -> p + abi_data()
     -> p
 }
 
 fn vn_user_path table dst src size {
     bare.call(vn_ref(table, 34), dst, src, size)
-    -> peek(dst - 0x600000) != 0
+    -> peek(dst - abi_data()) != 0
 }
 
 fn vn_policy table nr a b c {
@@ -127,8 +128,8 @@ fn vn_policy table nr a b c {
     vn_copy(vn_ref(table, 8), vn_regs(table, ring), 128)
     p0 = vn_ref(table, 30)
     p1 = vn_ref(table, 31)
-    poke(p0 - 0x600000, 0)
-    poke(p1 - 0x600000, 0)
+    poke(p0 - abi_data(), 0)
+    poke(p1 - abi_data(), 0)
     when nr == 2 || nr == 4 || nr == 80 || nr == 82 || nr == 83 || nr == 84 || nr == 87 || nr == 92 {
         ? vn_user_path(table, p0, a, 192) == 0 -> 0 - 1
     }
@@ -183,8 +184,8 @@ fn vn_policy table nr a b c {
     poke64(mb + 40, perm)
     poke64(mb + 48, kind)
     poke64(mb + 56, used)
-    vn_path(0x600000 + mb + 64, p0)
-    vn_path(0x600000 + mb + 256, p1)
+    vn_path(abi_data() + mb + 64, p0)
+    vn_path(abi_data() + mb + 256, p1)
     vn_set32(table, 4, 1)
     vn_call_service(table)
     vn_set32(table, 4, 0)
@@ -195,7 +196,7 @@ fn vn_policy table nr a b c {
 }
 
 fn vn_worker_memory table mem keep {
-    sm = mem - 0x600000
+    sm = mem - abi_data()
     when keep == 0 {
         i = 0
         loop {
@@ -228,7 +229,7 @@ fn vn_network table nr a b {
     name = vn_ref(table, 30)
     bounce = vn_ref(table, 31)
     when nr == 54 || nr == 65 {
-        when nr == 65 && a == 0 { poke(name - 0x600000, 0) }
+        when nr == 65 && a == 0 { poke(name - abi_data(), 0) }
         otherwise {
             p = vn_mem_ptr(a)
             when bare.call(vn_ref(table, 32)) != 0 {
@@ -237,19 +238,19 @@ fn vn_network table nr a b {
             vn_user_path(table, name, p, 96)
         }
     }
-    when nr == 55 { vn_copy(bounce, 0x640000, 3) }
-    when nr == 57 { vn_copy(bounce, 0x640000, vn_clamp_io(b)) }
+    when nr == 55 { vn_copy(bounce, abi_io(), 3) }
+    when nr == 57 { vn_copy(bounce, abi_io(), vn_clamp_io(b)) }
     mem = 0x3a00000
     bare.call(vn_ref(table, 21), 0x3800000, mem)
     vn_worker_memory(table, mem, vn_get32(table, 35))
     poke64(0x3020, 0)
-    mb = mem - 0x600000 + 0x3e000
+    mb = mem - abi_data() + 0x3e000
     io = mem + 0x40000
     poke64(mb, nr)
     poke64(mb + 8, a)
     poke64(mb + 16, b)
     poke64(mb + 24, 512)
-    when nr == 54 || nr == 65 { vn_path(mb + 0x600000 + 64, name) }
+    when nr == 54 || nr == 65 { vn_path(mb + abi_data() + 64, name) }
     when nr == 55 {
         poke64(mb + 16, b % 65536)
         poke64(mb + 24, 3)
@@ -269,7 +270,7 @@ fn vn_network table nr a b {
     vn_set32(table, 35, 1)
     vn_leave_service(table, ring, proc, proc)
     when (nr == 58 || nr == 63) && result > 0 {
-        vn_copy(0x640000, bounce, vn_clamp_io(result))
+        vn_copy(abi_io(), bounce, vn_clamp_io(result))
     }
     -> result
 }
@@ -285,14 +286,14 @@ fn vn_schedule table nr a b {
     poke64(0xe0008, 0)
     poke64(0xe0010, 0)
     poke32(0x30d8, vn_get32(table, 39))
-    mb = mem - 0x600000 + 0x3e000
+    mb = mem - abi_data() + 0x3e000
     poke64(mb, nr)
     poke64(mb + 8, a)
     poke64(mb + 16, b)
     vn_call_service(table)
     result = vn_get64(table, 10)
     when nr == 6 && result > 0 && result <= vn_ref(table, 40) {
-        vn_copy(vn_ref(table, 30), mb + 0x600000 + 64, vn_ref(table, 32))
+        vn_copy(vn_ref(table, 30), mb + abi_data() + 64, vn_ref(table, 32))
         vn_set32(table, 31, result)
     }
     vn_leave_service(table, ring, proc, proc)
@@ -314,7 +315,7 @@ fn vfs_native table nr a b c path other {
     vn_boot_memory(table)
 
     mb = 0x3e000
-    io = 0x640000
+    io = abi_io()
     n = vn_get64(table, 9)
     poke64(mb, nr)
     poke64(mb + 8, a)
@@ -322,9 +323,9 @@ fn vfs_native table nr a b c path other {
     poke64(mb + 24, c)
     poke64(mb + 32, vn_get32(table, 5))
     poke64(mb + 56, n)
-    vn_path(0x600000 + mb + 64, path)
+    vn_path(abi_data() + mb + 64, path)
     when other == 0 { other = vn_ref(table, 25) }
-    vn_path(0x600000 + mb + 256, other)
+    vn_path(abi_data() + mb + 256, other)
     when nr == 1 {
         when n > 4096 { n = 4096 }
         vn_copy(io, vn_ref(table, 11), n)
@@ -334,8 +335,8 @@ fn vfs_native table nr a b c path other {
     vn_set64(table, 10, 0 - 1)
     bare.call(vn_ref(table, 27))
     vn_copy(vn_ref(table, 11), io, 4096)
-    vn_path(vn_ref(table, 12), 0x600000 + mb + 64)
-    vn_path(vn_ref(table, 13), 0x600000 + mb + 256)
+    vn_path(vn_ref(table, 12), abi_data() + mb + 64)
+    vn_path(vn_ref(table, 13), abi_data() + mb + 256)
     vn_set64(table, 14, peek64(mb + 40))
     vn_set64(table, 15, peek64(mb + 48))
     vn_set64(table, 16, peek64(mb + 56))

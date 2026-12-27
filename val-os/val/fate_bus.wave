@@ -1,3 +1,4 @@
+use bare/layout
 # Decentralized FateBus: Directory Page + H-Block + O-Ring + P-DoubleBuf + Cert-Block.
 # Physically separated 4 KiB+ pages inside unused [0x2F00000, 0x3000000) window
 # (between MMU_POOL_END = 0x2F00000 and KSVC_CODE = 0x3000000).
@@ -14,11 +15,11 @@
 #   0x2F10000  O-Ring Table (64 x 4 KiB = 256 KiB): per-CPU lock-free ring pages
 #              indexed strictly by real APIC id via Directory lookup table.
 
-# ── Physical memory helpers (Wave M window base = 0x600000) ───────────
-fn fb_r32 phys -> peek32(phys - 0x600000)
-fn fb_w32 phys v { poke32(phys - 0x600000, v) }
-fn fb_r64 phys -> peek64(phys - 0x600000)
-fn fb_w64 phys v { poke64(phys - 0x600000, v) }
+# ── Physical memory helpers (Wave M window base = abi_data()) ───────────
+fn fb_r32 phys -> peek32(phys - abi_data())
+fn fb_w32 phys v { poke32(phys - abi_data(), v) }
+fn fb_r64 phys -> peek64(phys - abi_data())
+fn fb_w64 phys v { poke64(phys - abi_data(), v) }
 
 # ── Region bases ──────────────────────────────────────────────────────
 fn fb_dir_base -> 0x2F00000
@@ -381,8 +382,8 @@ fn fb_h_certify cmos_hi cmos_bad {
 
     # Tile budget in Wave address space; tile arena ends at 0xCF000
     cap = 0
-    when low_ram_end > 0x600000 + 0x100000 + 847872 {
-        cap = low_ram_end - 0x600000 - 0x100000
+    when low_ram_end > abi_data() + 0x100000 + 847872 {
+        cap = low_ram_end - abi_data() - 0x100000
         when cap > 847872 { cap = 847872 }
         when cap < 65536 { cap = 0 }
     }

@@ -1,0 +1,102 @@
+# Unicode/UTF-8 service (live module id=40).
+use val/module_contract
+
+unicode_ready = 0
+
+fn utf8_len b0 {
+    when b0 < 128 { -> 1 }
+    when b0 >= 194 && b0 <= 223 { -> 2 }
+    when b0 >= 224 && b0 <= 239 { -> 3 }
+    when b0 >= 240 && b0 <= 244 { -> 4 }
+    -> 1
+}
+
+fn utf8_decode addr {
+    b0 = peek(addr)
+    when b0 < 128 { -> b0 }
+    n = utf8_len(b0)
+    when n == 2 {
+        b1 = peek(addr + 1)
+        -> (b0 - 192) * 64 + (b1 - 128)
+    }
+    when n == 3 {
+        b1 = peek(addr + 1)
+        b2 = peek(addr + 2)
+        -> (b0 - 224) * 4096 + (b1 - 128) * 64 + (b2 - 128)
+    }
+    when n == 4 {
+        b1 = peek(addr + 1)
+        b2 = peek(addr + 2)
+        b3 = peek(addr + 3)
+        -> (b0 - 240) * 262144 + (b1 - 128) * 4096 + (b2 - 128) * 64 + (b3 - 128)
+    }
+    -> b0
+}
+
+fn utf8_encode cp dst {
+    when cp < 0 { cp = 63 }
+    when cp < 128 {
+        poke(dst, cp)
+        -> 1
+    }
+    when cp < 2048 {
+        poke(dst, 192 + cp / 64)
+        poke(dst + 1, 128 + cp - (cp / 64) * 64)
+        -> 2
+    }
+    when cp < 65536 {
+        poke(dst, 224 + cp / 4096)
+        poke(dst + 1, 128 + (cp / 64) - (cp / 4096) * 64)
+        poke(dst + 2, 128 + cp - (cp / 64) * 64)
+        -> 3
+    }
+    poke(dst, 240 + cp / 262144)
+    poke(dst + 1, 128 + (cp / 4096) - (cp / 262144) * 64)
+    poke(dst + 2, 128 + (cp / 64) - (cp / 4096) * 64)
+    poke(dst + 3, 128 + cp - (cp / 64) * 64)
+    -> 4
+}
+
+fn utf8_next addr {
+    -> addr + utf8_len(peek(addr))
+}
+
+fn utf8_cp_count addr limit {
+    i = 0
+    n = 0
+    loop {
+        when i >= limit { -> n }
+        c = peek(addr + i)
+        when c == 0 { -> n }
+        l = utf8_len(c)
+        i = i + l
+        n = n + 1
+    }
+    -> n
+}
+
+fn unicode_is_cjk cp {
+    when cp >= 19968 && cp <= 40959 { -> 1 }
+    when cp >= 12288 && cp <= 12351 { -> 1 }
+    when cp >= 65281 && cp <= 65376 { -> 1 }
+    -> 0
+}
+
+fn unicode_width cp {
+    when cp <= 0 { -> 0 }
+    when unicode_is_cjk(cp) == 1 { -> 2 }
+    -> 1
+}
+
+fn unicode_init {
+    when unicode_ready == 1 { -> 1 }
+    ? mc_declare(40, 9, 1, 256, 5, 1, "status") < 0 -> 0 - 1
+    unicode_ready = 1
+    -> 1
+}
+
+fn unicode_module op arg1 arg2 dst cap {
+    ? unicode_init() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, 1) }
+    -> 0 - 4
+}

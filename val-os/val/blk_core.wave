@@ -1,14 +1,15 @@
+use bare/layout
 # Native AHCI/NVMe transport for the boot-volume sector interface.
 unified {
     i: 0.8
 }
 
-fn blk_get addr -> peek64(addr - 0x600000)
-fn blk_read addr -> peek32(addr - 0x600000)
-fn blk_put addr value { poke64(addr - 0x600000, value) }
-fn blk_write addr value { poke32(addr - 0x600000, value) }
+fn blk_get addr -> peek64(addr - abi_data())
+fn blk_read addr -> peek32(addr - abi_data())
+fn blk_put addr value { poke64(addr - abi_data(), value) }
+fn blk_write addr value { poke32(addr - abi_data(), value) }
 fn blk_zero addr size {
-    pos = addr - 0x600000
+    pos = addr - abi_data()
     end = pos + size
     loop {
         ? pos == end -> 0
@@ -18,8 +19,8 @@ fn blk_zero addr size {
 }
 
 fn blk_copy dst src {
-    pos = dst - 0x600000
-    input = src - 0x600000
+    pos = dst - abi_data()
+    input = src - abi_data()
     end = pos + 512
     loop {
         ? pos == end -> 0

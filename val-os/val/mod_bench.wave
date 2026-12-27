@@ -1,0 +1,274 @@
+# Focused self-test for all 12 live modules + VFS Font/IME asset loaders.
+use val/mods
+use val/user
+use val/rights
+use val/app_compat
+use val/cred
+use val/fat
+use val/remote
+use val/update
+use val/font
+use val/ime
+use val/fs
+use val/surface
+use val/gfx2d
+use val/module_contract
+
+buf mb_bpb 512
+buf mb_key 32
+buf mb_val 48
+buf mb_out 64
+buf mb_path 64
+buf mb_data 128
+
+fn mb_write_file path_lit text_lit {
+    mc_text(mb_path, 64, path_lit)
+    n = mc_text(mb_data, 128, text_lit)
+    fd = vfs_open(mb_path, 577)
+    ? fd < 0 -> 0 - 1
+    vfs_write(fd, mb_data, n)
+    vfs_close(fd)
+    -> n
+}
+
+fn mb_surf_hash sid {
+    h = 2166136261
+    y = 0
+    loop {
+        when y >= 12 { break }
+        x = 0
+        loop {
+            when x >= 12 { break }
+            p = surf_get_px(sid, x, y)
+            h = (h * 33 + (p % 65536)) % 2147483647
+            x = x + 1
+        }
+        y = y + 1
+    }
+    -> h
+}
+
+fn mod_bench {
+    mods_init()
+    fail = 0
+    saved_uid = val_uid
+    out "=== MODBENCH START ===
+"
+
+    # 1) All 12 modules live
+    live = 0
+    i = 0
+    loop {
+        when i >= mods_cnt { break }
+        when mods_available(i) == 1 { live = live + 1 }
+        i = i + 1
+    }
+    out "  [1] modules total="
+    out mods_cnt
+    out " live="
+    out live
+    out "
+"
+    when mods_cnt != 12 || live != 12 { fail = 1 }
+
+    # 2) Rights + Cred + Update gating (non-root denied, root allowed)
+    val_uid = 1000
+    r_user = rights_can(4)
+    mc_text(mb_key, 32, "api_tok")
+    mc_text(mb_val, 48, "sec_99")
+    c_deny = cred_put(mb_key, mb_val)
+    u_deny = update_stage(2, 7777)
+
+    val_uid = 0
+    r_root = rights_can(4)
+    cred_clear()
+    c_slot = cred_put(mb_key, mb_val)
+    c_gl = cred_get(mb_key, mb_out, 64)
+    c_eq = 0
+    when c_gl == 6 && peek(mb_out) == 115 && peek(mb_out + 5) == 57 { c_eq = 1 }
+    c_del = cred_del(mb_key)
+    c_zero = 1
+    when peek(cred_slot(c_slot)) != 0 || peek(cred_slot(c_slot) + 24) != 0 || peek32(cred_slot(c_slot) + 64) != 0 { c_zero = 0 }
+
+    update_reset()
+    u_st = update_stage(2, 7777)
+    u_bad = update_verify(1111)
+    u_ok = update_verify(7777)
+    u_app = update_apply()
+    u_rb = update_rollback()
+    val_uid = saved_uid
+
+    out "  [2] rights/cred/update r_u="
+    out r_user
+    out " r_r="
+    out r_root
+    out " c_deny="
+    out c_deny
+    out " c_eq="
+    out c_eq
+    out " c_zero="
+    out c_zero
+    out " u_deny="
+    out u_deny
+    out " u_bad="
+    out u_bad
+    out " u_app="
+    out u_app
+    out " u_rb="
+    out u_rb
+    out "
+"
+    when r_user != 0 || r_root != 1 || c_deny != (0 - 3) || c_eq != 1 || c_del != 1 || c_zero != 1 {
+        when fail == 0 { fail = 2 }
+    }
+    when u_deny != (0 - 3) || u_st != 1 || u_bad != (0 - 2) || u_ok != 1 || u_app != 2 || u_rb != 1 {
+        when fail == 0 { fail = 3 }
+    }
+
+    # 3) Compat + FAT32 BPB + Remote session lifecycle
+    cm4 = compat_check_abi(4)
+    cm3 = compat_check_abi(3)
+
+    i = 0
+    loop {
+        when i >= 512 { break }
+        poke(mb_bpb + i, 0)
+        i = i + 1
+    }
+    # Invalid signature must fail (-2)
+    fat_bad = fat_probe_bpb(mb_bpb, 512)
+    # Valid synthetic FAT32 BPB: bps=512, spc=8, rsvd=32, nfats=2, tot32=655360, fatsz32=1024, sig=0x55AA
+    poke(mb_bpb + 11, 0)
+    poke(mb_bpb + 12, 2)
+    poke(mb_bpb + 13, 8)
+    poke(mb_bpb + 14, 32)
+    poke(mb_bpb + 16, 2)
+    poke(mb_bpb + 34, 10)
+    poke(mb_bpb + 37, 4)
+    poke(mb_bpb + 510, 85)
+    poke(mb_bpb + 511, 170)
+    fat_ok = fat_probe_bpb(mb_bpb, 512)
+    fat_lba_v = fat_data_lba
+
+    remote_clear()
+    rs = remote_open(42, 5901)
+    rp = remote_ping(rs)
+    rc = remote_close(rs)
+    ra = remote_active_count()
+
+    out "  [3] compat/fat/remote abi4="
+    out cm4
+    out " abi3="
+    out cm3
+    out " fat_bad="
+    out fat_bad
+    out " fat_ok="
+    out fat_ok
+    out " lba="
+    out fat_lba_v
+    out " rem="
+    out rs
+    out "/"
+    out rp
+    out "/"
+    out rc
+    out "/"
+    out ra
+    out "
+"
+    when cm4 != 1 || cm3 != 0 || fat_bad != (0 - 2) || fat_ok != 32 || fat_lba_v != 2080 {
+        when fail == 0 { fail = 4 }
+    }
+    when rs != 0 || rp != 1 || rc != 1 || ra != 0 {
+        when fail == 0 { fail = 5 }
+    }
+
+    # 4) VFS Font external glyph loader (codepoint 0x4E00 = 19968 = "一")
+    font_ext_clear()
+    surf_reset_pools()
+    s_fb = surf_create(16, 16, 1, 0)
+    gfx_fill_rect(s_fb, 0, 0, 16, 16, 0)
+    font_draw_cp(s_fb, 2, 2, 19968, px_argb(255, 255, 255, 255))
+    h_fallback = mb_surf_hash(s_fb)
+
+    fw = mb_write_file("/tmp_font.txt", "19968:0,0,0,255,255,0,0,0
+")
+    mc_text(mb_path, 64, "/tmp_font.txt")
+    fl = font_load_vfs(mb_path)
+    fhas = font_cjk_has(19968)
+    gfx_fill_rect(s_fb, 0, 0, 16, 16, 0)
+    font_draw_cp(s_fb, 2, 2, 19968, px_argb(255, 255, 255, 255))
+    h_loaded = mb_surf_hash(s_fb)
+    surf_reset_pools()
+
+    out "  [4] vfs_font wr="
+    out fw
+    out " loaded="
+    out fl
+    out " has="
+    out fhas
+    out " h_fb="
+    out h_fallback
+    out " h_ext="
+    out h_loaded
+    out "
+"
+    when fw <= 0 || fl != 1 || fhas != 1 || h_loaded == h_fallback {
+        when fail == 0 { fail = 6 }
+    }
+
+    # 5) VFS IME user lexicon load, select (adaptive weight boost), save & reload
+    ime_ulex_clear()
+    iw = mb_write_file("/tmp_ime.txt", "valos:20320:22909:10
+")
+    mc_text(mb_path, 64, "/tmp_ime.txt")
+    il = ime_load_vfs(mb_path)
+    ime_set_mode(1)
+    ime_feed_key(118)
+    ime_feed_key(97)
+    ime_feed_key(108)
+    ime_feed_key(111)
+    ime_feed_key(115)
+    icnt = ime_cand_count()
+    icp = ime_cand_cp(0)
+    isel = ime_select(0)
+    wt_boost = ime_ulex_weight(0)
+    mc_text(mb_path, 64, "/tmp_ime_out.txt")
+    isav = ime_save_vfs(mb_path)
+    ime_ulex_clear()
+    irel = ime_load_vfs(mb_path)
+    wt_pers = ime_ulex_weight(0)
+    ime_set_mode(0)
+
+    out "  [5] vfs_ime loaded="
+    out il
+    out " cands="
+    out icnt
+    out " cp="
+    out icp
+    out " sel="
+    out isel
+    out " wt="
+    out wt_boost
+    out " saved="
+    out isav
+    out " reloaded="
+    out irel
+    out " wt_pers="
+    out wt_pers
+    out "
+"
+    when iw <= 0 || il != 1 || icnt < 1 || icp != 20320 || isel != 2 || wt_boost <= 10 || isav != 1 || irel != 1 || wt_pers != wt_boost {
+        when fail == 0 { fail = 7 }
+    }
+
+    when fail == 0 { out "MODBENCH PASS
+" }
+    otherwise {
+        out "MODBENCH FAIL code="
+        out fail
+        out "
+"
+    }
+    -> fail
+}

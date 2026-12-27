@@ -27,7 +27,6 @@ use val/math
 fn sp_base -> 0x2F50000
 fn sp_pool_base -> 0x2F60000
 fn sp_pool_cap -> 655360
-fn sp_chunk_size -> 4096
 fn sp_max_spaces -> 32
 fn sp_max_chunks -> 160
 
@@ -95,6 +94,7 @@ fn sp_ensure_init {
     loop {
         when i >= sp_max_spaces() { break }
         d = sp_desc(i)
+        fb_w32(sp_offload_meta(i) + 48, 0)
         fb_w32(d + 0, i)
         fb_w32(d + 4, 0)
         fb_w64(d + 8, 0)
@@ -227,13 +227,51 @@ fn sp_alloc_chunk sid {
     -> 0
 }
 
+# A realized Tile page stays pinned until its view no longer addresses it.
+# The head is the newest extent, so existing logical indices survive growth.
+fn sp_mapped sid -> fb_r32(sp_offload_meta(sid) + 48)
+# Placement and commit must see the same supply. Only full private pages
+# consume extents. Edge fragments are already backed by Wave linear memory.
+fn sp_tile_free sid base span bump {
+    ? span <= bump -> 0
+    sb = sp_base()
+    ? fb_r32(sb) != 0x53504143 -> 0
+    page = sp_chunk_size()
+    first = sp_pages(base)
+    last = (base + span) / page
+    supply = fb_r32(sp_desc(sid) + 44) + fb_r32(sb + 20) - fb_r32(sb + 16)
+    when first + supply < last {
+        span = (first + supply) * page - base
+    }
+    ? span <= bump -> 0
+    -> span - bump
+}
+fn sp_place_choice -> 0x1213018
+fn sp_place_ready -> sp_place_choice() + 4
+fn sp_page_at sid index {
+    d = sp_desc(sid)
+    n = fb_r32(d + 44)
+    ? index < 0 || index >= n -> 0
+    e = fb_r32(d + 40)
+    loop {
+        ? e >= sp_max_chunks() -> 0
+        ep = sp_ext(e)
+        ? fb_r32(ep + 16) != sid || fb_r32(ep + 20) != 1 -> 0
+        n = n - 1
+        ? n == index -> fb_r64(ep)
+        e = fb_r32(ep + 28)
+    }
+}
 fn sp_grow sid n_chunks {
+    sb = sp_base()
+    ? sid < 0 || sid >= sp_max_spaces() || n_chunks <= 0 -> 0
+    ? n_chunks > fb_r32(sb + 20) - fb_r32(sb + 16) -> 0
     last = 0
     i = 0
     loop {
         when i >= n_chunks { break }
         pa = sp_alloc_chunk(sid)
-        when pa == 0 { break }
+        ? pa == 0 -> 0
         last = pa
         i = i + 1
     }
@@ -249,9 +287,11 @@ fn sp_reclaim_gen sid min_chunks {
     # Hard invariant: never reclaim while readers > 0
     ? fb_r32(d + 32) != 0 -> 0
     cnt = fb_r32(d + 44)
+    pinned = sp_mapped(sid)
+    when min_chunks < pinned { min_chunks = pinned }
     ? cnt <= min_chunks -> 0
     used = fb_r64(d + 16)
-    need_chunks = (used + sp_chunk_size() - 1) / sp_chunk_size()
+    need_chunks = sp_pages(used)
     when need_chunks < min_chunks { need_chunks = min_chunks }
     ? cnt <= need_chunks -> 0
 
@@ -487,17 +527,18 @@ fn sp_apply_all i_m e_m r_m {
         when i >= 4 { break }
         # Sync logical usage from TILE pool descriptor
         bump = peek64(888960 + i * 32 + 16)
+        fb_w64(sp_desc(i) + 8, peek64(888960 + i * 32 + 8))
         sp_set_used(i, bump)
         sp_solve_four_elements(i, i_m, e_m, r_m)
         d = sp_desc(i)
         backed = fb_r64(d + 48)
-        # Grow independently if logical usage approaches realized backing
-        when bump + 1024 > backed && backed < 65536 {
-            sp_grow(i, 1)
+        missing = sp_pages(bump) - fb_r32(d + 44)
+        when missing > 0 {
+            sp_grow(i, missing)
             sp_solve_four_elements(i, i_m, e_m, r_m)
         }
         # Reclaim idle chunks safely when readers == 0 and over-provisioned
-        when fb_r32(d + 32) == 0 && fb_r32(d + 44) > 2 && bump + 8192 < backed {
+        when fb_r32(d + 32) == 0 && fb_r32(d + 44) > 2 && bump + 2 * sp_chunk_size() < backed {
             sp_reclaim_gen(i, 1)
         }
         i = i + 1
@@ -636,7 +677,7 @@ fn sp_offload_idle idle_thresh {
         d = sp_desc(sid)
         om = sp_offload_meta(sid)
         ecnt = fb_r32(d + 44)
-        when fb_r32(d + 4) != 0 && fb_r32(d + 32) == 0 && fb_r32(om + 8) == 0 && ecnt > 0 {
+        when fb_r32(d + 4) != 0 && fb_r32(d + 32) == 0 && sp_mapped(sid) == 0 && fb_r32(om + 8) == 0 && ecnt > 0 {
             last_ep = fb_r64(om + 0)
             when cur_ep - last_ep >= idle_thresh {
                 head = fb_r32(d + 40)

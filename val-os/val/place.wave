@@ -4,8 +4,7 @@ use val/space
 fn place_free idx {
     size = peek64(888960 + idx * 32 + 8)
     bump = peek64(888960 + idx * 32 + 16)
-    ? size <= bump -> 0
-    -> size - bump
+    -> sp_tile_free(idx, peek64(888960 + idx * 32), size, bump)
 }
 
 # ── 有界有序选择（同上通用形式的另一个实例）───────────────────
@@ -14,7 +13,7 @@ fn place_free idx {
 #   I 输入     need 尺寸、hits 历史、结构指向 mode(+0x1213020)
 #   K 约束     free(池) >= need，否则该池不进入候选
 #   F 算子     选择（解集由 K 过滤后通常单点）
-#   W 输出     池号(+0x1213018) 与有效标记(+0x121301c)
+#   W 输出     池号(+sp_place_choice()) 与有效标记(+sp_place_ready())
 #   R 返回     池号或 -1
 #   T 时序     每请求一次
 # 序参数     轮转序：score ↓ → free ↓ → (idx == ticks % 4) → idx
@@ -78,8 +77,8 @@ fn place_pool need hits {
         idx = idx + 1
     }
     ? best < 0 -> 0 - 1
-    poke32(0x1213018, best)
-    poke32(0x121301c, 1)
+    poke32(sp_place_choice(), best)
+    poke32(sp_place_ready(), 1)
     -> best
 }
 

@@ -1,0 +1,1631 @@
+# Val-OS Layer 2: Software Packaging Manifest & App Runtime Framework.
+# Declares MOD_APPRUN (id=11, kind=8) into Fate Registry.
+use val/rights
+use val/mods
+use val/ipc_bus
+use val/surface
+use val/gfx2d
+use val/compositor
+use val/disp_governor
+use val/fate_registry
+use val/fate_app
+use val/syslog
+use val/clipboard
+use val/unicode
+use val/font
+use val/ime
+use val/alg_group
+use val/proc
+
+app_inited = 0
+app_next_id = 1
+# 16 package manifest slots x 128 B = 2048 B
+buf app_pkgs 2048
+# 8 running app instance slots x 128 B = 1024 B
+buf app_insts 1024
+buf app_ev_rx 96
+# 8 cross-process bridge slots x 64 B = 512 B
+buf app_bridges 512
+buf app_bridge_tx 64
+buf app_bridge_tel 32
+buf app_vfs_buf 1024
+buf app_vfs_key 24
+buf app_vfs_name 32
+buf app_vfs_entry 32
+app_next_vfs_pkg = 500
+
+fn app_pkg_desc i -> app_pkgs + i * 128
+fn app_inst_desc i -> app_insts + i * 128
+fn app_bridge_desc i -> app_bridges + i * 64
+
+fn app_runtime_init {
+    ? app_inited == 1 -> 1
+    app_inited = 1
+    i = 0
+    loop {
+        when i >= 2048 { break }
+        poke(app_pkgs + i, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 1024 { break }
+        poke(app_insts + i, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 512 { break }
+        poke(app_bridges + i, 0)
+        i = i + 1
+    }
+    app_next_id = 1
+    mods_init()
+    ipcbus_init()
+    surf_init()
+    comp_init()
+    disp_gov_init()
+    fr_declare(11, 8, 32, 4096, 1000)
+    fr_set_caps(11, 4, 3, "pkg,launch,focus,kill,budget")
+    syslog_write(1, 11, 100, "app_runtime ready")
+    -> 1
+}
+
+fn app_mod_is_live lit {
+    mods_init()
+    i = 0
+    loop {
+        when i >= mods_cnt { break }
+        when mods_match(mods_slot(i), lit) == 1 && mods_available(i) > 0 { -> 1 }
+        i = i + 1
+    }
+    -> 0
+}
+
+# Check module dependency bitmask against live mods catalog:
+# 1=font, 2=clip, 4=ime, 8=time, 16=power, 32=unicode
+fn app_pkg_check_deps mask {
+    when (mask % 2) != 0 && app_mod_is_live("font") == 0 { -> 0 - 1 }
+    when ((mask / 2) % 2) != 0 && app_mod_is_live("clip") == 0 { -> 0 - 2 }
+    when ((mask / 4) % 2) != 0 && app_mod_is_live("ime") == 0 { -> 0 - 4 }
+    when ((mask / 8) % 2) != 0 && app_mod_is_live("time") == 0 { -> 0 - 8 }
+    when ((mask / 16) % 2) != 0 && app_mod_is_live("power") == 0 { -> 0 - 16 }
+    when ((mask / 32) % 2) != 0 && app_mod_is_live("unicode") == 0 { -> 0 - 32 }
+    when ((mask / 64) % 2) != 0 && app_mod_is_live("fat") == 0 { -> 0 - 64 }
+    when ((mask / 128) % 2) != 0 && app_mod_is_live("cred") == 0 { -> 0 - 128 }
+    when ((mask / 256) % 2) != 0 && app_mod_is_live("update") == 0 { -> 0 - 256 }
+    when ((mask / 512) % 2) != 0 && app_mod_is_live("compat") == 0 { -> 0 - 512 }
+    when ((mask / 1024) % 2) != 0 && app_mod_is_live("remote") == 0 { -> 0 - 1024 }
+    when ((mask / 2048) % 2) != 0 && app_mod_is_live("rights") == 0 { -> 0 - 2048 }
+    when ((mask / 4096) % 2) != 0 { -> 0 - 4096 }
+    -> 1
+}
+
+fn app_pkg_find pkg_id {
+    app_runtime_init()
+    i = 0
+    loop {
+        when i >= 16 { break }
+        p = app_pkg_desc(i)
+        when peek32(p) != 0 && peek32(p + 4) == pkg_id { -> i }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn app_pkg_register pkg_id abi_ver caps_mask mod_deps_mask name entry {
+    app_runtime_init()
+    ? pkg_id <= 0 -> 0 - 1
+    slot = app_pkg_find(pkg_id)
+    when slot < 0 {
+        i = 0
+        loop {
+            when i >= 16 { break }
+            when peek32(app_pkg_desc(i)) == 0 {
+                slot = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    ? slot < 0 -> 0 - 1
+    p = app_pkg_desc(slot)
+    poke32(p + 0, 1)
+    poke32(p + 4, pkg_id)
+    poke32(p + 8, abi_ver)
+    poke32(p + 12, caps_mask)
+    poke32(p + 16, mod_deps_mask)
+    poke32(p + 20, 2)
+    poke32(p + 24, 128)
+    poke32(p + 28, 16000)
+    lc_put_str(p + 32, 0, 31, name)
+    lc_put_str(p + 64, 0, 31, entry)
+    -> slot
+}
+
+fn app_pkg_set_budget pkg_id fx_tier_cap mem_kb frame_us {
+    slot = app_pkg_find(pkg_id)
+    ? slot < 0 -> 0
+    p = app_pkg_desc(slot)
+    poke32(p + 20, m_clamp(fx_tier_cap, 0, 3))
+    poke32(p + 24, mem_kb)
+    when frame_us < 1000 { frame_us = 16000 }
+    poke32(p + 28, frame_us)
+    -> 1
+}
+
+# Returns 1 if valid, or negative error code:
+# -1=not_found, -2=bad_abi, -100-cap=denied_cap, -200-dep=missing_mod_dep
+fn app_pkg_validate_uid pkg_id uid {
+    slot = app_pkg_find(pkg_id)
+    ? slot < 0 -> 0 - 1
+    p = app_pkg_desc(slot)
+    ? peek32(p + 8) != 4 -> 0 - 2
+    rc = rights_check_mask(uid, peek32(p + 12))
+    ? rc < 0 -> (0 - 100) + rc
+    dc = app_pkg_check_deps(peek32(p + 16))
+    ? dc < 0 -> (0 - 200) + dc
+    -> 1
+}
+
+fn app_pkg_validate pkg_id -> app_pkg_validate_uid(pkg_id, rights_uid())
+
+fn app_inst_find app_id {
+    app_runtime_init()
+    ? app_id <= 0 -> 0 - 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = app_inst_desc(i)
+        st = peek32(d)
+        when st != 0 && st != 6 && peek32(d + 4) == app_id { -> i }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn app_count_active {
+    app_runtime_init()
+    c = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        st = peek32(app_inst_desc(i))
+        when st != 0 && st != 6 { c = c + 1 }
+        i = i + 1
+    }
+    -> c
+}
+
+fn app_pkg_count {
+    app_runtime_init()
+    c = 0
+    i = 0
+    loop {
+        when i >= 16 { break }
+        when peek32(app_pkg_desc(i)) != 0 { c = c + 1 }
+        i = i + 1
+    }
+    -> c
+}
+
+# Instance state codes: 0=FREE 1=LAUNCHING 2=RUNNING 3=FOCUSED 4=BACKGROUND 5=SUSPENDED 6=EXITED
+fn app_launch_uid pkg_id uid x y w h {
+    z = 2
+    app_runtime_init()
+    vc = app_pkg_validate_uid(pkg_id, uid)
+    ? vc != 1 -> vc
+    pslot = app_pkg_find(pkg_id)
+    p = app_pkg_desc(pslot)
+    slot = 0 - 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        when peek32(app_inst_desc(i)) == 0 {
+            slot = i
+            break
+        }
+        i = i + 1
+    }
+    ? slot < 0 -> 0 - 9
+    aid = app_next_id
+    app_next_id = app_next_id + 1
+    d = app_inst_desc(slot)
+    poke32(d + 0, 1)
+    poke32(d + 4, aid)
+    poke32(d + 8, pkg_id)
+    poke32(d + 12, 1000 + aid)
+    poke32(d + 16, uid)
+
+    sid = surf_create_owned(w, h, z, 0, aid)
+    when sid < 0 {
+        poke32(d + 0, 0)
+        -> 0 - 10
+    }
+    surf_set_pos(sid, x, y, z)
+    wid = comp_add_win(sid, 2, z, "")
+    when wid < 0 {
+        surf_free_by_owner(aid)
+        poke32(d + 0, 0)
+        -> 0 - 11
+    }
+    # Copy package name into compositor window title (+40)
+    wd = comp_desc(wid)
+    j = 0
+    loop {
+        when j >= 31 { break }
+        ch = peek(p + 32 + j)
+        poke(wd + 40 + j, ch)
+        when ch == 0 { break }
+        j = j + 1
+    }
+    poke(wd + 40 + j, 0)
+
+    fx_cap = peek32(p + 20)
+    comp_set_owner(wid, aid)
+    comp_set_fx_cap(wid, fx_cap)
+
+    topic = 20 + slot
+    ipcbus_create_topic(topic, "app.ev")
+    ipcbus_subscribe(topic, 11)
+    comp_set_ipc_topic(wid, topic)
+
+    poke32(d + 20, wid)
+    poke32(d + 24, sid)
+    poke32(d + 28, topic)
+    poke32(d + 32, peek32(p + 12))
+    poke32(d + 36, fx_cap)
+    poke32(d + 40, fx_cap)
+    poke32(d + 44, peek32(p + 28))
+    poke32(d + 48, 0)
+    poke32(d + 52, 0)
+    poke32(d + 56, 11)
+    poke32(d + 60, 0)
+    poke32(d + 64, 0)
+    poke32(d + 68, 0)
+    poke32(d + 0, 2)
+    fr_report_usage(11, w * h * 4, 50, 0)
+    -> aid
+}
+
+fn app_launch pkg_id x y w h -> app_launch_uid(pkg_id, rights_uid(), x, y, w, h)
+
+fn app_set_z app_id z {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0
+    d = app_inst_desc(s)
+    wid = peek32(d + 20)
+    sid = peek32(d + 24)
+    poke32(surf_desc(sid) + 24, z)
+    poke32(comp_desc(wid) + 12, z)
+    comp_force_full = 1
+    -> 1
+}
+
+fn app_win_of app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    -> peek32(app_inst_desc(s) + 20)
+}
+
+fn app_surf_of app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    -> peek32(app_inst_desc(s) + 24)
+}
+
+fn app_state_of app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0
+    -> peek32(app_inst_desc(s) + 0)
+}
+
+fn app_fx_cap_of app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    -> peek32(app_inst_desc(s) + 36)
+}
+
+fn app_focus app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0
+    d = app_inst_desc(s)
+    ? peek32(d) == 5 -> 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        when i != s {
+            di = app_inst_desc(i)
+            when peek32(di) == 3 {
+                poke32(di, 4)
+                comp_emit_ev(peek32(di + 28), peek32(di + 4), 4, 0, 0)
+            }
+        }
+        i = i + 1
+    }
+    poke32(d, 3)
+    comp_set_focus(peek32(d + 20))
+    comp_emit_ev(peek32(d + 28), app_id, 4, 1, 0)
+    -> 1
+}
+
+fn app_suspend app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0
+    d = app_inst_desc(s)
+    wid = peek32(d + 20)
+    poke32(d, 5)
+    comp_set_visible(wid, 0)
+    when comp_focused_wid == wid { comp_focused_wid = 0 - 1 }
+    -> 1
+}
+
+fn app_resume app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0
+    d = app_inst_desc(s)
+    ? peek32(d) != 5 -> 0
+    poke32(d, 2)
+    comp_set_visible(peek32(d + 20), 1)
+    -> 1
+}
+
+fn app_kill app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0
+    d = app_inst_desc(s)
+    poke32(d, 6)
+    topic = peek32(d + 28)
+    # Drain any unread IPC events on this app's topic
+    k = 0
+    loop {
+        when k >= 32 { break }
+        when ipcbus_recv(topic, app_ev_rx, 96) < 0 { break }
+        k = k + 1
+    }
+    comp_destroy_by_owner(app_id)
+    surf_free_by_owner(app_id)
+    bd = app_bridge_desc(s)
+    bj = 0
+    loop {
+        when bj >= 64 { break }
+        poke(bd + bj, 0)
+        bj = bj + 1
+    }
+    j = 0
+    loop {
+        when j >= 128 { break }
+        poke(d + j, 0)
+        j = j + 1
+    }
+    -> 1
+}
+
+fn app_exit app_id -> app_kill(app_id)
+
+fn app_poll_event app_id out_buf out_cap {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    d = app_inst_desc(s)
+    n = ipcbus_recv(peek32(d + 28), out_buf, out_cap)
+    when n >= 0 {
+        poke32(d + 52, peek32(d + 52) + 1)
+    }
+    -> n
+}
+
+# Per-app Fate resource budget tick: auto-throttles overloaded app's fx_tier_cap
+# without penalizing other well-behaved apps, and recovers smoothly when load drops.
+fn app_tick_budget app_id frame_us {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    d = app_inst_desc(s)
+    when frame_us < 1 { frame_us = 1 }
+    poke32(d + 48, peek32(d + 48) + 1)
+    poke32(d + 68, frame_us)
+    budget = peek32(d + 44)
+    cur_cap = peek32(d + 36)
+    max_cap = peek32(d + 40)
+    wid = peek32(d + 20)
+    flim = fa_module_limit()
+    fr_report_usage(11, 16, frame_us, cur_cap)
+    when frame_us > (budget * 12) / 10 {
+        poke32(d + 60, peek32(d + 60) + 1)
+        poke32(d + 64, 0)
+        when cur_cap > 1 {
+            cur_cap = cur_cap - 1
+            poke32(d + 36, cur_cap)
+            comp_set_fx_cap(wid, cur_cap)
+        }
+    } otherwise {
+        when frame_us < (budget * 80) / 100 {
+            ok = peek32(d + 64) + 1
+            poke32(d + 60, 0)
+            when ok >= 2 && cur_cap < max_cap {
+                cur_cap = cur_cap + 1
+                poke32(d + 36, cur_cap)
+                comp_set_fx_cap(wid, cur_cap)
+                ok = 0
+            }
+            poke32(d + 64, ok)
+        }
+    }
+    -> cur_cap
+}
+
+fn app_status_print {
+    app_runtime_init()
+    out "AppRuntime pkgs="
+    out app_pkg_count()
+    out " active="
+    out app_count_active()
+    out " wins="
+    out comp_win_count()
+    out " surfs="
+    out surf_count_active()
+    out " focused_wid="
+    out comp_focused_wid
+    out " fate_lim="
+    out fa_module_limit()
+    out "
+"
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = app_inst_desc(i)
+        st = peek32(d)
+        when st != 0 && st != 6 {
+            out "  app="
+            out peek32(d + 4)
+            out " pkg="
+            out peek32(d + 8)
+            out " st="
+            out st
+            out " win="
+            out peek32(d + 20)
+            out " surf="
+            out peek32(d + 24)
+            out " fx="
+            out peek32(d + 36)
+            out "/"
+            out peek32(d + 40)
+            out " ev="
+            out peek32(d + 52)
+            out " frames="
+            out peek32(d + 48)
+            out "
+"
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn app_runtime_bench {
+    app_runtime_init()
+    fail = 0
+    out "APPBENCH start
+"
+
+    # 1) Package registration & ABI / rights / module-dependency validation
+    app_pkg_register(1, 4, 193, 3, "alpha_card", "/app/alpha")
+    app_pkg_set_budget(1, 3, 256, 16000)
+    app_pkg_register(2, 4, 197, 5, "beta_term", "/app/beta")
+    app_pkg_set_budget(2, 2, 128, 16000)
+    app_pkg_register(3, 3, 193, 1, "bad_abi", "/app/badabi")
+    app_pkg_register(4, 4, 25, 1, "priv_tool", "/app/priv")
+    app_pkg_register(5, 4, 193, 4096, "bad_dep", "/app/baddep")
+
+    v1 = app_pkg_validate_uid(1, 1000)
+    v2 = app_pkg_validate_uid(2, 1000)
+    v3 = app_pkg_validate_uid(3, 1000)
+    v4_user = app_pkg_validate_uid(4, 1000)
+    v4_root = app_pkg_validate_uid(4, 0)
+    v5 = app_pkg_validate_uid(5, 1000)
+    out "  [1] pkg_validate v1="
+    out v1
+    out " v2="
+    out v2
+    out " bad_abi="
+    out v3
+    out " priv_user="
+    out v4_user
+    out " priv_root="
+    out v4_root
+    out " bad_dep="
+    out v5
+    out "
+"
+    when v1 != 1 || v2 != 1 || v3 != (0 - 2) || v4_user != (0 - 104) || v4_root != 1 || v5 != (0 - 4296) {
+        fail = 1
+    }
+
+    # 2) Clean pool & launch 2 packaged apps with owned surfaces, windows & IPC topics
+    surf_reset_pools()
+    comp_inited = 0
+    comp_init()
+    a1 = app_launch_uid(1, 1000, 10, 10, 80, 50)
+    a2 = app_launch_uid(2, 1000, 100, 10, 80, 50)
+    app_set_z(a2, 3)
+    w1 = app_win_of(a1)
+    w2 = app_win_of(a2)
+    s1 = app_surf_of(a1)
+    s2 = app_surf_of(a2)
+    when a1 <= 0 || a2 <= 0 || app_count_active() != 2 || comp_win_count() != 2 || surf_count_active() != 2 {
+        when fail == 0 { fail = 2 }
+    }
+    when comp_win_owner(w1) != a1 || comp_win_owner(w2) != a2 || surf_owner(s1) != a1 || surf_owner(s2) != a2 {
+        when fail == 0 { fail = 3 }
+    }
+    gfx_fill_grad_v(s1, 0, 0, 80, 50, 0x3366AA, 0x112244)
+    comp_set_opacity(w1, 210)
+    comp_set_fx(w1, 3, 0)
+    gfx_fill_rounded_rect(s2, 0, 0, 80, 50, 6, px_rgb(40, 180, 120))
+    comp_set_opacity(w2, 255)
+    comp_set_fx(w2, 12, 6)
+    out "  [2] launch a1="
+    out a1
+    out "(w="
+    out w1
+    out ",s="
+    out s1
+    out ") a2="
+    out a2
+    out "(w="
+    out w2
+    out ",s="
+    out s2
+    out ") active="
+    out app_count_active()
+    out "
+"
+
+    # 3) Focus switching & unified input/IPC routing (pointer=1, key=2, IME=3)
+    app_focus(a1)
+    n_f1 = app_poll_event(a1, app_ev_rx, 96)
+    f1_ok = lc_buf_eq_str(app_ev_rx, "E4:1:0")
+    hit_w = comp_route_input(1, 120, 25)
+    comp_route_input(2, 65, 1)
+    comp_route_input(3, 20013, 0)
+    e1_ok = 0
+    e2_ok = 0
+    e3_ok = 0
+    when app_poll_event(a2, app_ev_rx, 96) > 0 { e1_ok = lc_buf_eq_str(app_ev_rx, "E1:120:25") }
+    when app_poll_event(a2, app_ev_rx, 96) > 0 { e2_ok = lc_buf_eq_str(app_ev_rx, "E2:65:1") }
+    when app_poll_event(a2, app_ev_rx, 96) > 0 { e3_ok = lc_buf_eq_str(app_ev_rx, "E3:20013:0") }
+    a1_leak = app_poll_event(a1, app_ev_rx, 96)
+    out "  [3] input_ipc hit_w="
+    out hit_w
+    out " f1="
+    out f1_ok
+    out " ptr="
+    out e1_ok
+    out " key="
+    out e2_ok
+    out " ime="
+    out e3_ok
+    out " bg_empty="
+    out a1_leak
+    out "
+"
+    when hit_w != w2 || f1_ok != 1 || e1_ok != 1 || e2_ok != 1 || e3_ok != 1 || a1_leak != (0 - 1) {
+        when fail == 0 { fail = 4 }
+    }
+
+    # 4) Compositor present + per-app Fate budget throttling & recovery
+    disp_gov_set(1, 1)
+    disp_gov_set(4, 3)
+    us1 = comp_present()
+    h1 = dhal_last_hash
+    c_a1_0 = app_fx_cap_of(a1)
+    c_a2_0 = app_fx_cap_of(a2)
+    c_a1_1 = app_tick_budget(a1, 25000)
+    c_a1_2 = app_tick_budget(a1, 25000)
+    c_a2_1 = app_tick_budget(a2, 8000)
+    us2 = comp_present()
+    h2 = dhal_last_hash
+    app_tick_budget(a1, 8000)
+    c_a1_r1 = app_tick_budget(a1, 8000)
+    app_tick_budget(a1, 8000)
+    c_a1_r2 = app_tick_budget(a1, 8000)
+    out "  [4] fate_budget a1:"
+    out c_a1_0
+    out "->"
+    out c_a1_1
+    out "->"
+    out c_a1_2
+    out "->rec:"
+    out c_a1_r1
+    out "->"
+    out c_a1_r2
+    out " a2:"
+    out c_a2_0
+    out "->"
+    out c_a2_1
+    out " present_us="
+    out us1
+    out "/"
+    out us2
+    out " hash="
+    out h1
+    out "/"
+    out h2
+    out "
+"
+    when c_a1_0 != 3 || c_a1_1 != 2 || c_a1_2 != 1 || c_a1_r1 != 2 || c_a1_r2 != 3 || c_a2_0 != 2 || c_a2_1 != 2 {
+        when fail == 0 { fail = 5 }
+    }
+
+    # 5) Suspend/resume + leak-free teardown & slot reuse
+    app_suspend(a1)
+    st_susp = app_state_of(a1)
+    vis_susp = peek32(comp_desc(w1) + 16)
+    app_resume(a1)
+    st_res = app_state_of(a1)
+    vis_res = peek32(comp_desc(w1) + 16)
+
+    app_kill(a1)
+    app_kill(a2)
+    rem_apps = app_count_active()
+    rem_wins = comp_win_count()
+    rem_surfs = surf_count_active()
+    rem_bump = surf_color_bump
+
+    a3 = app_launch_uid(1, 1000, 20, 20, 64, 40)
+    w3 = app_win_of(a3)
+    s3 = app_surf_of(a3)
+    app_kill(a3)
+    fin_apps = app_count_active()
+    fin_wins = comp_win_count()
+    fin_surfs = surf_count_active()
+
+    out "  [5] lifecycle susp="
+    out st_susp
+    out "/"
+    out vis_susp
+    out " res="
+    out st_res
+    out "/"
+    out vis_res
+    out " after_kill="
+    out rem_apps
+    out "/"
+    out rem_wins
+    out "/"
+    out rem_surfs
+    out " bump="
+    out rem_bump
+    out " reuse="
+    out a3
+    out "(w="
+    out w3
+    out ",s="
+    out s3
+    out ") final="
+    out fin_apps
+    out "/"
+    out fin_wins
+    out "/"
+    out fin_surfs
+    out "
+"
+    when st_susp != 5 || vis_susp != 0 || st_res != 2 || vis_res != 1 {
+        when fail == 0 { fail = 6 }
+    }
+    when rem_apps != 0 || rem_wins != 0 || rem_surfs != 0 || rem_bump != 0 || a3 <= 0 || w3 != 0 || s3 != 0 || fin_apps != 0 || fin_wins != 0 || fin_surfs != 0 {
+        when fail == 0 { fail = 7 }
+    }
+
+    # Restore governor to auto
+    disp_gov_set(1, 0)
+    disp_gov_set(4, 0 - 1)
+
+    when fail == 0 {
+        out "APPBENCH PASS
+"
+    } otherwise {
+        out "APPBENCH FAIL code="
+        out fail
+        out "
+"
+    }
+    -> fail
+}
+
+
+# Layer 3: UTF-8 App Clipboard API & IME/Font/Unicode integration self-test.
+buf ime_bench_u8 32
+buf ime_bench_fb 32
+buf ime_bench_rx 64
+
+fn app_clip_copy app_id src_buf {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    st = peek32(app_inst_desc(s))
+    ? st != 2 && st != 3 -> 0 - 2
+    n = 0
+    loop {
+        when n >= 4095 { break }
+        when peek(src_buf + n) == 0 { break }
+        n = n + 1
+    }
+    -> clip_set(src_buf, n)
+}
+
+fn app_clip_paste app_id dst_buf cap {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    d = app_inst_desc(s)
+    st = peek32(d)
+    ? st != 2 && st != 3 -> 0 - 2
+    n = clip_get(dst_buf, cap)
+    tp = peek32(d + 28)
+    when n > 0 && tp > 0 { comp_emit_ev(tp, app_id, 5, n, 0) }
+    -> n
+}
+
+fn app_clip_clear app_id {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    st = peek32(app_inst_desc(s))
+    ? st != 2 && st != 3 -> 0 - 2
+    -> clip_clear()
+}
+
+fn ime_bench_rect_hash sid x0 y0 w h {
+    hv = 2166136261 % 2147483647
+    y = 0
+    loop {
+        when y >= h { break }
+        x = 0
+        loop {
+            when x >= w { break }
+            px = surf_get_px(sid, x0 + x, y0 + y) % 16777216
+            hv = (hv * 33 + px + 1) % 2147483647
+            x = x + 1
+        }
+        y = y + 1
+    }
+    -> hv
+}
+
+fn ime_bench {
+    app_runtime_init()
+    unicode_init()
+    font_init()
+    ime_register()
+    fail = 0
+    out "IMEBENCH start\n"
+
+    # 1) Live Unicode service & UTF-8 round-trip + app dependency check
+    n_a = utf8_encode(65, ime_bench_rx)
+    poke(ime_bench_rx + n_a, 0)
+    cp_a = utf8_decode(ime_bench_rx)
+
+    n1 = utf8_encode(20320, ime_bench_u8)
+    n2 = utf8_encode(22909, ime_bench_u8 + n1)
+    poke(ime_bench_u8 + n1 + n2, 0)
+    cp1 = utf8_decode(ime_bench_u8)
+    cp2 = utf8_decode(ime_bench_u8 + n1)
+    cnt_zh = utf8_cp_count(ime_bench_u8, 32)
+    cjk_a = unicode_is_cjk(65)
+    cjk_ni = unicode_is_cjk(20320)
+    w_a = unicode_width(65)
+    w_ni = unicode_width(20320)
+
+    # Package requiring font(1)+clip(2)+ime(4)+unicode(32)=39 must now validate!
+    app_pkg_register(6, 4, 193, 39, "zh_editor", "/app/zhed")
+    app_pkg_set_budget(6, 3, 256, 16000)
+    v_uni = app_pkg_validate_uid(6, 1000)
+    out "  [1] unicode a="
+    out n_a
+    out "/"
+    out cp_a
+    out " zh="
+    out n1
+    out "+"
+    out n2
+    out "/"
+    out cp1
+    out ","
+    out cp2
+    out " cps="
+    out cnt_zh
+    out " cjk="
+    out cjk_a
+    out "/"
+    out cjk_ni
+    out " w="
+    out w_a
+    out "/"
+    out w_ni
+    out " pkg_dep39="
+    out v_uni
+    out "\n"
+    when n_a != 1 || cp_a != 65 || n1 != 3 || n2 != 3 || cp1 != 20320 || cp2 != 22909 || cnt_zh != 2 || cjk_a != 0 || cjk_ni != 1 || w_a != 1 || w_ni != 2 || v_uni != 1 {
+        fail = 1
+    }
+
+    # 2) Pinyin composition, adaptive ranking & multi-char phrase IPC delivery
+    surf_reset_pools()
+    comp_inited = 0
+    comp_init()
+    a1 = app_launch_uid(6, 1000, 8, 8, 80, 40)
+    a2 = app_launch_uid(6, 1000, 100, 8, 80, 40)
+    app_focus(a1)
+    app_poll_event(a1, app_ev_rx, 96)
+
+    ime_set_mode(1)
+    ime_feed_key(115)
+    ime_feed_key(104)
+    ime_feed_key(105)
+    c_shi = ime_cand_count()
+    r0_before = ime_cand_cp(0)
+    r1_before = ime_cand_cp(1)
+    # Pick candidate #2 (世 = 19990)
+    ime_feed_key(50)
+    ev_shi_ok = 0
+    when app_poll_event(a1, app_ev_rx, 96) > 0 { ev_shi_ok = lc_buf_eq_str(app_ev_rx, "E3:19990:1") }
+
+    # Type shi again -> adaptive weight should promote 世 (19990) to rank 0!
+    ime_feed_key(115)
+    ime_feed_key(104)
+    ime_feed_key(105)
+    r0_after = ime_cand_cp(0)
+    ime_feed_key(27)
+
+    # Multi-char phrase: nihao -> 你 (20320) + 好 (22909)
+    ime_feed_key(110)
+    ime_feed_key(105)
+    ime_feed_key(104)
+    ime_feed_key(97)
+    ime_feed_key(111)
+    ime_feed_key(32)
+    ev_ni_ok = 0
+    ev_hao_ok = 0
+    when app_poll_event(a1, app_ev_rx, 96) > 0 { ev_ni_ok = lc_buf_eq_str(app_ev_rx, "E3:20320:1") }
+    when app_poll_event(a1, app_ev_rx, 96) > 0 { ev_hao_ok = lc_buf_eq_str(app_ev_rx, "E3:22909:1") }
+    bg_leak = app_poll_event(a2, app_ev_rx, 96)
+
+    out "  [2] pinyin cands="
+    out c_shi
+    out " before="
+    out r0_before
+    out ","
+    out r1_before
+    out " after="
+    out r0_after
+    out " ipc_shi="
+    out ev_shi_ok
+    out " nihao="
+    out ev_ni_ok
+    out ","
+    out ev_hao_ok
+    out " bg="
+    out bg_leak
+    out "\n"
+    when c_shi < 3 || r0_before != 26159 || r1_before != 19990 || ev_shi_ok != 1 || r0_after != 19990 || ev_ni_ok != 1 || ev_hao_ok != 1 || bg_leak != (0 - 1) {
+        when fail == 0 { fail = 2 }
+    }
+
+    # 3) Real CJK glyph rendering vs fallback + frosted-glass candidate overlay
+    s1 = app_surf_of(a1)
+    surf_clear(s1, px_rgb(16, 20, 30))
+    w_zh = font_measure_utf8(ime_bench_u8)
+    font_draw_utf8(s1, 4, 4, ime_bench_u8, px_rgb(255, 255, 255))
+    h_cjk = ime_bench_rect_hash(s1, 4, 4, 18, 8)
+
+    # Unmapped codepoint 0x9FFF (40959) x2
+    fb1 = utf8_encode(40959, ime_bench_fb)
+    fb2 = utf8_encode(40959, ime_bench_fb + fb1)
+    poke(ime_bench_fb + fb1 + fb2, 0)
+    surf_clear(s1, px_rgb(16, 20, 30))
+    font_draw_utf8(s1, 4, 4, ime_bench_fb, px_rgb(255, 255, 255))
+    h_fb = ime_bench_rect_hash(s1, 4, 4, 18, 8)
+
+    # Re-draw real CJK on s1 and composite frosted-glass IME candidate bar
+    surf_clear(s1, px_rgb(28, 42, 68))
+    font_draw_utf8(s1, 8, 8, ime_bench_u8, px_rgb(255, 255, 255))
+    s_ov = surf_create_owned(160, 32, 9, 0, a1)
+    surf_set_pos(s_ov, 16, 24, 9)
+    w_ov = comp_add_win(s_ov, 4, 9, "ime_cand")
+    comp_set_owner(w_ov, a1)
+    comp_set_opacity(w_ov, 220)
+    comp_set_fx(w_ov, 15, 5)
+
+    ime_feed_key(122)
+    ime_feed_key(104)
+    ime_feed_key(111)
+    ime_feed_key(110)
+    ime_feed_key(103)
+    ov_cands = ime_render_overlay(s_ov, 2, 2)
+    comp_present()
+    ov_hash = dhal_last_hash
+    ov_px = comp_last_blit_px
+    ime_clear()
+
+    out "  [3] font w_zh="
+    out w_zh
+    out " has_ni="
+    out font_cjk_has(20320)
+    out " has_unmap="
+    out font_cjk_has(40959)
+    out " h_cjk="
+    out h_cjk
+    out " h_fb="
+    out h_fb
+    out " ov_cands="
+    out ov_cands
+    out " ov_px="
+    out ov_px
+    out " ov_hash="
+    out ov_hash
+    out "\n"
+    when w_zh != 18 || font_cjk_has(20320) != 1 || font_cjk_has(40959) != 0 || h_cjk == h_fb || ov_cands < 2 || ov_px <= 0 || ov_hash == 0 || ov_hash == 1469598103 {
+        when fail == 0 { fail = 3 }
+    }
+
+    # 4) UTF-8 App Clipboard cross-app copy/paste & clear
+    n_cp = app_clip_copy(a1, ime_bench_u8)
+    n_ps = app_clip_paste(a2, ime_bench_rx, 64)
+    eq_u8 = 1
+    when n_cp != 6 || n_ps != 6 { eq_u8 = 0 }
+    otherwise {
+        i = 0
+        loop {
+            when i >= 6 { break }
+            when peek(ime_bench_u8 + i) != peek(ime_bench_rx + i) { eq_u8 = 0 }
+            i = i + 1
+        }
+    }
+    app_clip_clear(a1)
+    cl_after = clip_len_get()
+    out "  [4] clip_utf8 copy="
+    out n_cp
+    out " paste="
+    out n_ps
+    out " eq="
+    out eq_u8
+    out " after_clear="
+    out cl_after
+    out "\n"
+    when n_cp != 6 || n_ps != 6 || eq_u8 != 1 || cl_after != 0 {
+        when fail == 0 { fail = 4 }
+    }
+
+    # 5) Teardown & clean reset
+    app_kill(a1)
+    app_kill(a2)
+    ime_set_mode(0)
+    ime_clear()
+    r_apps = app_count_active()
+    r_wins = comp_win_count()
+    r_surfs = surf_count_active()
+    out "  [5] cleanup apps/wins/surfs="
+    out r_apps
+    out "/"
+    out r_wins
+    out "/"
+    out r_surfs
+    out " ime_mode="
+    out ime_mode_get()
+    out "\n"
+    when r_apps != 0 || r_wins != 0 || r_surfs != 0 || ime_mode_get() != 0 {
+        when fail == 0 { fail = 5 }
+    }
+
+    when fail == 0 {
+        out "IMEBENCH PASS\n"
+    } otherwise {
+        out "IMEBENCH FAIL code="
+        out fail
+        out "\n"
+    }
+    -> fail
+}
+
+# ── VFS Packaged App Manifest Loader ─────────────────────────────────────────
+fn app_pkg_register_buf pkg_id abi_ver caps_mask mod_deps_mask name_buf entry_buf {
+    app_runtime_init()
+    ? pkg_id <= 0 -> 0 - 1
+    slot = app_pkg_find(pkg_id)
+    when slot < 0 {
+        i = 0
+        loop {
+            when i >= 16 { break }
+            when peek32(app_pkg_desc(i)) == 0 {
+                slot = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    ? slot < 0 -> 0 - 1
+    p = app_pkg_desc(slot)
+    poke32(p + 0, 1)
+    poke32(p + 4, pkg_id)
+    poke32(p + 8, abi_ver)
+    poke32(p + 12, caps_mask)
+    poke32(p + 16, mod_deps_mask)
+    poke32(p + 20, 2)
+    poke32(p + 24, 128)
+    poke32(p + 28, 16000)
+    lc_put_buf(p + 32, 0, 31, name_buf)
+    lc_put_buf(p + 64, 0, 31, entry_buf)
+    -> slot
+}
+
+fn app_parse_uint src pos lim {
+    v = 0
+    loop {
+        when pos >= lim { break }
+        c = peek(src + pos)
+        when c < 48 || c > 57 { break }
+        v = v * 10 + (c - 48)
+        pos = pos + 1
+    }
+    -> v
+}
+
+fn app_copy_slice dst cap src pos lim {
+    i = 0
+    loop {
+        when pos + i >= lim || i >= cap - 1 { break }
+        poke(dst + i, peek(src + pos + i))
+        i = i + 1
+    }
+    poke(dst + i, 0)
+    -> i
+}
+
+fn app_load_vfs_pkg path {
+    app_runtime_init()
+    fd = vfs_open(path, 0)
+    ? fd < 0 -> 0 - 1
+    n = vfs_read(fd, app_vfs_buf, 1023)
+    vfs_close(fd)
+    ? n <= 0 -> 0 - 1
+    poke(app_vfs_buf + n, 0)
+
+    pid = 0
+    abi = 0
+    caps = 0
+    deps = 0
+    fx = 3
+    mem = 256
+    frame = 16000
+    poke(app_vfs_name, 0)
+    poke(app_vfs_entry, 0)
+
+    pos = 0
+    loop {
+        when pos >= n { break }
+        lstart = pos
+        loop {
+            when pos >= n || peek(app_vfs_buf + pos) == 10 { break }
+            pos = pos + 1
+        }
+        lend = pos
+        when lend > lstart && peek(app_vfs_buf + lend - 1) == 13 { lend = lend - 1 }
+        when pos < n && peek(app_vfs_buf + pos) == 10 { pos = pos + 1 }
+
+        when lend > lstart && peek(app_vfs_buf + lstart) != 35 {
+            eq = lstart
+            loop {
+                when eq >= lend || peek(app_vfs_buf + eq) == 61 { break }
+                eq = eq + 1
+            }
+            when eq > lstart && eq < lend {
+                app_copy_slice(app_vfs_key, 24, app_vfs_buf, lstart, eq)
+                vpos = eq + 1
+                when lc_buf_eq_str(app_vfs_key, "id") == 1 { pid = app_parse_uint(app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "abi") == 1 { abi = app_parse_uint(app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "caps") == 1 { caps = app_parse_uint(app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "deps") == 1 { deps = app_parse_uint(app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "fx") == 1 { fx = app_parse_uint(app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "mem") == 1 { mem = app_parse_uint(app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "frame") == 1 { frame = app_parse_uint(app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "name") == 1 { app_copy_slice(app_vfs_name, 32, app_vfs_buf, vpos, lend) }
+                when lc_buf_eq_str(app_vfs_key, "entry") == 1 { app_copy_slice(app_vfs_entry, 32, app_vfs_buf, vpos, lend) }
+            }
+        }
+    }
+
+    when pid <= 0 {
+        pid = app_next_vfs_pkg
+        app_next_vfs_pkg = app_next_vfs_pkg + 1
+    }
+    slot = app_pkg_register_buf(pid, abi, caps, deps, app_vfs_name, app_vfs_entry)
+    ? slot < 0 -> 0 - 1
+    app_pkg_set_budget(pid, fx, mem, frame)
+    vr = app_pkg_validate(pid)
+    when vr < 0 {
+        p = app_pkg_desc(slot)
+        k = 0
+        loop {
+            when k >= 128 { break }
+            poke(p + k, 0)
+            k = k + 1
+        }
+        -> vr
+    }
+    -> pid
+}
+
+# ── Cross-Process IPC & Surface Bridge ───────────────────────────────────────
+fn app_bridge_active_count {
+    app_runtime_init()
+    c = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        when peek32(app_bridge_desc(i)) != 0 { c = c + 1 }
+        i = i + 1
+    }
+    -> c
+}
+
+fn app_bind_pid app_id ext_pid {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    d = app_inst_desc(s)
+    b = app_bridge_desc(s)
+    sid = peek32(d + 24)
+    poke32(b + 0, 1)
+    poke32(b + 4, app_id)
+    poke32(b + 8, ext_pid)
+    poke32(b + 12, peek32(d + 20))
+    poke32(b + 16, sid)
+    poke32(b + 20, surf_w(sid))
+    poke32(b + 24, surf_h(sid))
+    poke32(b + 28, peek32(d + 36))
+    poke32(b + 32, 0)
+    poke32(b + 36, 0)
+    poke32(b + 40, 0)
+    poke32(b + 44, 0)
+    poke32(b + 48, 0)
+    poke32(b + 52, 0)
+    poke32(b + 56, 0)
+    poke32(b + 60, 0)
+    -> s
+}
+
+fn app_bridge_forward app_id ev_type a b_val {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0
+    d = app_inst_desc(s)
+    topic = peek32(d + 28)
+    comp_emit_ev(topic, app_id, ev_type, a, b_val)
+    b = app_bridge_desc(s)
+    ? peek32(b) == 0 -> 1
+    seq = peek32(b + 32) + 1
+    hits = peek32(b + 48) + 1
+    poke32(b + 32, seq)
+    poke32(b + 36, ev_type)
+    poke32(b + 40, a)
+    poke32(b + 44, b_val)
+    poke32(b + 48, hits)
+
+    pos = lc_put_str(app_bridge_tx, 0, 62, "E")
+    pos = lc_put_int(app_bridge_tx, pos, 62, ev_type)
+    pos = lc_put_str(app_bridge_tx, pos, 62, ":")
+    pos = lc_put_int(app_bridge_tx, pos, 62, a)
+    pos = lc_put_str(app_bridge_tx, pos, 62, ":")
+    pos = lc_put_int(app_bridge_tx, pos, 62, b_val)
+    poke(app_bridge_tx + pos, 0)
+
+    ext_pid = peek32(b + 8)
+    when ext_pid > 1 {
+        rc = vps_send(ext_pid, app_bridge_tx)
+        when rc >= 0 { poke32(b + 56, peek32(b + 56) + 1) }
+    }
+    alg_optimize_group(2, seq, hits)
+    -> seq
+}
+
+fn app_bridge_read_telemetry app_id frame_us out_buf {
+    s = app_inst_find(app_id)
+    ? s < 0 -> 0 - 1
+    b = app_bridge_desc(s)
+    ? peek32(b) == 0 -> 0 - 1
+    poke32(b + 52, frame_us)
+    tier = app_tick_budget(app_id, frame_us)
+    poke32(b + 28, tier)
+    seq = peek32(b + 32)
+    hits = peek32(b + 48)
+    alg_optimize_group(2, seq, hits)
+    when out_buf != 0 {
+        poke32(out_buf + 0, seq)
+        poke32(out_buf + 4, peek32(b + 36))
+        poke32(out_buf + 8, peek32(b + 40))
+        poke32(out_buf + 12, peek32(b + 44))
+        poke32(out_buf + 16, hits)
+        poke32(out_buf + 20, tier)
+    }
+    -> tier
+}
+
+
+# -- Independent VFS userland .wave cross-process loop --
+# Mailbox on the shared user bridge page (VA 0x6FF000, physical 0x204000).
+# Linear offset = physical - abi_data(0x700000), mailbox at page offset 2048.
+buf app_run_entry 40
+app_last_pid = 0
+app_last_ack = 0
+app_last_echo_a = 0
+app_last_echo_b = 0
+app_last_hash = 0
+app_last_px = 0
+app_last_frame = 0
+app_last_wait = 0
+app_last_clean = 0
+app_last_g0 = 0
+app_last_g2 = 0
+app_last_g3 = 0
+
+fn app_bridge_mb -> 0 - 5224448
+
+fn app_pkg_entry_copy pkg_id dst {
+    slot = app_pkg_find(pkg_id)
+    ? slot < 0 -> 0
+    p = app_pkg_desc(slot)
+    i = 0
+    loop {
+        when i >= 31 { break }
+        c = peek(p + 64 + i)
+        poke(dst + i, c)
+        when c == 0 { break }
+        i = i + 1
+    }
+    poke(dst + i, 0)
+    -> i
+}
+
+fn app_run_vfs_pkg mf_path ev_type ev_a ev_b {
+    app_runtime_init()
+    app_last_pid = 0
+    app_last_ack = 0
+    app_last_echo_a = 0
+    app_last_echo_b = 0
+    app_last_hash = 0
+    app_last_px = 0
+    app_last_frame = 0
+    app_last_wait = 0
+    app_last_clean = 0
+    g0a = alg_gen(0)
+    g2a = alg_gen(2)
+    g3a = alg_gen(3)
+    pkg = app_load_vfs_pkg(mf_path)
+    ? pkg < 0 -> pkg
+    app_pkg_entry_copy(pkg, app_run_entry)
+    ? peek(app_run_entry) == 0 -> 0 - 3
+    aid = app_launch(pkg, 8, 8, 32, 16)
+    ? aid < 0 -> aid
+    sid = app_surf_of(aid)
+    wid = app_win_of(aid)
+    surf_clear(sid, 0)
+    mb = app_bridge_mb()
+    poke32(mb + 0, 1448232015)
+    poke32(mb + 4, aid)
+    poke32(mb + 8, wid)
+    poke32(mb + 12, sid)
+    poke32(mb + 16, surf_w(sid))
+    poke32(mb + 20, surf_h(sid))
+    poke32(mb + 24, ev_type)
+    poke32(mb + 28, ev_a)
+    poke32(mb + 32, ev_b)
+    i = 36
+    loop {
+        when i > 76 { break }
+        poke32(mb + i, 0)
+        i = i + 4
+    }
+    pid = vps_spawn(app_run_entry)
+    when pid <= 0 {
+        app_kill(aid)
+        -> 0 - 4
+    }
+    app_last_pid = pid
+    app_bind_pid(aid, pid)
+    app_bridge_forward(aid, ev_type, ev_a, ev_b)
+    wr = vps_waitjob(pid)
+    app_last_wait = wr
+    ack = peek32(mb + 36)
+    cmd = peek32(mb + 40)
+    dx = peek32(mb + 44)
+    dy = peek32(mb + 48)
+    dw = peek32(mb + 52)
+    dh = peek32(mb + 56)
+    col = peek32(mb + 60)
+    fus = peek32(mb + 64)
+    ea = peek32(mb + 68)
+    eb = peek32(mb + 72)
+    done = peek32(mb + 76)
+    app_last_ack = ack
+    app_last_echo_a = ea
+    app_last_echo_b = eb
+    app_last_frame = fus
+    when cmd == 1 {
+        gfx_fill_rect_alpha(sid, dx, dy, dw, dh, col)
+    }
+    comp_present()
+    app_bridge_read_telemetry(aid, fus, app_bridge_tel)
+    alg_optimize_group(2, fus, ea)
+    app_last_px = surf_get_px(sid, dx + 1, dy + 1)
+    hash = 0
+    yy = 0
+    hh = surf_h(sid)
+    ww = surf_w(sid)
+    loop {
+        when yy >= hh { break }
+        xx = 0
+        loop {
+            when xx >= ww { break }
+            hash = (hash * 33 + (surf_get_px(sid, xx, yy) % 16777216)) % 1000003
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    app_last_hash = hash
+    app_kill(aid)
+    when comp_win_count() == 0 && surf_count_active() == 0 && app_bridge_active_count() == 0 && app_count_active() == 0 {
+        app_last_clean = 1
+    }
+    app_last_g0 = alg_gen(0) - g0a
+    app_last_g2 = alg_gen(2) - g2a
+    app_last_g3 = alg_gen(3) - g3a
+    ok = 1
+    when wr < 0 { ok = 0 }
+    when ack != 1448232016 { ok = 0 }
+    when ea != ev_a + 1 { ok = 0 }
+    when eb != ev_b * 2 { ok = 0 }
+    when hash == 0 { ok = 0 }
+    when app_last_px == 0 { ok = 0 }
+    when done != 1 { ok = 0 }
+    when app_last_clean != 1 { ok = 0 }
+    ? ok == 1 -> aid
+    -> 0 - 5
+}
+
+# ── Architectural Upgrade Self-Test (algbench) ───────────────────────────────
+fn alg_bench {
+    fail = 0
+    app_runtime_init()
+    alg_init()
+    fr_discover_and_enroll()
+
+    out "ALGBENCH start\n"
+
+    # 1) Fate + Math + Voyager Algebraic Group Optimization
+    alg_reset_group(0)
+    alg_reset_group(1)
+    alg_reset_group(2)
+    i0 = alg_param_i(0)
+    e0 = alg_param_e(0)
+    sc1 = alg_optimize_group(0, 26000, 7200)
+    sc2 = alg_optimize_group(0, 26000, 7200)
+    i_hi = alg_param_i(0)
+    e_hi = alg_param_e(0)
+    r_hi = alg_param_r(0)
+    sc3 = alg_optimize_group(0, 4000, 800)
+    sc4 = alg_optimize_group(0, 4000, 800)
+    i_rec = alg_param_i(0)
+    e_rec = alg_param_e(0)
+    r_rec = alg_param_r(0)
+    g0_gen = alg_gen(0)
+    fr_idx = fr_find(12)
+    out "  [1] alg_opt G0 i="
+    out i0
+    out "->"
+    out i_hi
+    out "->"
+    out i_rec
+    out " e="
+    out e0
+    out "->"
+    out e_hi
+    out "->"
+    out e_rec
+    out " gen="
+    out g0_gen
+    out " vscore="
+    out sc4
+    out " fate_idx="
+    out fr_idx
+    out "\n"
+    when i_hi >= i0 || e_hi >= e0 || r_hi != 0 || i_rec != 64 || e_rec != 2 || r_rec != 1 || g0_gen < 4 || sc4 <= 0 || fr_idx < 0 {
+        fail = 1
+    }
+
+    # 2) Algebraic Inverse & Zero-Leak Teardown Check (post-rendbench/appbench/imebench)
+    w_cnt = comp_win_count()
+    s_cnt = surf_count_active()
+    inv_d = alg_inv_depth(0)
+    out "  [2] alg_inv wins="
+    out w_cnt
+    out " surfs="
+    out s_cnt
+    out " inv_depth="
+    out inv_d
+    out "\n"
+    when w_cnt != 0 || s_cnt != 0 || inv_d != 0 {
+        when fail == 0 { fail = 2 }
+    }
+
+    # 3) Space-Backed Dynamic Surface (> 64 KB static pool: 256x128 = 131,072 B = 32 pages)
+    ds = surf_create_dynamic(256, 128, 2, 0, 0)
+    dmode = surf_backing_mode(ds)
+    dpgs = surf_space_pages_total()
+    p_a = 0
+    p_b = 0
+    p_c = 0
+    dhash = 0
+    when ds >= 0 {
+        surf_clear(ds, px_argb(255, 16, 32, 48))
+        surf_put_px(ds, 0, 0, px_argb(255, 220, 40, 60))
+        surf_put_px(ds, 128, 64, px_argb(200, 50, 180, 90))
+        surf_put_px(ds, 255, 127, px_argb(255, 90, 140, 250))
+        p_a = surf_get_px(ds, 0, 0)
+        p_b = surf_get_px(ds, 128, 64)
+        p_c = surf_get_px(ds, 255, 127)
+        dhash = ((p_a % 65536) * 31 + (p_b % 65536) * 17 + (p_c % 65536)) % 2147483647
+        surf_free(ds)
+    }
+    dpgs_after = surf_space_pages_total()
+    s_after = surf_count_active()
+    out "  [3] space_surf sid="
+    out ds
+    out " mode="
+    out dmode
+    out " pages="
+    out dpgs
+    out "->"
+    out dpgs_after
+    out " hash="
+    out dhash
+    out " g1_gen="
+    out alg_gen(1)
+    out "\n"
+    when ds < 0 || dmode != 1 || dpgs != 32 || dpgs_after != 0 || s_after != 0 || p_a != px_argb(255, 220, 40, 60) || p_b != px_argb(200, 50, 180, 90) || p_c != px_argb(255, 90, 140, 250) {
+        when fail == 0 { fail = 3 }
+    }
+
+    # 4) VFS Packaged App Manifest Loader (valid + bad ABI rejection)
+    pos = lc_put_str(app_vfs_buf, 0, 1020, "id=501\nname=vfsdemo\nentry=/gates/hello.wave\nabi=4\ncaps=193\ndeps=39\nfx=3\nmem=256\nframe=16000\n")
+    fd = vfs_open("/tmp_pkg.mf", 577)
+    when fd >= 0 {
+        vfs_write(fd, app_vfs_buf, pos)
+        vfs_close(fd)
+    }
+    pos2 = lc_put_str(app_vfs_buf, 0, 1020, "id=502\nname=badabi\nentry=/bad.wave\nabi=3\ncaps=193\ndeps=39\nfx=2\nmem=64\nframe=16000\n")
+    fd2 = vfs_open("/tmp_bad.mf", 577)
+    when fd2 >= 0 {
+        vfs_write(fd2, app_vfs_buf, pos2)
+        vfs_close(fd2)
+    }
+    p_ok = app_load_vfs_pkg("/tmp_pkg.mf")
+    p_bad = app_load_vfs_pkg("/tmp_bad.mf")
+    aid = 0 - 1
+    when p_ok > 0 { aid = app_launch(p_ok, 12, 12, 64, 48) }
+    out "  [4] vfs_pkg ok="
+    out p_ok
+    out " bad="
+    out p_bad
+    out " aid="
+    out aid
+    out "\n"
+    when p_ok != 501 || p_bad != (0 - 2) || aid <= 0 {
+        when fail == 0 { fail = 4 }
+    }
+
+    # 5) Cross-Process IPC & Surface Bridge
+    bs = 0 - 1
+    t_seq = 0
+    t_ev = 0
+    t_a = 0
+    t_hits = 0
+    ev_n = 0 - 1
+    when aid > 0 {
+        bs = app_bind_pid(aid, 77)
+        app_bridge_forward(aid, 1, 20, 30)
+        app_bridge_forward(aid, 2, 65, 1)
+        app_bridge_forward(aid, 3, 20320, 0)
+        app_bridge_read_telemetry(aid, 12000, app_bridge_tel)
+        t_seq = peek32(app_bridge_tel + 0)
+        t_ev = peek32(app_bridge_tel + 4)
+        t_a = peek32(app_bridge_tel + 8)
+        t_hits = peek32(app_bridge_tel + 16)
+        ev_n = app_poll_event(aid, app_ev_rx, 96)
+        app_kill(aid)
+    }
+    g2_gen = alg_gen(2)
+    r_apps = app_count_active()
+    r_wins = comp_win_count()
+    r_surfs = surf_count_active()
+    r_br = app_bridge_active_count()
+    out "  [5] bridge slot="
+    out bs
+    out " seq="
+    out t_seq
+    out " last="
+    out t_ev
+    out "/"
+    out t_a
+    out " hits="
+    out t_hits
+    out " ipc_n="
+    out ev_n
+    out " g2_gen="
+    out g2_gen
+    out " clean="
+    out r_apps
+    out "/"
+    out r_wins
+    out "/"
+    out r_surfs
+    out "/"
+    out r_br
+    out "\n"
+    when bs < 0 || t_seq != 3 || t_ev != 3 || t_a != 20320 || t_hits != 3 || ev_n <= 0 || g2_gen <= 0 || r_apps != 0 || r_wins != 0 || r_surfs != 0 || r_br != 0 {
+        when fail == 0 { fail = 5 }
+    }
+
+    # 6) Fate passive SW/HW serialization-demand discovery (ALG_SERIAL)
+    ok6 = alg_serial_selftest()
+    out "  [6] fate_serial trace="
+    out alg_ser_trace
+    out " g3_gen="
+    out alg_gen(3)
+    out " vscore="
+    out alg_score(3)
+    when ok6 == 1 { out " PASS\n" } otherwise {
+        out " FAIL\n"
+        when fail == 0 { fail = 6 }
+    }
+
+
+    # 7) Independent VFS userland .wave app cross-process loop
+    rc7 = app_run_vfs_pkg("/apps/demo.mf", 2, 65, 20320)
+    out "  [7] vfs_app_loop pid="
+    out app_last_pid
+    out " ack="
+    out app_last_ack
+    out " echo="
+    out app_last_echo_a
+    out "/"
+    out app_last_echo_b
+    out " hash="
+    out app_last_hash
+    out " px="
+    out app_last_px
+    out " frame_us="
+    out app_last_frame
+    out " wait="
+    out app_last_wait
+    out " dg="
+    out app_last_g0
+    out "/"
+    out app_last_g2
+    out "/"
+    out app_last_g3
+    out " clean="
+    out app_last_clean
+    when rc7 > 0 && app_last_pid > 0 && app_last_echo_a == 66 && app_last_echo_b == 40640 && app_last_hash != 0 && app_last_clean == 1 {
+        out " PASS\n"
+    } otherwise {
+        out " FAIL rc="
+        out rc7
+        out "\n"
+        when fail == 0 { fail = 7 }
+    }
+
+    alg_status_print()
+    when fail == 0 {
+        out "ALGBENCH PASS\n"
+    } otherwise {
+        out "ALGBENCH FAIL code="
+        out fail
+        out "\n"
+    }
+    -> fail
+}

@@ -1,3 +1,4 @@
+use bare/layout
 # CPU implementation of the existing Wave GPU numeric ABI.
 # The machine bridge has already validated the operands.
 
@@ -63,9 +64,9 @@ fn gpu_cpu_dot a b n {
 }
 
 fn gpu_cpu op n start step a b c {
-    a = a - 0x600000
-    b = b - 0x600000
-    c = c - 0x600000
+    a = a - abi_data()
+    b = b - abi_data()
+    c = c - abi_data()
     ? op == 1 -> gpu_rule_operands(n, start, step, a, b)
     ? n == 0 -> 0
     ? op == 5 -> gpu_cpu_sum(a, n)

@@ -1,3 +1,4 @@
+use bare/layout
 # Primary ATA PIO driver for the Val-OS boot volume.
 unified {
     i: 0.8
@@ -46,7 +47,7 @@ fn ata_sector lba write address {
     bare.out8(0x1f7, command)
     ? ata_ready(1) == 0 -> 0 - 1
 
-    cursor = address - 0x600000
+    cursor = address - abi_data()
     end = cursor + 512
     loop {
         when cursor == end { break }

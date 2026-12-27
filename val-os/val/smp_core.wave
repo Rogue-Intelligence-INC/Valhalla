@@ -1,3 +1,4 @@
+use bare/layout
 # Application-processor machine wrapper: LAPIC, kernel lock, per-core tables,
 # INIT/SIPI bring-up, AP loop, and AP syscall handling. Replaces bare/smp.c.
 # State layout (absolute, owned by wave_native.S .bss; ap_asm.S mirrors offsets):
@@ -25,17 +26,17 @@ unified {
     i: 0.8
 }
 
-fn sm_read_at addr -> peek64(addr - 0x600000)
+fn sm_read_at addr -> peek64(addr - abi_data())
 fn sm_write_at addr value {
-    poke64(addr - 0x600000, value)
+    poke64(addr - abi_data(), value)
 }
-fn sm_read state off -> peek64(state + off - 0x600000)
+fn sm_read state off -> peek64(state + off - abi_data())
 fn sm_write state off value {
-    poke64(state + off - 0x600000, value)
+    poke64(state + off - abi_data(), value)
 }
-fn sm_read32 state off -> peek32(state + off - 0x600000)
+fn sm_read32 state off -> peek32(state + off - abi_data())
 fn sm_write32 state off value {
-    poke32(state + off - 0x600000, value)
+    poke32(state + off - abi_data(), value)
 }
 fn sm_rt state idx -> sm_read_at(sm_read(state, 64) + idx * 8)
 
@@ -53,7 +54,7 @@ fn sm_enable_x2apic state {
 }
 fn lp_read reg {
     ? sm_x2apic() == 1 -> bare.rdmsr(0x800 + reg / 16) % 4294967296
-    -> peek32(0xfee00000 - 0x600000 + reg)
+    -> peek32(0xfee00000 - abi_data() + reg)
 }
 fn lp_write reg value {
     when sm_x2apic() == 1 {
@@ -62,29 +63,29 @@ fn lp_write reg value {
         bare.wrmsr(0x800 + reg / 16, value)
         -> 0
     }
-    poke32(0xfee00000 - 0x600000 + reg, value)
+    poke32(0xfee00000 - abi_data() + reg, value)
 }
 fn sm_fb_sync apic_id {
     fw = peek32(12548)
     al = peek32(12552)
-    poke32(0x2F01040 - 0x600000, fw)
-    poke32(0x2F01044 - 0x600000, al)
+    poke32(0x2F01040 - abi_data(), fw)
+    poke32(0x2F01044 - abi_data(), al)
     poke32(12612, fw)
     poke32(12616, al)
-    ? peek32(0x2F00000 - 0x600000) != 0x46425553 -> 0
+    ? peek32(0x2F00000 - abi_data()) != 0x46425553 -> 0
     idx = apic_id % 256
     when idx < 0 { idx = 0 }
-    ent = 0x2F00100 - 0x600000 + idx * 4
+    ent = 0x2F00100 - abi_data() + idx * 4
     ? peek32(ent) < 64 -> 1
-    cnt = peek32(0x2F00028 - 0x600000)
+    cnt = peek32(0x2F00028 - abi_data())
     ? cnt >= 64 -> 0
-    ring = 0x2F10000 - 0x600000 + cnt * 4096
+    ring = 0x2F10000 - abi_data() + cnt * 4096
     poke64(ring + 0, 0)
     poke64(ring + 8, 0)
     poke64(ring + 16, 0)
     poke64(ring + 24, apic_id)
     poke32(ent, cnt)
-    poke32(0x2F00028 - 0x600000, cnt + 1)
+    poke32(0x2F00028 - abi_data(), cnt + 1)
     -> 1
 }
 
@@ -203,7 +204,7 @@ fn sm_alloc state n align {
     available = 0x2c00000 - base
     ? off > available || n > available - off -> 0
     sm_write(state, 128, off + n)
-    cursor = base + off - 0x600000
+    cursor = base + off - abi_data()
     end = cursor + n
     loop {
         when cursor + 8 > end { break }
@@ -317,11 +318,11 @@ fn sm_tramp_install state {
     n = sm_read(state, 80)
     pm = sm_read(state, 88)
     lm = sm_read(state, 96)
-    dst = 28672 - 0x600000
+    dst = 28672 - abi_data()
     i = 0
     loop {
         when i >= n { break }
-        poke(dst + i, peek(src - 0x600000 + i))
+        poke(dst + i, peek(src - abi_data() + i))
         i = i + 1
     }
     i = 0
@@ -421,7 +422,7 @@ fn sm_tick state frame {
     bare.call(sm_read_at(rt + 120))
     slot = sm_slot(state, core)
     ? slot == 0 -> 0
-    fr = frame - 0x600000
+    fr = frame - abi_data()
     ? peek64(fr + 144) != 59 -> 0
     st = bare.call(sm_read_at(rt), core)
     when st == 4 || st == 3 {
@@ -459,19 +460,19 @@ fn sm_start state id {
     sm_fb_sync(id)
     cr3 = bare.call(sm_read_at(rt + 96), core)
     bare.call(sm_read_at(rt + 112), state + 1376, state + 1384, state + 1392, state + 1400)
-    gdt = 28928 - 0x600000
-    sm_write_at(gdt + 0x600000, 0)
-    sm_write_at(gdt + 0x600000 + 8, 0x00cf9a000000ffff)
-    sm_write_at(gdt + 0x600000 + 16, 0x00cf92000000ffff)
-    sm_write_at(gdt + 0x600000 + 24, 0x00af9a000000ffff)
-    sm_write_at(gdt + 0x600000 + 32, 0x00af92000000ffff)
-    pb = 32512 - 0x600000
+    gdt = 28928 - abi_data()
+    sm_write_at(gdt + abi_data(), 0)
+    sm_write_at(gdt + abi_data() + 8, 0x00cf9a000000ffff)
+    sm_write_at(gdt + abi_data() + 16, 0x00cf92000000ffff)
+    sm_write_at(gdt + abi_data() + 24, 0x00af9a000000ffff)
+    sm_write_at(gdt + abi_data() + 32, 0x00af92000000ffff)
+    pb = 32512 - abi_data()
     poke(pb + 0, 39)
     poke(pb + 1, 0)
     poke32(pb + 2, 28928)
-    gl = peek(state + 1376 - 0x600000) + peek(state + 1376 - 0x600000 + 1) * 256
+    gl = peek(state + 1376 - abi_data()) + peek(state + 1376 - abi_data() + 1) * 256
     gb = sm_read_at(state + 1384)
-    il = peek(state + 1392 - 0x600000) + peek(state + 1392 - 0x600000 + 1) * 256
+    il = peek(state + 1392 - abi_data()) + peek(state + 1392 - abi_data() + 1) * 256
     ib = sm_read_at(state + 1400)
     poke32(pb + 16, cr3)
     poke(pb + 24, gl % 256)

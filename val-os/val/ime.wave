@@ -1,0 +1,585 @@
+# Wave-Native Chinese/English Pinyin IME with adaptive frequency ranking,
+# ARGB32 frosted-glass candidate bar, and VFS user lexicon persistence.
+use val/clipboard
+use val/syslog
+use val/module_contract
+use val/unicode
+use val/font
+use val/gfx2d
+use val/surface
+use val/compositor
+use val/fs
+
+buf ime_comp 128
+buf ime_out 256
+buf ime_lex_py 576
+buf ime_lex_cp 576
+buf ime_lex_wt 192
+buf ime_cands 32
+buf ime_cand_scores 32
+buf ime_cand_line 96
+
+# Dynamic VFS user lexicon (16 slots)
+buf ime_ulex_py 192
+buf ime_ulex_cp 192
+buf ime_ulex_wt 64
+buf ime_vfs_buf 1024
+
+ime_len = 0
+ime_mode = 0  # 0=EN passthrough/latin, 1=ZH Pinyin
+ime_ready = 0
+ime_obs = 0
+ime_lex_cnt = 0
+ime_ulex_cnt = 0
+ime_cand_cnt = 0
+
+fn ime_lex_add py cp1 cp2 cp3 wt {
+    when ime_lex_cnt >= 48 { -> 0 }
+    i = ime_lex_cnt
+    p = ime_lex_py + i * 12
+    n = len(py)
+    when n > 11 { n = 11 }
+    j = 0
+    loop {
+        when j >= n { break }
+        poke(p + j, py[j])
+        j = j + 1
+    }
+    poke(p + n, 0)
+    c = ime_lex_cp + i * 12
+    poke32(c + 0, cp1)
+    poke32(c + 4, cp2)
+    poke32(c + 8, cp3)
+    poke32(ime_lex_wt + i * 4, wt)
+    ime_lex_cnt = i + 1
+    -> 1
+}
+
+fn ime_lex_init {
+    when ime_lex_cnt > 0 { -> ime_lex_cnt }
+    ime_lex_add("ni", 20320, 0, 0, 100)
+    ime_lex_add("ni", 23612, 0, 0, 80)
+    ime_lex_add("hao", 22909, 0, 0, 100)
+    ime_lex_add("hao", 21495, 0, 0, 80)
+    ime_lex_add("nihao", 20320, 22909, 0, 120)
+    ime_lex_add("wo", 25105, 0, 0, 100)
+    ime_lex_add("shi", 26159, 0, 0, 100)
+    ime_lex_add("shi", 19990, 0, 0, 90)
+    ime_lex_add("shi", 35797, 0, 0, 80)
+    ime_lex_add("shi", 26102, 0, 0, 70)
+    ime_lex_add("jie", 30028, 0, 0, 100)
+    ime_lex_add("shijie", 19990, 30028, 0, 120)
+    ime_lex_add("de", 30340, 0, 0, 100)
+    ime_lex_add("zai", 22312, 0, 0, 100)
+    ime_lex_add("zhong", 20013, 0, 0, 100)
+    ime_lex_add("zhong", 37325, 0, 0, 80)
+    ime_lex_add("wen", 25991, 0, 0, 100)
+    ime_lex_add("zhongwen", 20013, 25991, 0, 120)
+    ime_lex_add("shu", 36755, 0, 0, 100)
+    ime_lex_add("ru", 20837, 0, 0, 100)
+    ime_lex_add("fa", 27861, 0, 0, 100)
+    ime_lex_add("shurufa", 36755, 20837, 27861, 120)
+    ime_lex_add("xi", 31995, 0, 0, 100)
+    ime_lex_add("tong", 32479, 0, 0, 100)
+    ime_lex_add("xitong", 31995, 32479, 0, 120)
+    ime_lex_add("ming", 21629, 0, 0, 100)
+    ime_lex_add("ming", 26126, 0, 0, 80)
+    ime_lex_add("yun", 36816, 0, 0, 100)
+    ime_lex_add("yun", 20113, 0, 0, 80)
+    ime_lex_add("mingyun", 21629, 36816, 0, 120)
+    ime_lex_add("bo", 27874, 0, 0, 100)
+    ime_lex_add("dong", 21160, 0, 0, 100)
+    ime_lex_add("bodong", 27874, 21160, 0, 120)
+    ime_lex_add("chuang", 31383, 0, 0, 100)
+    ime_lex_add("kou", 21475, 0, 0, 100)
+    ime_lex_add("chuangkou", 31383, 21475, 0, 120)
+    ime_lex_add("qi", 21551, 0, 0, 100)
+    ime_lex_add("qidong", 21551, 21160, 0, 120)
+    ime_lex_add("ce", 27979, 0, 0, 100)
+    ime_lex_add("ceshi", 27979, 35797, 0, 120)
+    ime_lex_add("wan", 23436, 0, 0, 100)
+    ime_lex_add("cheng", 25104, 0, 0, 100)
+    ime_lex_add("wancheng", 23436, 25104, 0, 120)
+    -> ime_lex_cnt
+}
+
+fn ime_register {
+    when ime_ready == 1 { -> 1 }
+    idx = mc_declare(34, 3, 2, 256, 1, 1, "status,latin,put,commit")
+    ? idx < 0 -> 0 - 1
+    ime_obs = fr_obs(idx)
+    ime_ready = 1
+    ime_lex_init()
+    syslog_write(1, 33, 100, "ime ready")
+    -> 1
+}
+
+fn ime_init -> ime_register()
+
+fn ime_ulex_clear {
+    ime_ulex_cnt = 0
+    -> 0
+}
+
+fn ime_ulex_weight u {
+    ? u < 0 || u >= ime_ulex_cnt -> 0
+    -> peek32(ime_ulex_wt + u * 4)
+}
+
+fn ime_ulex_add_buf py_ptr py_len cp1 cp2 wt {
+    when ime_ulex_cnt >= 16 || py_len <= 0 { -> 0 }
+    when py_len > 11 { py_len = 11 }
+    u = ime_ulex_cnt
+    p = ime_ulex_py + u * 12
+    j = 0
+    loop {
+        when j >= py_len { break }
+        poke(p + j, peek(py_ptr + j))
+        j = j + 1
+    }
+    poke(p + py_len, 0)
+    c = ime_ulex_cp + u * 12
+    poke32(c + 0, cp1)
+    poke32(c + 4, cp2)
+    poke32(c + 8, 0)
+    poke32(ime_ulex_wt + u * 4, wt)
+    ime_ulex_cnt = u + 1
+    -> 1
+}
+
+# Load user lexicon from VFS: lines of "pinyin:cp1:cp2:weight"
+fn ime_load_vfs path {
+    ime_register()
+    fd = vfs_open(path, 0)
+    ? fd < 0 -> 0 - 1
+    n = vfs_read(fd, ime_vfs_buf, 1023)
+    vfs_close(fd)
+    ? n <= 0 -> 0
+    poke(ime_vfs_buf + n, 0)
+    loaded = 0
+    pos = 0
+    loop {
+        when pos >= n { break }
+        c = peek(ime_vfs_buf + pos)
+        when c == 10 || c == 13 || c == 32 || c == 9 {
+            pos = pos + 1
+        }
+        otherwise {
+            when c == 35 {
+                loop {
+                    when pos >= n || peek(ime_vfs_buf + pos) == 10 { break }
+                    pos = pos + 1
+                }
+            }
+            otherwise {
+                py_start = pos
+                loop {
+                    when pos >= n { break }
+                    ch = peek(ime_vfs_buf + pos)
+                    when ch == 58 || ch == 10 || ch == 13 { break }
+                    pos = pos + 1
+                }
+                py_len = pos - py_start
+                when py_len > 0 && pos < n && peek(ime_vfs_buf + pos) == 58 {
+                    pos = pos + 1
+                    cp1 = 0
+                    loop {
+                        when pos >= n { break }
+                        d = peek(ime_vfs_buf + pos)
+                        when d < 48 || d > 57 { break }
+                        cp1 = cp1 * 10 + (d - 48)
+                        pos = pos + 1
+                    }
+                    when pos < n && peek(ime_vfs_buf + pos) == 58 { pos = pos + 1 }
+                    cp2 = 0
+                    loop {
+                        when pos >= n { break }
+                        d = peek(ime_vfs_buf + pos)
+                        when d < 48 || d > 57 { break }
+                        cp2 = cp2 * 10 + (d - 48)
+                        pos = pos + 1
+                    }
+                    when pos < n && peek(ime_vfs_buf + pos) == 58 { pos = pos + 1 }
+                    wt = 0
+                    loop {
+                        when pos >= n { break }
+                        d = peek(ime_vfs_buf + pos)
+                        when d < 48 || d > 57 { break }
+                        wt = wt * 10 + (d - 48)
+                        pos = pos + 1
+                    }
+                    when wt <= 0 { wt = 10 }
+                    when ime_ulex_add_buf(ime_vfs_buf + py_start, py_len, cp1, cp2, wt) == 1 {
+                        loaded = loaded + 1
+                    }
+                }
+                loop {
+                    when pos >= n || peek(ime_vfs_buf + pos) == 10 { break }
+                    pos = pos + 1
+                }
+            }
+        }
+    }
+    -> loaded
+}
+
+fn ime_append_num dst pos val {
+    n = mc_number(dst + pos, 16, val)
+    when n < 0 { -> pos }
+    -> pos + n
+}
+
+# Save user lexicon (including learned weights) to VFS: pinyin:cp1:cp2:weight
+fn ime_save_vfs path {
+    ime_register()
+    pos = 0
+    u = 0
+    loop {
+        when u >= ime_ulex_cnt || pos > 960 { break }
+        p = ime_ulex_py + u * 12
+        j = 0
+        loop {
+            when j >= 11 { break }
+            ch = peek(p + j)
+            when ch == 0 { break }
+            poke(ime_vfs_buf + pos, ch)
+            pos = pos + 1
+            j = j + 1
+        }
+        poke(ime_vfs_buf + pos, 58)
+        pos = pos + 1
+        c = ime_ulex_cp + u * 12
+        pos = ime_append_num(ime_vfs_buf, pos, peek32(c + 0))
+        poke(ime_vfs_buf + pos, 58)
+        pos = pos + 1
+        pos = ime_append_num(ime_vfs_buf, pos, peek32(c + 4))
+        poke(ime_vfs_buf + pos, 58)
+        pos = pos + 1
+        pos = ime_append_num(ime_vfs_buf, pos, peek32(ime_ulex_wt + u * 4))
+        poke(ime_vfs_buf + pos, 10)
+        pos = pos + 1
+        u = u + 1
+    }
+    fd = vfs_open(path, 577)
+    ? fd < 0 -> 0 - 1
+    when pos > 0 { vfs_write(fd, ime_vfs_buf, pos) }
+    vfs_close(fd)
+    -> ime_ulex_cnt
+}
+
+
+fn ime_set_mode m {
+    ime_register()
+    ? m != 0 && m != 1 -> 0 - 2
+    ime_mode = m
+    ime_len = 0
+    ime_comp[0] = 0
+    ime_cand_cnt = 0
+    -> m
+}
+
+fn ime_toggle_mode {
+    ime_register()
+    when ime_mode == 0 { -> ime_set_mode(1) }
+    -> ime_set_mode(0)
+}
+
+fn ime_mode_get { -> ime_mode }
+
+fn ime_clear {
+    ime_register()
+    ime_len = 0
+    ime_comp[0] = 0
+    ime_cand_cnt = 0
+    -> 0
+}
+
+fn ime_py_match_ptr p {
+    when ime_len <= 0 { -> 0 }
+    i = 0
+    loop {
+        when i >= ime_len { break }
+        c = peek(p + i)
+        when c == 0 || c != ime_comp[i] { -> 0 }
+        i = i + 1
+    }
+    when peek(p + ime_len) == 0 { -> 2 }
+    -> 1
+}
+
+fn ime_cp_ptr idx {
+    when idx >= 100 { -> ime_ulex_cp + (idx - 100) * 12 }
+    -> ime_lex_cp + idx * 12
+}
+
+fn ime_cand_insert idx sc {
+    pos = ime_cand_cnt
+    when pos > 5 { pos = 5 }
+    k = 0
+    loop {
+        when k >= ime_cand_cnt { break }
+        when sc > peek32(ime_cand_scores + k * 4) {
+            pos = k
+            break
+        }
+        k = k + 1
+    }
+    when pos < 5 {
+        last = ime_cand_cnt
+        when last > 4 { last = 4 }
+        j = last
+        loop {
+            when j <= pos { break }
+            poke32(ime_cands + j * 4, peek32(ime_cands + (j - 1) * 4))
+            poke32(ime_cand_scores + j * 4, peek32(ime_cand_scores + (j - 1) * 4))
+            j = j - 1
+        }
+        poke32(ime_cands + pos * 4, idx)
+        poke32(ime_cand_scores + pos * 4, sc)
+        when ime_cand_cnt < 5 { ime_cand_cnt = ime_cand_cnt + 1 }
+    }
+    -> ime_cand_cnt
+}
+
+fn ime_refresh_cands {
+    ime_register()
+    ime_cand_cnt = 0
+    when ime_len <= 0 { -> 0 }
+    i = 0
+    loop {
+        when i >= ime_lex_cnt { break }
+        m = ime_py_match_ptr(ime_lex_py + i * 12)
+        when m > 0 {
+            sc = peek32(ime_lex_wt + i * 4)
+            when m == 2 { sc = sc + 10000 }
+            ime_cand_insert(i, sc)
+        }
+        i = i + 1
+    }
+    u = 0
+    loop {
+        when u >= ime_ulex_cnt { break }
+        m = ime_py_match_ptr(ime_ulex_py + u * 12)
+        when m > 0 {
+            sc = peek32(ime_ulex_wt + u * 4)
+            when m == 2 { sc = sc + 10000 }
+            ime_cand_insert(100 + u, sc)
+        }
+        u = u + 1
+    }
+    -> ime_cand_cnt
+}
+
+fn ime_cand_count { -> ime_cand_cnt }
+
+fn ime_cand_cp rank {
+    when rank < 0 || rank >= ime_cand_cnt { -> 0 }
+    idx = peek32(ime_cands + rank * 4)
+    -> peek32(ime_cp_ptr(idx))
+}
+
+fn ime_select rank {
+    ime_register()
+    when rank < 0 || rank >= ime_cand_cnt { -> 0 }
+    idx = peek32(ime_cands + rank * 4)
+    # Adaptive frequency learning: boost selected entry weight
+    when idx >= 100 {
+        u = idx - 100
+        wt = peek32(ime_ulex_wt + u * 4) + 50
+        when wt > 9000 { wt = 9000 }
+        poke32(ime_ulex_wt + u * 4, wt)
+    }
+    otherwise {
+        wt = peek32(ime_lex_wt + idx * 4) + 50
+        when wt > 9000 { wt = 9000 }
+        poke32(ime_lex_wt + idx * 4, wt)
+    }
+
+    c = ime_cp_ptr(idx)
+    cp1 = peek32(c + 0)
+    cp2 = peek32(c + 4)
+    cp3 = peek32(c + 8)
+    sent = 0
+    when cp1 > 0 {
+        comp_route_input(3, cp1, 1)
+        sent = sent + 1
+    }
+    when cp2 > 0 {
+        comp_route_input(3, cp2, 1)
+        sent = sent + 1
+    }
+    when cp3 > 0 {
+        comp_route_input(3, cp3, 1)
+        sent = sent + 1
+    }
+    ime_clear()
+    -> sent
+}
+
+fn ime_putc c {
+    ime_register()
+    when c == 8 {
+        when ime_len > 0 {
+            ime_len = ime_len - 1
+            ime_comp[ime_len] = 0
+        }
+        when ime_mode == 1 { ime_refresh_cands() }
+        -> ime_len
+    }
+    when ime_len >= 126 { -> ime_len }
+    ime_comp[ime_len] = c
+    ime_len = ime_len + 1
+    ime_comp[ime_len] = 0
+    when ime_mode == 1 { ime_refresh_cands() }
+    -> ime_len
+}
+
+fn ime_put c -> ime_putc(c)
+
+fn ime_feed_key key {
+    ime_register()
+    when ime_mode == 0 {
+        comp_route_input(3, key, 0)
+        -> 1
+    }
+    # ZH Pinyin mode
+    when key >= 97 && key <= 122 {
+        when ime_len < 16 {
+            ime_comp[ime_len] = key
+            ime_len = ime_len + 1
+            ime_comp[ime_len] = 0
+        }
+        -> ime_refresh_cands()
+    }
+    when key == 8 {
+        when ime_len > 0 {
+            ime_len = ime_len - 1
+            ime_comp[ime_len] = 0
+            ime_refresh_cands()
+        }
+        -> ime_len
+    }
+    when key == 27 {
+        ime_clear()
+        -> 0
+    }
+    when key == 13 {
+        i = 0
+        loop {
+            when i >= ime_len { break }
+            comp_route_input(3, ime_comp[i], 0)
+            i = i + 1
+        }
+        n = ime_len
+        ime_clear()
+        -> n
+    }
+    when key == 32 {
+        when ime_cand_cnt > 0 { -> ime_select(0) }
+        comp_route_input(3, 32, 0)
+        -> 1
+    }
+    when key >= 49 && key <= 53 {
+        rank = key - 49
+        when rank < ime_cand_cnt { -> ime_select(rank) }
+        -> 0
+    }
+    -> 0
+}
+
+fn ime_render_overlay sid x y {
+    ime_register()
+    font_init()
+    ? surf_valid(sid) == 0 -> 0
+    bw = 176
+    bh = 32
+    sw = surf_w(sid)
+    sh = surf_h(sid)
+    when x + bw > sw { bw = sw - x }
+    when y + bh > sh { bh = sh - y }
+    when bw < 24 || bh < 20 { -> 0 }
+    gfx_fill_rounded_rect(sid, x, y, bw, bh, 5, px_argb(215, 24, 30, 44))
+    gfx_draw_border(sid, x, y, bw, bh, px_argb(240, 110, 175, 255))
+    # Preedit pinyin line
+    when ime_len > 0 {
+        font_draw_utf8(sid, x + 6, y + 4, ime_comp, px_argb(255, 130, 220, 255))
+    }
+    # Numbered CJK candidates line
+    cx = x + 6
+    k = 0
+    loop {
+        when k >= ime_cand_cnt || k >= 5 { break }
+        idx = peek32(ime_cands + k * 4)
+        c = ime_cp_ptr(idx)
+        cp1 = peek32(c + 0)
+        cp2 = peek32(c + 4)
+        cp3 = peek32(c + 8)
+        p = 0
+        poke(ime_cand_line + p, 49 + k)
+        p = p + 1
+        poke(ime_cand_line + p, 58)
+        p = p + 1
+        when cp1 > 0 { p = p + utf8_encode(cp1, ime_cand_line + p) }
+        when cp2 > 0 { p = p + utf8_encode(cp2, ime_cand_line + p) }
+        when cp3 > 0 { p = p + utf8_encode(cp3, ime_cand_line + p) }
+        poke(ime_cand_line + p, 0)
+        col = px_argb(255, 235, 240, 250)
+        when k == 0 { col = px_argb(255, 255, 220, 110) }
+        adv = font_draw_utf8(sid, cx, y + 17, ime_cand_line, col)
+        cx = cx + adv + 6
+        when cx >= x + bw - 8 { break }
+        k = k + 1
+    }
+    surf_mark_dirty(sid, x, y, bw, bh)
+    -> ime_cand_cnt
+}
+
+fn ime_commit dst max {
+    ? ime_register() < 0 -> 0 - 1
+    when max <= 0 { -> 0 }
+    # Latin mode: commit composition as-is (preserves existing mod ime contract).
+    n = ime_len
+    when n > max - 1 { n = max - 1 }
+    mc_copy(ime_obs, dst, ime_comp, n)
+    poke(dst + n, 0)
+    clip_set(dst, n)
+    ime_clear()
+    -> n
+}
+
+fn ime_status {
+    ime_register()
+    out "IME mode="
+    out ime_mode
+    out " len="
+    out ime_len
+    out " cands="
+    out ime_cand_cnt
+    out " lex="
+    out ime_lex_cnt
+    out " ulex="
+    out ime_ulex_cnt
+    out " comp="
+    i = 0
+    loop {
+        when i >= ime_len { break }
+        putchar(ime_comp[i])
+        i = i + 1
+    }
+    out "
+"
+}
+
+fn ime_module op arg1 arg2 dst cap {
+    ? ime_register() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, ime_mode_get()) }
+    when op == 1 { -> mc_number(dst, cap, ime_set_mode(0)) }
+    when op == 2 { -> mc_number(dst, cap, ime_set_mode(1)) }
+    when op == 3 { -> mc_number(dst, cap, ime_putc(peek(arg2))) }
+    when op == 4 { -> ime_commit(dst, cap) }
+    when op == 5 {
+        ime_clear()
+        -> mc_number(dst, cap, 0)
+    }
+    -> 0 - 4
+}

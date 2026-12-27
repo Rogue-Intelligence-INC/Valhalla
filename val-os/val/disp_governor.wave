@@ -19,6 +19,8 @@ dg_active_backend = 1
 dg_res_share = 800
 dg_frame_budget_us = 16666
 dg_last_frame_us = 1000
+dg_last_blit_px = 0
+dg_last_fx_ops = 0
 dg_throttled = 0
 dg_degraded = 0
 dg_opt_epochs = 0
@@ -66,6 +68,28 @@ fn dg_tag_out kind v {
     -> 0
 }
 
+# Effect bitmask permission by active dg_fx_level:
+# bit 1=alpha, 2=frosted_blur, 4=drop_shadow, 8=rounded_corners
+# Ultra (fx>=3): all (15); Balanced (fx==2): alpha+shadow+round (13); Perf/Min (fx<=1): opaque fast-path (0)
+fn dg_fx_mask_for tier {
+    when tier >= 3 { -> 15 }
+    when tier == 2 { -> 13 }
+    -> 0
+}
+
+fn dg_fx_mask -> dg_fx_mask_for(dg_fx_level)
+
+fn dg_fx_allows_tier tier bit {
+    m = dg_fx_mask_for(tier)
+    ? bit == 1 -> m % 2
+    ? bit == 2 -> (m / 2) % 2
+    ? bit == 4 -> (m / 4) % 2
+    ? bit == 8 -> (m / 8) % 2
+    -> 0
+}
+
+fn dg_fx_allows bit -> dg_fx_allows_tier(dg_fx_level, bit)
+
 fn dg_apply_derived {
     gon = fr_res_online_of(3)
     dg_res_share = fr_res_share_of(5)
@@ -96,7 +120,9 @@ fn disp_gov_set key val {
     when key == 3 {
         when val == 50 || val == 75 || val == 100 { dg_manual_scale = val } otherwise { dg_manual_scale = 0 }
     }
-    when key == 4 { dg_manual_fx = m_clamp(val, 0, 3) }
+    when key == 4 {
+        when val < 0 { dg_manual_fx = 0 - 1 } otherwise { dg_manual_fx = m_clamp(val, 0, 3) }
+    }
     when key == 5 {
         when val <= 0 { dg_manual_particles = 0 } otherwise { dg_manual_particles = m_clamp(val, 16, 1024) }
     }
@@ -140,12 +166,18 @@ fn disp_gov_tick frame_us {
         when dg_throttled == 1 && dg_preset <= 1 { dg_degraded = 1 } otherwise { dg_degraded = 0 }
     }
     dg_apply_derived()
-    fr_report_usage(9, 16, frame_us, 0)
-    fr_report_usage(10, 12, frame_us, 0)
+    fr_report_usage(9, 16, frame_us, dg_last_blit_px)
+    fr_report_usage(10, 12, frame_us, dg_last_fx_ops)
     when dg_throttled == 1 && pth == 0 { dg_emit_evt("throttled") }
     when dg_degraded == 1 && pdeg == 0 { dg_emit_evt("degraded") }
     when (dg_throttled == 0 && pth == 1) || (dg_degraded == 0 && pdeg == 1) { dg_emit_evt("recovered") }
     -> dg_preset
+}
+
+fn disp_gov_tick_fx frame_us blit_px fx_ops {
+    dg_last_blit_px = blit_px
+    dg_last_fx_ops = fx_ops
+    -> disp_gov_tick(frame_us)
 }
 
 fn disp_gov_sync {
@@ -165,6 +197,8 @@ fn disp_gov_status_print {
     out dg_scale_pct
     out "% fx="
     out dg_fx_level
+    out " fx_mask="
+    out dg_fx_mask()
     out " zbuf="
     out dg_zbuf_on
     out " max_particles="
@@ -188,6 +222,8 @@ fn disp_gov_status_print {
     out dg_opt_epochs
     out " hal="
     out dhal_backend
+    out " hash="
+    out dhal_last_hash
     out "
 "
     -> 0

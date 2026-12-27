@@ -1,0 +1,207 @@
+# Generated from val/module_specs/*.json. Do not edit by hand.
+use val/module_contract
+use val/app_compat
+use val/clipboard
+use val/cred
+use val/fat
+use val/font
+use val/ime
+use val/power
+use val/remote
+use val/rights
+use val/time
+use val/unicode
+use val/update
+
+fn mods_gen_init {
+    mods_reg("compat", 38, 8, 2)
+    compat_init()
+    mods_reg("clip", 33, 3, 2)
+    clip_register()
+    mods_reg("cred", 36, 3, 2)
+    cred_init()
+    mods_reg("fat", 35, 7, 2)
+    fat_init()
+    mods_reg("font", 32, 9, 1)
+    font_init()
+    mods_reg("ime", 34, 3, 2)
+    ime_register()
+    mods_reg("power", 30, 3, 2)
+    power_register()
+    mods_reg("remote", 39, 3, 2)
+    remote_init()
+    mods_reg("rights", 41, 3, 2)
+    rights_init()
+    mods_reg("time", 31, 4, 2)
+    time_register()
+    mods_reg("unicode", 40, 9, 1)
+    unicode_init()
+    mods_reg("update", 37, 3, 2)
+    update_init()
+    -> 1
+}
+
+fn mods_gen_dispatch name op a b dst cap {
+    when mods_match(name, "compat") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> compat_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "check") == 1 {
+            -> compat_module(1, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "clip") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> clip_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "set") == 1 {
+            -> clip_module(1, a, b, dst, cap)
+        }
+        when mods_match(op, "get") == 1 {
+            -> clip_module(2, a, b, dst, cap)
+        }
+        when mods_match(op, "clear") == 1 {
+            -> clip_module(3, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "cred") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> cred_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "put") == 1 {
+            ? mc_allow(4) == 0 -> 0 - 3
+            -> cred_module(1, a, b, dst, cap)
+        }
+        when mods_match(op, "get") == 1 {
+            ? mc_allow(4) == 0 -> 0 - 3
+            -> cred_module(2, a, b, dst, cap)
+        }
+        when mods_match(op, "del") == 1 {
+            ? mc_allow(4) == 0 -> 0 - 3
+            -> cred_module(3, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "fat") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> fat_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "probe") == 1 {
+            -> fat_module(1, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "font") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> font_module(0, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "ime") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> ime_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "latin") == 1 {
+            -> ime_module(1, a, b, dst, cap)
+        }
+        when mods_match(op, "put") == 1 {
+            -> ime_module(3, a, b, dst, cap)
+        }
+        when mods_match(op, "commit") == 1 {
+            -> ime_module(4, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "power") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> power_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "halt") == 1 {
+            ? mc_allow(5) == 0 -> 0 - 3
+            -> power_module(1, a, b, dst, cap)
+        }
+        when mods_match(op, "reboot") == 1 {
+            ? mc_allow(5) == 0 -> 0 - 3
+            -> power_module(2, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "remote") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> remote_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "open") == 1 {
+            ? mc_allow(2) == 0 -> 0 - 3
+            -> remote_module(1, a, b, dst, cap)
+        }
+        when mods_match(op, "close") == 1 {
+            ? mc_allow(2) == 0 -> 0 - 3
+            -> remote_module(2, a, b, dst, cap)
+        }
+        when mods_match(op, "ping") == 1 {
+            ? mc_allow(2) == 0 -> 0 - 3
+            -> remote_module(3, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "rights") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> rights_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "check") == 1 {
+            -> rights_module(1, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "time") == 1 {
+        when mods_match(op, "ticks") == 1 {
+            -> time_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "utc") == 1 {
+            -> time_module(1, a, b, dst, cap)
+        }
+        when mods_match(op, "tz") == 1 {
+            -> time_module(2, a, b, dst, cap)
+        }
+        when mods_match(op, "set") == 1 {
+            ? mc_allow(9) == 0 -> 0 - 3
+            -> time_module(3, a, b, dst, cap)
+        }
+        when mods_match(op, "tzset") == 1 {
+            ? mc_allow(9) == 0 -> 0 - 3
+            -> time_module(4, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "unicode") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> unicode_module(0, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    when mods_match(name, "update") == 1 {
+        when mods_match(op, "status") == 1 {
+            -> update_module(0, a, b, dst, cap)
+        }
+        when mods_match(op, "stage") == 1 {
+            ? mc_allow(6) == 0 -> 0 - 3
+            -> update_module(1, a, b, dst, cap)
+        }
+        when mods_match(op, "verify") == 1 {
+            ? mc_allow(6) == 0 -> 0 - 3
+            -> update_module(2, a, b, dst, cap)
+        }
+        when mods_match(op, "apply") == 1 {
+            ? mc_allow(6) == 0 -> 0 - 3
+            -> update_module(3, a, b, dst, cap)
+        }
+        when mods_match(op, "rollback") == 1 {
+            ? mc_allow(6) == 0 -> 0 - 3
+            -> update_module(4, a, b, dst, cap)
+        }
+        -> 0 - 4
+    }
+    -> 0 - 1
+}

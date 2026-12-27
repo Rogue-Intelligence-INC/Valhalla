@@ -1,0 +1,94 @@
+# FAT16/FAT32 BPB validator & volume descriptor parser (live module id=35).
+use val/module_contract
+use val/syslog
+
+fat_ready = 0
+fat_type = 0
+fat_bps = 0
+fat_spc = 0
+fat_fats = 0
+fat_data_lba = 0
+fat_clusters = 0
+
+fn fat_init {
+    when fat_ready == 1 { -> 1 }
+    ? mc_declare(35, 7, 2, 256, 1, 1, "status,probe") < 0 -> 0 - 1
+    fat_ready = 1
+    -> 1
+}
+
+fn fat_is_pow2 v {
+    ? v <= 0 -> 0
+    loop {
+        when v == 1 { -> 1 }
+        when v % 2 != 0 { -> 0 }
+        v = v / 2
+    }
+    -> 0
+}
+
+fn fat_u16 b off -> peek(b + off) + peek(b + off + 1) * 256
+
+fn fat_u32 b off {
+    -> peek(b + off) + peek(b + off + 1) * 256 + peek(b + off + 2) * 65536 + peek(b + off + 3) * 16777216
+}
+
+# Validate a 512-byte Boot Parameter Block buffer. Returns 16 (FAT16), 32 (FAT32), or <0 on error.
+fn fat_probe_bpb b n {
+    fat_init()
+    ? n < 512 -> 0 - 1
+    ? peek(b + 510) != 85 || peek(b + 511) != 170 -> 0 - 2
+    bps = fat_u16(b, 11)
+    ? bps != 512 && bps != 1024 && bps != 2048 && bps != 4096 -> 0 - 3
+    spc = peek(b + 13)
+    ? spc > 128 || fat_is_pow2(spc) == 0 -> 0 - 4
+    rsvd = fat_u16(b, 14)
+    ? rsvd < 1 -> 0 - 5
+    nfats = peek(b + 16)
+    ? nfats != 1 && nfats != 2 -> 0 - 6
+    root_ent = fat_u16(b, 17)
+    tot16 = fat_u16(b, 19)
+    tot32 = fat_u32(b, 32)
+    tot = tot16
+    when tot == 0 { tot = tot32 }
+    ? tot == 0 -> 0 - 7
+    fatsz16 = fat_u16(b, 22)
+    fatsz32 = fat_u32(b, 36)
+    fatsz = fatsz16
+    when fatsz == 0 { fatsz = fatsz32 }
+    ? fatsz == 0 -> 0 - 8
+    root_secs = (root_ent * 32 + bps - 1) / bps
+    data_start = rsvd + nfats * fatsz + root_secs
+    ? tot <= data_start -> 0 - 9
+    clusters = (tot - data_start) / spc
+    ftype = 16
+    when clusters >= 65525 || fatsz16 == 0 { ftype = 32 }
+    fat_type = ftype
+    fat_bps = bps
+    fat_spc = spc
+    fat_fats = nfats
+    fat_data_lba = data_start
+    fat_clusters = clusters
+    -> ftype
+}
+
+fn fat_status {
+    fat_init()
+    out "FAT type="
+    out fat_type
+    out " bps="
+    out fat_bps
+    out " spc="
+    out fat_spc
+    out " data_lba="
+    out fat_data_lba
+    out "
+"
+}
+
+fn fat_module op arg1 arg2 dst cap {
+    ? fat_init() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, fat_type) }
+    when op == 1 { -> mc_number(dst, cap, fat_data_lba) }
+    -> 0 - 4
+}

@@ -1,11 +1,12 @@
+use bare/layout
 # Existing Val-OS GPU slot protocol, native CPU kernels and CUDA bridge.
 unified {
     i: 0.8
 }
 
-fn gn_ref ctx index -> peek64(ctx - 0x600000 + index * 8)
-fn gn_get ctx index -> peek32(gn_ref(ctx, index) - 0x600000)
-fn gn_set ctx index val { poke32(gn_ref(ctx, index) - 0x600000, val) }
+fn gn_ref ctx index -> peek64(ctx - abi_data() + index * 8)
+fn gn_get ctx index -> peek32(gn_ref(ctx, index) - abi_data())
+fn gn_set ctx index val { poke32(gn_ref(ctx, index) - abi_data(), val) }
 fn gn_slot off -> peek64(0xe0000 + off)
 fn gn_put off val { poke64(0xe0000 + off, val) }
 
@@ -13,23 +14,23 @@ fn gn_gpu_lock ctx {
     lk = gn_ref(ctx, 10)
     loop {
         when bare.cas32(lk, 0, 1) != 0 { -> 0 }
-        poke64(lk - 0x600000 + 8, peek64(lk - 0x600000 + 8) + 1)
+        poke64(lk - abi_data() + 8, peek64(lk - abi_data() + 8) + 1)
         bare.pause()
     }
 }
 
 fn gn_gpu_unlock ctx {
     lk = gn_ref(ctx, 10)
-    poke32(lk - 0x600000, 0)
+    poke32(lk - abi_data(), 0)
     -> 0
 }
 
 fn gn_pub_telemetry ctx {
     gn_put(0xf0, gn_get(ctx, 14))
-    ts = gn_ref(ctx, 11) - 0x600000
+    ts = gn_ref(ctx, 11) - abi_data()
     gn_put(0x100, peek64(ts + 16))
     gn_put(0x108, peek64(ts + 24))
-    lk = gn_ref(ctx, 10) - 0x600000
+    lk = gn_ref(ctx, 10) - abi_data()
     gn_put(0x110, peek64(lk + 8))
     gn_put(0x118, peek64(ts + 40))
 }
@@ -55,7 +56,7 @@ fn gn_bar_size bus slot func {
 
 fn gn_cpu ctx op n start step a b dst {
     req = gn_ref(ctx, 15)
-    p = req - 0x600000
+    p = req - abi_data()
     poke64(p, op)
     poke64(p + 8, n)
     poke64(p + 16, start)
@@ -68,7 +69,7 @@ fn gn_cpu ctx op n start step a b dst {
 
 fn gn_transfer ctx mode job a b dst reply {
     req = gn_ref(ctx, 15)
-    p = req - 0x600000
+    p = req - abi_data()
     poke64(p, mode)
     poke64(p + 8, gn_ref(ctx, 11))
     poke64(p + 16, job)
@@ -80,7 +81,7 @@ fn gn_transfer ctx mode job a b dst reply {
 }
 
 fn gn_job base op n local rules start step {
-    p = base - 0x600000
+    p = base - abi_data()
     poke64(p, 0x4a55504745564157)
     poke32(p + 8, op)
     poke32(p + 12, n)
@@ -105,7 +106,7 @@ fn gn_publish ctx {
     gn_put(0x90, gn_get(ctx, 0))
     gn_put(0x98, gn_get(ctx, 1))
     gn_put(0xa0, backend)
-    gn_put(0xa8, peek64(gn_ref(ctx, 4) - 0x600000))
+    gn_put(0xa8, peek64(gn_ref(ctx, 4) - abi_data()))
     gn_put(0xb0, ready == 0)
     gn_put(0xb8, ready)
     gn_put(0xc0, display)
@@ -119,7 +120,7 @@ fn gn_nvidia ctx bus slot func {
     cmd = cmd + (1 - cmd / 2 % 2) * 2 + (1 - cmd / 4 % 2) * 4
     gn_pci_write(bus, slot, func, 4, cmd)
     size = gn_bar_size(bus, slot, func)
-    when size { poke64(gn_ref(ctx, 4) - 0x600000, size) }
+    when size { poke64(gn_ref(ctx, 4) - abi_data(), size) }
     lo = gn_pci_read(bus, slot, func, 0x10)
     addr = lo / 16 * 16
     when lo / 2 % 4 == 2 { addr = addr + gn_pci_read(bus, slot, func, 0x14) * 0x100000000 }
@@ -134,10 +135,10 @@ fn gn_probe ctx {
     gn_set(ctx, 1, 0)
     gn_set(ctx, 2, 1)
     gn_set(ctx, 3, 0)
-    poke64(gn_ref(ctx, 4) - 0x600000, 0)
-    to = peek64(gn_ref(ctx, 12) - 0x600000) / 2
+    poke64(gn_ref(ctx, 4) - abi_data(), 0)
+    to = peek64(gn_ref(ctx, 12) - abi_data()) / 2
     when to < 50000000 { to = 50000000 }
-    poke64(gn_ref(ctx, 11) - 0x600000 + 8, to)
+    poke64(gn_ref(ctx, 11) - abi_data() + 8, to)
     job = gn_ref(ctx, 23)
     gn_job(job, 7, 1, 1, 0, 1, 0)
     when gn_transfer(ctx, 0, job, 0, 0, gn_ref(ctx, 24), gn_ref(ctx, 25)) != 0 {
@@ -164,7 +165,7 @@ fn gn_probe ctx {
                     when (display || vendor == 0x10de) && (gn_get(ctx, 0) == 0 || vendor == 0x10de) {
                         gn_set(ctx, 0, vendor)
                         gn_set(ctx, 1, id / 65536)
-                        poke64(gn_ref(ctx, 4) - 0x600000, gn_bar_size(bus, slot, func))
+                        poke64(gn_ref(ctx, 4) - abi_data(), gn_bar_size(bus, slot, func))
                         when vendor == 0x10de { gn_nvidia(ctx, bus, slot, func) }
                     }
                     when func == 0 && gn_pci_read(bus, slot, 0, 0x0c) / 0x800000 % 2 == 0 { break }
@@ -182,7 +183,7 @@ fn gn_vec addr n {
     second = 0
     last = 0
     when n > 0 {
-        p = addr - 0x600000
+        p = addr - abi_data()
         first = peek64(p)
         last = peek64(p + (n - 1) * 8)
         when n > 1 { second = peek64(p + 8) }
@@ -193,7 +194,7 @@ fn gn_vec addr n {
     gn_put(0x58, last)
 }
 
-fn gn_elapsed ctx tick -> (bare.tsc() - tick) * 1000000 / peek64(gn_ref(ctx, 12) - 0x600000)
+fn gn_elapsed ctx tick -> (bare.tsc() - tick) * 1000000 / peek64(gn_ref(ctx, 12) - abi_data())
 
 fn gn_dispatch ctx {
     op = gn_slot(0x18) % 0x100000000
@@ -235,12 +236,12 @@ fn gn_dispatch ctx {
             gn_vec(c, 0)
             -> 0
         }
-        when needs_a { a = 0x600000 + aoff }
-        when needs_b { b = 0x600000 + boff }
+        when needs_a { a = abi_data() + aoff }
+        when needs_b { b = abi_data() + boff }
     }
     field = gn_slot(0x50)
     when field < 0 || field > 1000 { field = 1000 }
-    local = peek32(gn_ref(ctx, 13) - 0x600000 + field * 4)
+    local = peek32(gn_ref(ctx, 13) - abi_data() + field * 4)
     when n > 0 && n < local { local = n }
     job = gn_ref(ctx, 21)
     reply = gn_ref(ctx, 22)
@@ -252,7 +253,7 @@ fn gn_dispatch ctx {
         gn_put(0xf8, 0)
     }
     min_batch = gn_get(ctx, 14)
-    device = gn_get(ctx, 3) && peek64(gn_ref(ctx, 11) - 0x600000) > 0 && gn_slot(0x48) != 0
+    device = gn_get(ctx, 3) && peek64(gn_ref(ctx, 11) - abi_data()) > 0 && gn_slot(0x48) != 0
     when device && min_batch > 0 && local > 0 && n >= min_batch {
         ta = 0
         tb = 0
@@ -263,23 +264,23 @@ fn gn_dispatch ctx {
         transferred = bare.tsc()
         used = gn_transfer(ctx, 1, job, ta, tb, tc, reply)
         gn_put(0xe8, gn_elapsed(ctx, transferred))
-        when peek64(gn_ref(ctx, 11) - 0x600000) <= 0 {
+        when peek64(gn_ref(ctx, 11) - abi_data()) <= 0 {
             gn_probe(ctx)
             gn_publish(ctx)
         }
     }
     when pixels {
-        when used { bare.call(gn_ref(ctx, 18), 0x600000 + dst, c, bytes) }
-        otherwise { gn_cpu(ctx, work_op, n, start, step, 0, 0, 0x600000 + dst) }
+        when used { bare.call(gn_ref(ctx, 18), abi_data() + dst, c, bytes) }
+        otherwise { gn_cpu(ctx, work_op, n, start, step, 0, 0, abi_data() + dst) }
         color = start % 0x100000000
         when color < 0 { color = color + 0x100000000 }
         gn_put(0x58, color)
     } otherwise {
         result = 0
-        when used { result = peek64(reply - 0x600000 + 16) }
+        when used { result = peek64(reply - abi_data() + 16) }
         otherwise { result = gn_cpu(ctx, work_op, n, start, step, a, b, c) }
         when vector {
-            when op != 1 { bare.call(gn_ref(ctx, 18), 0x600000 + dst, c, bytes) }
+            when op != 1 { bare.call(gn_ref(ctx, 18), abi_data() + dst, c, bytes) }
             gn_vec(c, n)
         } otherwise { gn_put(0x58, result) }
     }
@@ -306,7 +307,7 @@ fn gn_span ctx x y n color {
         gn_cpu(ctx, 9, n, color, 0, 0, 0, row + x * 4)
         -> 0
     }
-    p = row - 0x600000 + x * 3
+    p = row - abi_data() + x * 3
     end = p + n * 3
     loop {
         ? p >= end -> 0

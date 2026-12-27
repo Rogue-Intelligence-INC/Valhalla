@@ -296,6 +296,23 @@ fn vfs_dec n {
     -> 0
 }
 
+# Decode hw(22) once for both views. POOL occupies one byte below CORE.
+fn vfs_proc_row rec with_core {
+    vfs_dec(rec % 65536)
+    putchar(32)
+    vfs_dec(rec / 65536 % 256)
+    putchar(32)
+    vfs_dec(rec / 16777216 % 256)
+    putchar(32)
+    vfs_dec(rec / 4294967296 % 256)
+    when with_core {
+        putchar(32)
+        vfs_dec(rec / 1099511627776)
+    }
+    putchar(10)
+    -> 1
+}
+
 fn vfs_ps {
     out "PID STATE UID POOL\n"
     when vfs_bare() {
@@ -303,14 +320,7 @@ fn vfs_ps {
         loop {
             rec = syscall.hw(22, i, 0)
             when rec != 0 {
-                vfs_dec(rec - (rec / 65536) * 65536)
-                putchar(32)
-                vfs_dec((rec / 65536) - (rec / 16777216) * 256)
-                putchar(32)
-                vfs_dec((rec / 16777216) - (rec / 4294967296) * 256)
-                putchar(32)
-                vfs_dec(rec / 4294967296)
-                putchar(10)
+                vfs_proc_row(rec, 0)
             }
             i = i + 1
             ? i >= 8 -> 0
@@ -355,8 +365,15 @@ fn vfs_put path src n {
     when vfs_bare() {
         fd = syscall.open(path, 577, 420)
         ? fd < 0 -> 1
-        syscall.write(fd, src, n)
+        done = 0
+        loop {
+            when done >= n { break }
+            wrote = syscall.write(fd, src + done, n - done)
+            when wrote <= 0 || wrote > n - done { break }
+            done = done + wrote
+        }
         syscall.close(fd)
+        ? done != n -> 1
         -> 0
     }
     -> vol_put(path, src, n)

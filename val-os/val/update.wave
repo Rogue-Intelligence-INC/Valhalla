@@ -1,0 +1,109 @@
+# Atomic staged update state machine (live module id=37), gated by rights_can(6).
+# States: 0=IDLE, 1=STAGED, 2=VERIFIED, 3=APPLIED, 4=ROLLED_BACK
+use val/module_contract
+use val/rights
+
+update_ready = 0
+update_state = 0
+update_slot = 0
+update_version = 1
+update_prev_ver = 1
+update_staged_ver = 0
+update_exp_hash = 0
+
+fn update_init {
+    when update_ready == 1 { -> 1 }
+    ? mc_declare(37, 3, 2, 256, 1, 6, "status,stage,verify,apply,rollback") < 0 -> 0 - 1
+    update_ready = 1
+    -> 1
+}
+
+fn update_register -> update_init()
+
+fn update_reset {
+    update_state = 0
+    update_slot = 0
+    update_version = 1
+    update_prev_ver = 1
+    update_staged_ver = 0
+    update_exp_hash = 0
+    -> 0
+}
+
+fn update_stage ver exp_hash {
+    update_init()
+    ? rights_can(6) == 0 -> 0 - 3
+    ? ver <= 0 || exp_hash == 0 -> 0 - 1
+    update_staged_ver = ver
+    update_exp_hash = exp_hash
+    update_state = 1
+    -> 1
+}
+
+fn update_verify actual_hash {
+    update_init()
+    ? rights_can(6) == 0 -> 0 - 3
+    ? update_state != 1 -> 0 - 1
+    ? actual_hash != update_exp_hash -> 0 - 2
+    update_state = 2
+    -> 1
+}
+
+fn update_apply {
+    update_init()
+    ? rights_can(6) == 0 -> 0 - 3
+    ? update_state != 2 -> 0 - 1
+    update_prev_ver = update_version
+    update_version = update_staged_ver
+    update_slot = 1 - update_slot
+    update_state = 3
+    -> update_version
+}
+
+fn update_rollback {
+    update_init()
+    ? rights_can(6) == 0 -> 0 - 3
+    ? update_state != 3 -> 0 - 1
+    update_version = update_prev_ver
+    update_slot = 1 - update_slot
+    update_state = 4
+    -> update_version
+}
+
+fn update_status {
+    update_init()
+    out "Update state="
+    out update_state
+    out " slot="
+    out update_slot
+    out " ver="
+    out update_version
+    out "
+"
+}
+
+fn update_module op arg1 arg2 dst cap {
+    ? update_init() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, update_state) }
+    when op == 1 {
+        r = update_stage(arg1, 12345)
+        ? r < 0 -> r
+        -> mc_number(dst, cap, r)
+    }
+    when op == 2 {
+        r = update_verify(arg1)
+        ? r < 0 -> r
+        -> mc_number(dst, cap, r)
+    }
+    when op == 3 {
+        r = update_apply()
+        ? r < 0 -> r
+        -> mc_number(dst, cap, r)
+    }
+    when op == 4 {
+        r = update_rollback()
+        ? r < 0 -> r
+        -> mc_number(dst, cap, r)
+    }
+    -> 0 - 4
+}

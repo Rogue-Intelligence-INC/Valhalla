@@ -1,3 +1,4 @@
+use bare/layout
 # Fate bootloader. Memory, detect, layout, pools, then jump to the kernel.
 
 use val/store
@@ -27,7 +28,7 @@ fn val_path_fate {
 }
 boot_kind = 0
 boot_mode_bits = 64
-val_kernel_base = 0x401000
+val_kernel_base = abi_code()
 val_stack_base = 0
 val_heap_base = 0x4000
 
@@ -156,10 +157,43 @@ fn val_apply_memory {
     boot_mode_bits = vmem_get(104)
 }
 
+# Exercise the existing cold-boot allocation against its physical backing.
+# A page inside the allocation can never be a neighbor's boundary fragment.
+fn val_pool_alias addr bytes {
+    page = sp_chunk_size()
+    first = sp_pages(addr)
+    i = 0
+    loop {
+        ? i >= tile.pools() -> 0
+        base = peek64(888960 + i * 32)
+        span = peek64(888960 + i * 32 + 8)
+        when addr >= base && addr + bytes <= base + span {
+            idx = first - sp_pages(base)
+            ? idx >= sp_mapped(i) -> 0
+            pa = sp_page_at(i, idx)
+            ? pa == 0 -> 0
+            off = first * page
+            saved = peek64(off)
+            poke64(off, pa + addr)
+            seen = fb_r64(pa)
+            poke64(off, saved)
+            -> seen == pa + addr
+        }
+        i = i + 1
+    }
+}
+
 fn val_init_pools {
     fate.field(900, 200, 200)
-    a = tile.alloc(16)
-    tile.free(a, 16)
+    bytes = sp_chunk_size() * 2
+    a = tile.alloc(bytes)
+    when platform.probe() == 3 {
+        verified = 0
+        when a > 0 { verified = val_pool_alias(a, bytes) }
+        when verified { out "[Space] Tile mapping verified\n" }
+        otherwise { sp_violation() }
+    }
+    when a > 0 { tile.free(a, bytes) }
     fate.field(200, 200, 900)
     a = tile.alloc(16)
     tile.free(a, 16)
@@ -181,8 +215,8 @@ fn val_fate_boot verbose {
     poke32(0x1213000, 0)
     poke32(0x1213004, 0)
     poke32(0x1213008, 0)
-    poke32(0x1213018, 0)
-    poke32(0x121301c, 0)
+    poke32(sp_place_choice(), 0)
+    poke32(sp_place_ready(), 0)
     poke32(0x1213020, val_mode)
     when verbose { out "[Fate] wake\n" }
     when val_mem_load() {

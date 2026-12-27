@@ -68,6 +68,11 @@ $registry = @(
         Options = @{}
     },
     @{
+        Name = "modules"; File = "Modules.ps1"; Function = "Invoke-CheckModules"
+        DependsOn = @(); StateFrom = $null; Publish = $false; PublishAux = $false
+        Options = @{ DetailedDevices = $true }
+    },
+    @{
         Name = "ahci"; File = "Ahci.ps1"; Function = "Invoke-CheckAhci"
         DependsOn = @("persist"); StateFrom = "persist"; Publish = $false; PublishAux = $false
         Options = @{ Disk = "ahci" }

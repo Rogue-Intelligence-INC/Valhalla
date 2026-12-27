@@ -11,6 +11,8 @@ ipc_inited = 0
 ipc_pub_cnt = 0
 ipc_del_cnt = 0
 
+ipc_ring_next = 0
+ipc_drop_cnt = 0
 fn ipc_topic_slot idx -> ipc_topics + idx * 32
 fn ipc_msg_slot idx -> ipc_msgs + idx * 96
 
@@ -67,7 +69,7 @@ fn ipcbus_subscribe topic_id mod_id {
                 k = k + 1
             }
             cur = peek32(ta + 4)
-            poke32(ta + 4, cur + bit)
+            when (cur / bit) % 2 == 0 { poke32(ta + 4, cur + bit) }
             -> 1
         }
         i = i + 1
@@ -75,35 +77,59 @@ fn ipcbus_subscribe topic_id mod_id {
     -> 0
 }
 
+
+# Closed ring slot allocator: prefers free slot in modular order; if saturated,
+# evicts oldest broadcast topic-3 slot first, else modular oldest slot (never jams).
+fn ipcbus_alloc_slot {
+    k = 0
+    loop {
+        when k >= 32 { break }
+        idx = (ipc_ring_next + k) % 32
+        when peek32(ipc_msg_slot(idx) + 0) == 0 {
+            ipc_ring_next = (idx + 1) % 32
+            -> idx
+        }
+        k = k + 1
+    }
+    k = 0
+    loop {
+        when k >= 32 { break }
+        idx = (ipc_ring_next + k) % 32
+        when peek32(ipc_msg_slot(idx) + 4) == 3 {
+            ipc_drop_cnt = ipc_drop_cnt + 1
+            ipc_ring_next = (idx + 1) % 32
+            -> idx
+        }
+        k = k + 1
+    }
+    idx = ipc_ring_next
+    ipc_drop_cnt = ipc_drop_cnt + 1
+    ipc_ring_next = (idx + 1) % 32
+    -> idx
+}
+
 fn ipcbus_pub topic_id src_mod dst_mod payload plen {
     ipcbus_init()
     n = len(payload)
     when plen > 0 && plen < n { n = plen }
     when n > 75 { n = 75 }
-    i = 0
+    slot = ipcbus_alloc_slot()
+    ma = ipc_msg_slot(slot)
+    poke32(ma + 0, 1)
+    poke32(ma + 4, topic_id)
+    poke32(ma + 8, src_mod)
+    poke32(ma + 12, dst_mod)
+    poke32(ma + 16, n)
+    j = 0
     loop {
-        when i >= 32 { break }
-        ma = ipc_msg_slot(i)
-        when peek32(ma + 0) == 0 {
-            poke32(ma + 0, 1)
-            poke32(ma + 4, topic_id)
-            poke32(ma + 8, src_mod)
-            poke32(ma + 12, dst_mod)
-            poke32(ma + 16, n)
-            j = 0
-            loop {
-                when j >= n { break }
-                poke(ma + 20 + j, payload[j])
-                j = j + 1
-            }
-            poke(ma + 20 + n, 0)
-            ipc_pub_cnt = ipc_pub_cnt + 1
-            fr_report_usage(6, n + 20, 8, 0)
-            -> 1
-        }
-        i = i + 1
+        when j >= n { break }
+        poke(ma + 20 + j, payload[j])
+        j = j + 1
     }
-    -> 0
+    poke(ma + 20 + n, 0)
+    ipc_pub_cnt = ipc_pub_cnt + 1
+    fr_report_usage(6, n + 20, 8, 0)
+    -> 1
 }
 
 # Buffer variant: payload is a buf offset.
@@ -112,30 +138,28 @@ fn ipcbus_pub_buf topic_id src_mod dst_mod payload plen {
     n = lc_buf_len(payload)
     when plen > 0 && plen < n { n = plen }
     when n > 75 { n = 75 }
-    i = 0
-    loop {
-        when i >= 32 { break }
-        ma = ipc_msg_slot(i)
-        when peek32(ma + 0) == 0 {
-            poke32(ma + 0, 1)
-            poke32(ma + 4, topic_id)
-            poke32(ma + 8, src_mod)
-            poke32(ma + 12, dst_mod)
-            poke32(ma + 16, n)
-            j = 0
-            loop {
-                when j >= n { break }
-                poke(ma + 20 + j, peek(payload + j))
-                j = j + 1
-            }
-            poke(ma + 20 + n, 0)
-            ipc_pub_cnt = ipc_pub_cnt + 1
-            fr_report_usage(6, n + 20, 8, 0)
-            -> 1
-        }
-        i = i + 1
+    drops0 = ipc_drop_cnt
+    slot = ipcbus_alloc_slot()
+    # Passive capture: evicting an unread message = undrained residual (order signal).
+    when ipc_drop_cnt > drops0 && alg_ready() == 1 {
+        alg_serial_observe(0, topic_id, 0, 0, 1)
     }
-    -> 0
+    ma = ipc_msg_slot(slot)
+    poke32(ma + 0, 1)
+    poke32(ma + 4, topic_id)
+    poke32(ma + 8, src_mod)
+    poke32(ma + 12, dst_mod)
+    poke32(ma + 16, n)
+    j = 0
+    loop {
+        when j >= n { break }
+        poke(ma + 20 + j, peek(payload + j))
+        j = j + 1
+    }
+    poke(ma + 20 + n, 0)
+    ipc_pub_cnt = ipc_pub_cnt + 1
+    fr_report_usage(6, n + 20, 8, 0)
+    -> 1
 }
 
 fn ipcbus_recv topic_id out_buf out_cap {

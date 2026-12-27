@@ -1,13 +1,14 @@
+use bare/layout
 # Native console, input polling and language-facing platform slots.
 unified {
     i: 0.8
 }
 
-fn kn_ref ctx field -> peek64(ctx - 0x600000 + field * 8)
+fn kn_ref ctx field -> peek64(ctx - abi_data() + field * 8)
 
 fn kn_copy dst src n {
-    d = dst - 0x600000
-    s = src - 0x600000
+    d = dst - abi_data()
+    s = src - abi_data()
     i = 0
     loop {
         when i + 8 > n { break }
@@ -22,8 +23,8 @@ fn kn_copy dst src n {
 }
 
 fn kn_string dst src {
-    d = dst - 0x600000
-    s = src - 0x600000
+    d = dst - abi_data()
+    s = src - abi_data()
     i = 0
     loop {
         ch = peek(s + i)
@@ -42,7 +43,7 @@ fn kn_putc ch {
 }
 
 fn kn_serial addr n {
-    p = addr - 0x600000
+    p = addr - abi_data()
     i = 0
     last = 0
     loop {
@@ -129,10 +130,10 @@ fn kn_usb_poll ctx {
 fn kn_usb_key ctx {
     kn_usb_poll(ctx)
     ? peek32(0x3088) == 0 -> 0 - 1
-    rep = 0x1451000 - 0x600000
+    rep = 0x1451000 - abi_data()
     key = peek(rep + 2)
     mods = peek(rep)
-    prev = kn_ref(ctx, 3) - 0x600000
+    prev = kn_ref(ctx, 3) - abi_data()
     old = peek(prev)
     poke(prev, key)
     ? key == 0 || key == old -> 0 - 1
@@ -169,7 +170,7 @@ fn kn_tick ctx {
 }
 
 fn kn_read ctx {
-    waiting = kn_ref(ctx, 6) - 0x600000
+    waiting = kn_ref(ctx, 6) - abi_data()
     poke32(waiting, 1)
     loop {
         bare.call(kn_ref(ctx, 7))
@@ -204,14 +205,14 @@ fn kn_lang ctx {
         result = 12 + (display != 0) + 2 * (peek32(0x200c) != 0)
         poke32(0x3018, result)
     }
-    when op == 74 || op == 75 || op == 82 || op == 85 {
+    when op == 74 || op == abi_op_ticks() || op == abi_op_hz() || op == 85 {
         bare.call(kn_ref(ctx, 7))
         when op == 74 && display {
             result = peek32(0x3018)
             when result == 0 { result = 15 }
         }
-        when op == 75 { result = peek32(0x3000) }
-        when op == 82 { result = peek32(0x3004) }
+        when op == abi_op_ticks() { result = peek32(abi_ticks()) }
+        when op == abi_op_hz() { result = peek32(abi_hz()) }
         when op == 85 {
             when peek32(0x200c) == 0 {
                 poke32(0x2000, 0x2100)
@@ -230,7 +231,7 @@ fn kn_lang ctx {
         pitch = peek32(0x100c)
         when fb != 0 && pitch != 0 {
             addr = (fb + kn_arg(0x88) * pitch + kn_arg(0x80) * 4) % 0x100000000
-            poke32(addr - 0x600000, kn_arg(0x90))
+            poke32(addr - abi_data(), kn_arg(0x90))
         }
         result = 1
     }
@@ -238,17 +239,17 @@ fn kn_lang ctx {
         bare.call(kn_ref(ctx, 12))
         bare.call(kn_ref(ctx, 13))
     }
-    when op == 110 || op == 114 || op == 115 { result = peek32(kn_ref(ctx, 14) - 0x600000) }
+    when op == 110 || op == 114 || op == 115 { result = peek32(kn_ref(ctx, 14) - abi_data()) }
     when op == 111 { bare.call(kn_ref(ctx, 15), kn_arg(0x80)) }
     when op == 112 {
-        poke32(kn_ref(ctx, 16) - 0x600000, kn_arg(0x80))
-        poke32(kn_ref(ctx, 17) - 0x600000, kn_arg(0x90))
-        poke32(kn_ref(ctx, 18) - 0x600000, kn_arg(0xa0))
-        poke32(kn_ref(ctx, 19) - 0x600000, kn_arg(0xb0))
+        poke32(kn_ref(ctx, 16) - abi_data(), kn_arg(0x80))
+        poke32(kn_ref(ctx, 17) - abi_data(), kn_arg(0x90))
+        poke32(kn_ref(ctx, 18) - abi_data(), kn_arg(0xa0))
+        poke32(kn_ref(ctx, 19) - abi_data(), kn_arg(0xb0))
     }
     when op == 113 {
         req = kn_ref(ctx, 20)
-        p = req - 0x600000
+        p = req - abi_data()
         poke64(p, kn_arg(0x80))
         poke64(p + 8, kn_arg(0x90))
         poke64(p + 16, kn_arg(0xa0))
@@ -261,7 +262,7 @@ fn kn_lang ctx {
     -> result
 }
 
-fn kn_flag ctx i -> peek32(kn_ref(ctx, i) - 0x600000)
+fn kn_flag ctx i -> peek32(kn_ref(ctx, i) - abi_data())
 fn kn_user ctx -> kn_flag(ctx, 34) != 0 && kn_flag(ctx, 35) == 0 && kn_flag(ctx, 36) == 0 && kn_flag(ctx, 37) == 0
 
 fn kernel_native op ctx a b c d e {
@@ -283,7 +284,7 @@ fn kernel_native op ctx a b c d e {
         poke64(0xd8010, 1)
         poke64(0xd9008, kn_ref(ctx, 24))
         poke64(0xd9010, 1)
-        poke64(0xda008, kn_ref(ctx, 25))
+        poke64(abi_dispatch(), kn_ref(ctx, 25))
         poke64(0xda010, 1)
         -> 0
     }
@@ -293,12 +294,12 @@ fn kernel_native op ctx a b c d e {
         -> pool
     }
     when op == 12 {
-        busy = kn_ref(ctx, 53) - 0x600000
+        busy = kn_ref(ctx, 53) - abi_data()
         ? kn_flag(ctx, 54) == 0 || kn_flag(ctx, 35) != 0 || peek32(busy) != 0 -> 0
         poke32(busy, 1)
         bare.call(kn_ref(ctx, 27))
         req = kn_ref(ctx, 58)
-        p = req - 0x600000
+        p = req - abi_data()
         poke64(p, 83)
         poke64(p + 8, 0)
         poke64(p + 16, 0)
@@ -311,7 +312,7 @@ fn kernel_native op ctx a b c d e {
         poke64(p + 32, kn_ref(ctx, 55))
         node = bare.call(kn_ref(ctx, 28), req)
         when node >= 0 {
-            poke64(kn_ref(ctx, 29) - 0x600000, b)
+            poke64(kn_ref(ctx, 29) - abi_data(), b)
             kn_copy(kn_ref(ctx, 30), a, b)
             poke64(p, 1)
             poke64(p + 16, node)
@@ -327,7 +328,7 @@ fn kernel_native op ctx a b c d e {
     }
     when op == 16 {
         ? kn_flag(ctx, 40) != 0 && kn_flag(ctx, 39) != 0 -> 0 - 1
-        poke32(kn_ref(ctx, 39) - 0x600000, b)
+        poke32(kn_ref(ctx, 39) - abi_data(), b)
         bare.call(kn_ref(ctx, 41), 0, 8, b)
         -> kn_flag(ctx, 39)
     }
@@ -340,7 +341,7 @@ fn kernel_native op ctx a b c d e {
         }
         when b == 1 || b == 2 {
             ? bare.call(kn_ref(ctx, 43 + b), c, 0, 0xf00000) != 0 -> 0 - 1
-            -> peek32(0xf00000 - 0x600000)
+            -> peek32(0xf00000 - abi_data())
         }
         -> bare.call(kn_ref(ctx, 46))
     }
@@ -348,7 +349,7 @@ fn kernel_native op ctx a b c d e {
         i = 0
         loop {
             ? i >= b -> 0
-            poke32(a - 0x600000 + i * 4, c)
+            poke32(a - abi_data() + i * 4, c)
             i = i + 1
         }
     }
@@ -356,9 +357,9 @@ fn kernel_native op ctx a b c d e {
         ? kn_flag(ctx, 47) != 0 || kn_flag(ctx, 48) != 0 || kn_flag(ctx, 49) != 0 -> 0
         slot = bare.call(kn_ref(ctx, 51))
         ? slot <= 0 -> 0
-        poke32(kn_ref(ctx, 47) - 0x600000, 1)
+        poke32(kn_ref(ctx, 47) - abi_data(), 1)
         bare.call(kn_ref(ctx, 50), slot)
-        poke32(kn_ref(ctx, 47) - 0x600000, 0)
+        poke32(kn_ref(ctx, 47) - abi_data(), 0)
         -> 0
     }
     ? op == 13 -> bare.call(kn_ref(ctx, 31), kn_ref(ctx, 32))

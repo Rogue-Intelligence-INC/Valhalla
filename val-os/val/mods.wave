@@ -1,0 +1,205 @@
+# Bounded Fate-2 module facade. The catalog is generated from module_specs;
+# Fate's registry remains the sole authority for active module descriptors.
+use val/fate_registry
+use val/module_contract
+use val/mods_generated
+use val/dev
+
+buf mods_tbl 2048
+buf mods_result 256
+mods_ready = 0
+mods_cnt = 0
+
+fn mods_slot i -> mods_tbl + i * 64
+fn mods_id i -> peek32(mods_slot(i) + 32)
+fn mods_kind i -> peek32(mods_slot(i) + 36)
+fn mods_available i -> peek32(mods_slot(i) + 44)
+
+fn mods_match a literal {
+    n = len(literal)
+    ? n >= 32 -> 0
+    i = 0
+    loop {
+        when i >= n { break }
+        ? peek(a + i) != literal[i] -> 0
+        i = i + 1
+    }
+    -> peek(a + n) == 0
+}
+
+fn mods_equal_buf a b {
+    i = 0
+    loop {
+        ? i >= 32 -> 0
+        ca = peek(a + i)
+        cb = peek(b + i)
+        ? ca != cb -> 0
+        ? ca == 0 -> 1
+        i = i + 1
+    }
+}
+
+fn mods_reg name id kind caps {
+    ? mods_cnt >= 32 -> 0 - 1
+    i = 0
+    loop {
+        when i >= mods_cnt { break }
+        ? mods_id(i) == id || mods_match(mods_slot(i), name) -> 0 - 1
+        i = i + 1
+    }
+    slot = mods_slot(mods_cnt)
+    i = 0
+    loop {
+        when i >= 64 { break }
+        poke(slot + i, 0)
+        i = i + 1
+    }
+    mc_text(slot, 32, name)
+    poke32(slot + 32, id)
+    poke32(slot + 36, kind)
+    poke32(slot + 40, caps)
+    available = 0
+    when caps > 0 { available = 1 }
+    poke32(slot + 44, available)
+    mods_cnt = mods_cnt + 1
+    -> 1
+}
+
+fn mods_init {
+    when mods_ready == 1 { -> 1 }
+    mods_ready = 1
+    mods_cnt = 0
+    mods_gen_init()
+    -> 1
+}
+
+fn mods_find name {
+    mods_init()
+    i = 0
+    loop {
+        when i >= mods_cnt { break }
+        ? mods_equal_buf(mods_slot(i), name) -> i
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn mods_list {
+    mods_init()
+    out "Modules (Fate registry for linked; pending is not ready):\n"
+    i = 0
+    loop {
+        when i >= mods_cnt { break }
+        emit "  "
+        j = 0
+        loop {
+            c = peek(mods_slot(i) + j)
+            when c == 0 { break }
+            putchar(c)
+            j = j + 1
+        }
+        emit " id="
+        dev_num(mods_id(i))
+        emit " kind="
+        dev_num(mods_kind(i))
+        when mods_available(i) == 0 { emit " pending\n" }
+        otherwise {
+            when fr_find(mods_id(i)) < 0 { emit " unavailable\n" }
+            otherwise {
+                emit " state="
+                dev_num(fr_state_of(mods_id(i)))
+                emit " budget="
+                dev_num(fr_budget_of(mods_id(i)))
+                p = fr_obs(fr_find(mods_id(i)))
+                emit " shape(bytes/us)="
+                dev_num(peek32(p + 68))
+                putchar(47)
+                dev_num(peek32(p + 140))
+                emit " calls="
+                dev_num(fb_r64(fr_desc(fr_find(mods_id(i))) + 40))
+                emit " in/out="
+                dev_num(peek64(p + 144))
+                putchar(47)
+                dev_num(peek64(p + 152))
+                putchar(10)
+            }
+        }
+        i = i + 1
+    }
+    -> mods_cnt
+}
+
+fn mods_parse_int text {
+    sign = 1
+    i = 0
+    when peek(text) == 45 { sign = 0 - 1
+        i = 1 }
+    ? peek(text + i) < 48 || peek(text + i) > 57 -> 0
+    n = 0
+    loop {
+        c = peek(text + i)
+        when c < 48 || c > 57 { break }
+        ? n > 200000000 -> 0
+        n = n * 10 + c - 48
+        i = i + 1
+    }
+    -> n * sign
+}
+
+# Uniform bounded I/O: result is a NUL-terminated text buffer, return is byte
+# length or negative error. No direct hardware numbers or duplicate declarations.
+fn mods_dispatch name op arg1 arg2 dst cap {
+    idx = mods_find(name)
+    ? idx < 0 -> 0 - 1
+    ? mods_available(idx) == 0 -> 0 - 2
+    slot = mods_slot(idx)
+    rid = peek32(slot + 48) - 1
+    id = mods_id(idx)
+    when rid < 0 || rid >= fb_r32(fr_base() + 8) || fb_r32(fr_desc(rid)) != id {
+        rid = fr_find(id)
+        ? rid < 0 -> 0 - 2
+        poke32(slot + 48, rid + 1)
+    }
+    da = fr_desc(rid)
+    ? fb_r32(da + 4) != mods_kind(idx) || fb_r32(da + 8) != peek32(mods_slot(idx) + 40) -> 0 - 2
+    ? cap <= 0 -> 0 - 1
+    poke(dst, 0)
+    incoming = mc_cstrlen(arg2, cap)
+    obs = fr_obs(rid)
+    saved_len = peek64(obs + 216)
+    saved_ptr = peek64(obs + 224)
+    extent = 0
+    when incoming < cap { extent = incoming + 1 }
+    poke64(obs + 216, extent)
+    poke64(obs + 224, arg2)
+    start = bridge.ticks()
+    rc = mods_gen_dispatch(name, op, arg1, arg2, dst, cap)
+    ticks = bridge.ticks() - start
+    elapsed = 0 - 1
+    poke64(obs + 216, saved_len)
+    poke64(obs + 224, saved_ptr)
+    when ticks > 0 {
+        hz = bridge.freq()
+        when hz > 0 { elapsed = ticks * 1000000 / hz }
+    }
+    -> fr_observe_call(rid, incoming, rc, elapsed)
+}
+
+fn mods_print_result n {
+    when n < 0 {
+        when n == 0 - 2 { out "module unavailable\n" }
+        otherwise {
+            when n == 0 - 3 { out "module permission denied\n" }
+            otherwise { out "module operation failed\n" }
+        }
+        -> n
+    }
+    i = 0
+    loop {
+        when i >= n { break }
+        putchar(peek(mods_result + i))
+        i = i + 1
+    }
+    putchar(10)
+    -> n
+}

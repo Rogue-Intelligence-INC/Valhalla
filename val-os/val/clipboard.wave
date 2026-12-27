@@ -1,0 +1,68 @@
+# Clipboard service (text). User-session scoped, bounded buffer.
+
+use val/syslog
+use val/module_contract
+
+buf clip_buf 4096
+clip_len = 0
+clip_ready = 0
+clip_obs = 0
+
+fn clip_register {
+    when clip_ready == 1 { -> 1 }
+    idx = mc_declare(33, 3, 2, 512, 1, 1, "status,set,get,clear")
+    ? idx < 0 -> 0 - 1
+    clip_obs = fr_obs(idx)
+    clip_ready = 1
+    syslog_write(1, 32, 100, "clipboard ready")
+    -> 1
+}
+
+fn clip_clear {
+    clip_register()
+    clip_len = 0
+    clip_buf[0] = 0
+    -> 0
+}
+
+fn clip_set addr n {
+    ? clip_register() < 0 -> 0 - 1
+    when n < 0 { n = 0 }
+    when n > 4095 { n = 4095 }
+    mc_copy(clip_obs, clip_buf, addr, n)
+    clip_buf[n] = 0
+    clip_len = n
+    -> n
+}
+
+fn clip_len_get { -> clip_len }
+
+fn clip_get dst max {
+    ? clip_register() < 0 -> 0 - 1
+    when max <= 0 { -> 0 }
+    n = clip_len
+    when n > max - 1 { n = max - 1 }
+    mc_copy(clip_obs, dst, clip_buf, n)
+    poke(dst + n, 0)
+    -> n
+}
+
+fn clip_status {
+    clip_register()
+    out "Clipboard len="
+    out clip_len
+    out "\n"
+}
+
+# The login boundary clears session text; max payload stays bounded.
+fn clip_module op arg1 arg2 dst cap {
+    ? clip_register() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, clip_len_get()) }
+    when op == 1 { -> mc_number(dst, cap, clip_set(arg2, mc_extent(clip_obs, arg2, 4095))) }
+    when op == 2 { -> clip_get(dst, cap) }
+    when op == 3 {
+        clip_clear()
+        -> mc_number(dst, cap, 0)
+    }
+    -> 0 - 4
+}

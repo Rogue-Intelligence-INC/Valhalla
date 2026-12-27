@@ -1,16 +1,25 @@
-# Val-OS Fate-2 Z-Order Dirty-Rect Compositor & Semantic Scene Layer.
+# Val-OS Fate-2 Z-Order Tiled Dirty-Rect Effects Compositor & Semantic Scene Layer.
 use val/surface
 use val/vec_proj
 use val/gfx2d
 use val/display_hal
 use val/disp_governor
 use val/fate_app
+use val/ipc_bus
+use val/alg_group
 
 comp_inited = 0
 comp_focused_wid = 0 - 1
 comp_last_merge = 0
 comp_last_blit_px = 0
+comp_last_fx_ops = 0
+comp_force_full = 0
+comp_backdrop_color = 0x0A0E14
 buf comp_wins 1024
+# 16,384-pixel (64 KB) tiled composite backbuffer; any dirty rect is automatically tiled into <=16384 px strips.
+buf comp_fb 65536
+buf comp_ev_buf 48
+buf comp_num_tmp 16
 
 fn comp_desc wid -> comp_wins + wid * 128
 
@@ -24,6 +33,13 @@ fn comp_init {
         i = i + 1
     }
     comp_focused_wid = 0 - 1
+    comp_force_full = 1
+    -> 1
+}
+
+fn comp_set_backdrop color {
+    comp_backdrop_color = 255 * 16777216 + (color % 16777216)
+    comp_force_full = 1
     -> 1
 }
 
@@ -52,7 +68,185 @@ fn comp_add_win sid role z title {
     poke32(d + 28, 500)
     poke32(d + 32, 0)
     lc_put_str(d + 40, 0, 31, title)
+    # Effects fields inside 128-byte descriptor (offsets 72..88)
+    poke32(d + 72, 255)
+    poke32(d + 76, 0)
+    poke32(d + 80, 0)
+    poke32(d + 84, 3)
+    poke32(d + 88, 4)
+    poke32(d + 92, 0)
+    poke32(d + 96, 3)
+    poke32(d + 100, 0)
+    comp_force_full = 1
     -> slot
+}
+
+fn comp_set_owner wid app_id {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    poke32(comp_desc(wid) + 92, app_id)
+    -> 1
+}
+
+fn comp_win_owner wid {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0 - 1
+    -> peek32(comp_desc(wid) + 92)
+}
+
+fn comp_set_fx_cap wid cap {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    d = comp_desc(wid)
+    poke32(d + 96, m_clamp(cap, 0, 3))
+    sid = peek32(d + 4)
+    when surf_valid(sid) != 0 { surf_mark_dirty(sid, 0, 0, surf_w(sid), surf_h(sid)) }
+    -> 1
+}
+
+fn comp_win_fx_cap wid {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0 - 1
+    -> peek32(comp_desc(wid) + 96)
+}
+
+fn comp_set_ipc_topic wid topic_id {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    poke32(comp_desc(wid) + 100, topic_id)
+    -> 1
+}
+
+fn comp_set_visible wid vis {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    poke32(comp_desc(wid) + 16, vis)
+    comp_force_full = 1
+    -> 1
+}
+
+fn comp_destroy_win wid {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    d = comp_desc(wid)
+    j = 0
+    loop {
+        when j >= 128 { break }
+        poke(d + j, 0)
+        j = j + 1
+    }
+    when comp_focused_wid == wid { comp_focused_wid = 0 - 1 }
+    comp_force_full = 1
+    -> 1
+}
+
+fn comp_destroy_by_owner app_id {
+    comp_init()
+    ? app_id <= 0 -> 0
+    cnt = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = comp_desc(i)
+        when peek32(d) != 0 && peek32(d + 92) == app_id {
+            comp_destroy_win(i)
+            cnt = cnt + 1
+        }
+        i = i + 1
+    }
+    -> cnt
+}
+
+fn comp_win_count {
+    comp_init()
+    c = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        when peek32(comp_desc(i)) != 0 { c = c + 1 }
+        i = i + 1
+    }
+    -> c
+}
+
+fn comp_put_i32 dst pos v {
+    when v < 0 {
+        poke(dst + pos, 45)
+        pos = pos + 1
+        v = 0 - v
+    }
+    when v == 0 {
+        poke(dst + pos, 48)
+        -> pos + 1
+    }
+    n = 0
+    loop {
+        when v <= 0 || n >= 12 { break }
+        poke(comp_num_tmp + n, 48 + (v % 10))
+        v = v / 10
+        n = n + 1
+    }
+    loop {
+        when n <= 0 { break }
+        n = n - 1
+        poke(dst + pos, peek(comp_num_tmp + n))
+        pos = pos + 1
+    }
+    -> pos
+}
+
+fn comp_emit_ev topic dst_app ev_type a b {
+    ? topic <= 0 -> 0
+    p = 0
+    poke(comp_ev_buf + p, 69)
+    p = p + 1
+    p = comp_put_i32(comp_ev_buf, p, ev_type)
+    poke(comp_ev_buf + p, 58)
+    p = p + 1
+    p = comp_put_i32(comp_ev_buf, p, a)
+    poke(comp_ev_buf + p, 58)
+    p = p + 1
+    p = comp_put_i32(comp_ev_buf, p, b)
+    poke(comp_ev_buf + p, 0)
+    -> ipcbus_pub_buf(topic, 9, dst_app, comp_ev_buf, 0)
+}
+
+fn comp_set_opacity wid opacity {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    d = comp_desc(wid)
+    poke32(d + 72, m_clamp(opacity, 0, 255))
+    sid = peek32(d + 4)
+    surf_mark_dirty(sid, 0, 0, surf_w(sid), surf_h(sid))
+    -> 1
+}
+
+# fx_flags: 1=alpha_blend, 2=frosted_glass_blur, 4=drop_shadow, 8=rounded_corners
+fn comp_set_fx wid fx_flags radius {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    d = comp_desc(wid)
+    poke32(d + 76, fx_flags % 16)
+    poke32(d + 80, m_clamp(radius, 0, 24))
+    sid = peek32(d + 4)
+    surf_mark_dirty(sid, 0, 0, surf_w(sid), surf_h(sid))
+    -> 1
+}
+
+fn comp_mark_all_dirty {
+    comp_init()
+    comp_force_full = 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = comp_desc(i)
+        when peek32(d) != 0 && peek32(d + 16) != 0 {
+            sid = peek32(d + 4)
+            surf_mark_dirty(sid, 0, 0, surf_w(sid), surf_h(sid))
+        }
+        i = i + 1
+    }
+    -> 1
 }
 
 fn comp_set_focus wid {
@@ -92,10 +286,15 @@ fn comp_rebalance {
                 when j >= 8 { break }
                 dj = comp_desc(j)
                 when j != i && peek32(dj) != 0 && peek32(dj + 16) != 0 && peek32(dj + 12) > zi {
-                    sj = peek32(dj + 4)
-                    when surf_x(sj) <= xi && surf_y(sj) <= yi && surf_x(sj) + surf_w(sj) >= xi + wi && surf_y(sj) + surf_h(sj) >= yi + hi {
-                        occ = 1
-                        break
+                    # Only fully opaque, non-alpha, non-rounded windows occlude windows behind them
+                    j_op = peek32(dj + 72)
+                    j_fx = peek32(dj + 76)
+                    when j_op >= 255 && (j_fx % 2) == 0 && ((j_fx / 8) % 2) == 0 {
+                        sj = peek32(dj + 4)
+                        when surf_x(sj) <= xi && surf_y(sj) <= yi && surf_x(sj) + surf_w(sj) >= xi + wi && surf_y(sj) + surf_h(sj) >= yi + hi {
+                            occ = 1
+                            break
+                        }
                     }
                 }
                 j = j + 1
@@ -118,11 +317,159 @@ fn comp_rebalance {
     -> 1
 }
 
+# Composite one tile (tx, ty, tw, th) in ascending Z order into comp_fb, then present to HAL.
+fn comp_render_tile tx ty tw th {
+    bg_argb = 255 * 16777216 + (comp_backdrop_color % 16777216)
+    n = tw * th
+    i = 0
+    loop {
+        when i >= n { break }
+        poke32(comp_fb + i * 4, bg_argb)
+        i = i + 1
+    }
+    z = 0
+    loop {
+        when z > 16 { break }
+        wi = 0
+        loop {
+            when wi >= 8 { break }
+            d = comp_desc(wi)
+            when peek32(d) != 0 && peek32(d + 16) != 0 && peek32(d + 32) == 0 && peek32(d + 12) == z {
+                sid = peek32(d + 4)
+                wx = surf_x(sid)
+                wy = surf_y(sid)
+                ww = surf_w(sid)
+                wh = surf_h(sid)
+                wop = peek32(d + 72)
+                wfx = peek32(d + 76)
+                wrad = peek32(d + 80)
+                wblur = peek32(d + 84)
+                wsh = peek32(d + 88)
+                has_alpha_fx = wfx % 2
+                has_blur_fx = (wfx / 2) % 2
+                has_sh_fx = (wfx / 4) % 2
+                has_rd_fx = (wfx / 8) % 2
+                eff_tier = dg_fx_level
+                wcap = peek32(d + 96)
+                when wcap < eff_tier { eff_tier = wcap }
+                allow_alpha = dg_fx_allows_tier(eff_tier, 1)
+                allow_blur = dg_fx_allows_tier(eff_tier, 2)
+                allow_shadow = dg_fx_allows_tier(eff_tier, 4)
+                allow_round = dg_fx_allows_tier(eff_tier, 8)
+
+                # 1) Soft drop shadow under window bounds
+                when has_sh_fx != 0 && allow_shadow != 0 && wop > 0 {
+                    when wx + ww + wsh + 4 > tx && wx - wsh < tx + tw && wy + wh + wsh + 5 > ty && wy - wsh < ty + th {
+                        gfx_dst_ptr = comp_fb
+                        gfx_dst_w = tw
+                        gfx_dst_h = th
+                        gfx_dst_ox = tx
+                        gfx_dst_oy = ty
+                        gfx_draw_shadow_buf(wx, wy, ww, wh, wsh, (120 * wop) / 255)
+                        comp_last_fx_ops = comp_last_fx_ops + 1
+                    }
+                }
+
+                # Compute intersection of window with current tile
+                ix0 = wx
+                iy0 = wy
+                ix1 = wx + ww
+                iy1 = wy + wh
+                when ix0 < tx { ix0 = tx }
+                when iy0 < ty { iy0 = ty }
+                when ix1 > tx + tw { ix1 = tx + tw }
+                when iy1 > ty + th { iy1 = ty + th }
+                when ix1 > ix0 && iy1 > iy0 && wop > 0 {
+                    # 2) Frosted-glass backdrop blur on already-composited comp_fb
+                    when has_blur_fx != 0 && allow_blur != 0 {
+                        ab = alg_param_e(0)
+                        when ab > 0 {
+                            eb = wblur
+                            when eb > ab { eb = ab }
+                            gfx_dst_ptr = comp_fb
+                            gfx_dst_w = tw
+                            gfx_dst_h = th
+                            gfx_box_blur_buf(ix0 - tx, iy0 - ty, ix1 - ix0, iy1 - iy0, eb)
+                            comp_last_fx_ops = comp_last_fx_ops + 2
+                        }
+                    }
+
+                    # 3) Window pixel composite (fast opaque path vs ARGB32/rounded blend path)
+                    use_alpha = 0
+                    when allow_alpha != 0 && (wop < 255 || has_alpha_fx != 0) { use_alpha = 1 }
+                    use_round = 0
+                    when allow_round != 0 && has_rd_fx != 0 && wrad > 0 { use_round = 1 }
+                    sptr = surf_color_ptr(sid)
+                    when use_alpha == 0 && use_round == 0 {
+                        py = iy0
+                        loop {
+                            when py >= iy1 { break }
+                            srow = sptr + ((py - wy) * ww + (ix0 - wx)) * 4
+                            drow = comp_fb + ((py - ty) * tw + (ix0 - tx)) * 4
+                            cnt = ix1 - ix0
+                            x = 0
+                            loop {
+                                when x >= cnt { break }
+                                poke32(drow + x * 4, 255 * 16777216 + (peek32(srow + x * 4) % 16777216))
+                                x = x + 1
+                            }
+                            py = py + 1
+                        }
+                    } otherwise {
+                        comp_last_fx_ops = comp_last_fx_ops + 1
+                        py = iy0
+                        loop {
+                            when py >= iy1 { break }
+                            ly = py - wy
+                            srow = sptr + (ly * ww) * 4
+                            drow = comp_fb + ((py - ty) * tw) * 4
+                            px = ix0
+                            loop {
+                                when px >= ix1 { break }
+                                lx = px - wx
+                                inside = 1
+                                when use_round != 0 { inside = gfx_in_rounded_rect(lx, ly, ww, wh, wrad) }
+                                when inside != 0 {
+                                    sc = peek32(srow + lx * 4)
+                                    ea = wop
+                                    when has_alpha_fx != 0 {
+                                        sa = px_a(sc)
+                                        ea = (sa * wop + 128) / 256
+                                    }
+                                    when ea >= 255 {
+                                        poke32(drow + (px - tx) * 4, 255 * 16777216 + (sc % 16777216))
+                                    } otherwise {
+                                        when ea > 0 {
+                                            dp = drow + (px - tx) * 4
+                                            poke32(dp, px_blend_over(peek32(dp), sc, ea))
+                                        }
+                                    }
+                                }
+                                px = px + 1
+                            }
+                            py = py + 1
+                        }
+                    }
+                }
+            }
+            wi = wi + 1
+        }
+        z = z + 1
+    }
+    dhal_src_rx = 0
+    dhal_src_ry = 0
+    dhal_src_rw = tw
+    dhal_src_rh = th
+    -> dhal_present_rect(comp_fb, tw, tx, ty)
+}
+
 fn comp_present {
     comp_init()
     disp_gov_init()
-    dhal_init()
-    dhal_frame_t0 = bridge.ticks()
+    ser_on = alg_ready()
+    when ser_on == 1 { alg_serial_enter(0, 9) }
+    dhal_begin_frame()
+    comp_last_fx_ops = 0
     tdc = 0
     tdp = 0
     i = 0
@@ -139,64 +486,132 @@ fn comp_present {
         i = i + 1
     }
     merge = eq_disp_dirty_merge(tdc, tdp, dhal_sw * dhal_sh)
+    when comp_force_full != 0 { merge = 1 }
     comp_last_merge = merge
-    bpx = 0
-    # Composite in ascending Z order (0..16)
-    z = 0
-    loop {
-        when z > 16 { break }
-        i = 0
-        loop {
-            when i >= 8 { break }
-            d = comp_desc(i)
-            when peek32(d) != 0 && peek32(d + 16) != 0 && peek32(d + 32) == 0 && peek32(d + 12) == z {
-                sid = peek32(d + 4)
-                sd = surf_desc(sid)
-                when merge == 1 || peek32(sd + 64) != 0 {
-                    dhal_src_rx = 0
-                    dhal_src_ry = 0
-                    dhal_src_rw = surf_w(sid)
-                    dhal_src_rh = surf_h(sid)
-                    when merge == 0 {
-                        dhal_src_rx = peek32(sd + 68)
-                        dhal_src_ry = peek32(sd + 72)
-                        dhal_src_rw = peek32(sd + 76)
-                        dhal_src_rh = peek32(sd + 80)
-                    }
-                    bpx = bpx + dhal_present_rect(surf_color_ptr(sid), surf_w(sid), surf_x(sid) + dhal_src_rx, surf_y(sid) + dhal_src_ry)
-                    poke32(sd + 64, 0)
-                }
-            }
-            i = i + 1
-        }
-        z = z + 1
-    }
-    comp_last_blit_px = bpx
-    us = dhal_end_frame(bpx)
-    disp_gov_tick(us)
-    -> us
-}
 
-fn comp_route_input ev_type a b {
-    comp_init()
-    ? ev_type != 1 -> comp_focused_wid
-    bw = 0 - 1
-    bz = 0 - 1
+    # Compute merged screen-space dirty bounding box
+    dx0 = dhal_sw
+    dy0 = dhal_sh
+    dx1 = 0
+    dy1 = 0
     i = 0
     loop {
         when i >= 8 { break }
         d = comp_desc(i)
         when peek32(d) != 0 && peek32(d + 16) != 0 && peek32(d + 32) == 0 {
-            s = peek32(d + 4)
-            when a >= surf_x(s) && a < surf_x(s) + surf_w(s) && b >= surf_y(s) && b < surf_y(s) + surf_h(s) && peek32(d + 12) >= bz {
-                bz = peek32(d + 12)
-                bw = i
+            sid = peek32(d + 4)
+            sd = surf_desc(sid)
+            when merge == 1 || peek32(sd + 64) != 0 {
+                rx0 = surf_x(sid)
+                ry0 = surf_y(sid)
+                rx1 = rx0 + surf_w(sid)
+                ry1 = ry0 + surf_h(sid)
+                when merge == 0 {
+                    rx0 = surf_x(sid) + peek32(sd + 68)
+                    ry0 = surf_y(sid) + peek32(sd + 72)
+                    rx1 = rx0 + peek32(sd + 76)
+                    ry1 = ry0 + peek32(sd + 80)
+                }
+                wfx = peek32(d + 76)
+                when ((wfx / 4) % 2) != 0 && dg_fx_allows(4) != 0 {
+                    pad = peek32(d + 88) + 4
+                    rx0 = rx0 - pad
+                    ry0 = ry0 - pad
+                    rx1 = rx1 + pad
+                    ry1 = ry1 + pad
+                }
+                when rx0 < dx0 { dx0 = rx0 }
+                when ry0 < dy0 { dy0 = ry0 }
+                when rx1 > dx1 { dx1 = rx1 }
+                when ry1 > dy1 { dy1 = ry1 }
             }
         }
         i = i + 1
     }
-    when bw >= 0 { comp_set_focus(bw) }
-    -> bw
+    when dx0 < 0 { dx0 = 0 }
+    when dy0 < 0 { dy0 = 0 }
+    when dx1 > dhal_sw { dx1 = dhal_sw }
+    when dy1 > dhal_sh { dy1 = dhal_sh }
+
+    bpx = 0
+    when dx1 > dx0 && dy1 > dy0 {
+        tx = dx0
+        loop {
+            when tx >= dx1 { break }
+            tw = dx1 - tx
+            when tw > 256 { tw = 256 }
+            max_th = 16384 / tw
+            alg_th = m_clamp(alg_param_i(0), 16, 128)
+            when max_th > alg_th { max_th = alg_th }
+            when max_th < 1 { max_th = 1 }
+            ty = dy0
+            loop {
+                when ty >= dy1 { break }
+                th = dy1 - ty
+                when th > max_th { th = max_th }
+                bpx = bpx + comp_render_tile(tx, ty, tw, th)
+                ty = ty + th
+            }
+            tx = tx + tw
+        }
+    }
+
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = comp_desc(i)
+        when peek32(d) != 0 {
+            surf_clear_dirty(peek32(d + 4))
+        }
+        i = i + 1
+    }
+    comp_force_full = 0
+    comp_last_blit_px = bpx
+    us = dhal_end_frame(bpx)
+    disp_gov_tick_fx(us, bpx, comp_last_fx_ops)
+    when dg_mode == 0 { alg_optimize_group(0, us, bpx) }
+    when ser_on == 1 { alg_serial_leave(0, 9, us, 0) }
+    -> us
+}
+
+fn comp_route_input ev_type a b {
+    comp_init()
+    when ev_type == 1 {
+        bw = 0 - 1
+        bz = 0 - 1
+        i = 0
+        loop {
+            when i >= 8 { break }
+            d = comp_desc(i)
+            when peek32(d) != 0 && peek32(d + 16) != 0 && peek32(d + 32) == 0 {
+                s = peek32(d + 4)
+                when a >= surf_x(s) && a < surf_x(s) + surf_w(s) && b >= surf_y(s) && b < surf_y(s) + surf_h(s) && peek32(d + 12) >= bz {
+                    bz = peek32(d + 12)
+                    bw = i
+                }
+            }
+            i = i + 1
+        }
+        when bw >= 0 {
+            comp_set_focus(bw)
+            bd = comp_desc(bw)
+            tp = peek32(bd + 100)
+            when tp > 0 { comp_emit_ev(tp, peek32(bd + 92), 1, a, b) }
+        }
+        -> bw
+    }
+    when ev_type == 2 || ev_type == 3 {
+        fw = comp_focused_wid
+        when fw >= 0 && fw < 8 {
+            fd = comp_desc(fw)
+            when peek32(fd) != 0 && peek32(fd + 16) != 0 && peek32(fd + 32) == 0 {
+                tp = peek32(fd + 100)
+                when tp > 0 { comp_emit_ev(tp, peek32(fd + 92), ev_type, a, b) }
+            }
+        }
+        -> fw
+    }
+    -> comp_focused_wid
 }
 
 fn comp_print_scene {
@@ -207,6 +622,10 @@ fn comp_print_scene {
     out comp_last_merge
     out " blit_px="
     out comp_last_blit_px
+    out " fx_ops="
+    out comp_last_fx_ops
+    out " hash="
+    out dhal_last_hash
     out " res_share="
     out dg_res_share
     out "
@@ -233,14 +652,18 @@ fn comp_print_scene {
             out surf_w(s)
             out "x"
             out surf_h(s)
-            out ") d_eff="
+            out ") op="
+            out peek32(d + 72)
+            out " fx="
+            out peek32(d + 76)
+            out " r="
+            out peek32(d + 80)
+            out " d_eff="
             out peek32(d + 28)
             out " occ="
             out peek32(d + 20)
             out " frozen="
             out peek32(d + 32)
-            out " zbuf="
-            out surf_has_z(s)
             out "
 "
         }
@@ -275,4 +698,188 @@ fn comp_demo_scene {
     comp_present()
     comp_print_scene()
     -> 1
+}
+
+# Comprehensive Layer-1 Renderer, Effects, Dirty-Rect & Fate Adaptive Self-Test/Benchmark
+fn comp_rend_bench {
+    ok = 1
+    # 1) Exact Porter-Duff src-over math verification
+    b1 = px_blend_over(px_rgb(0, 0, 0), px_rgb(255, 0, 0), 128)
+    when px_r(b1) != 128 || px_g(b1) != 0 || px_b(b1) != 0 {
+        out "RENDBENCH FAIL blend1
+"
+        ok = 0
+    }
+    b2 = px_blend_over(px_rgb(32, 64, 96), px_rgb(224, 160, 32), 128)
+    when px_r(b2) != 128 || px_g(b2) != 112 || px_b(b2) != 64 {
+        out "RENDBENCH FAIL blend2
+"
+        ok = 0
+    }
+
+    # 2) Build multi-layer effects scene (gradient bg + frosted-glass panel + rounded shadowed card)
+    alg_init()
+    alg_reset_group(0)
+    alg_session_begin(0, 0, 0, 0 - 1, dg_mode, dg_fx_level)
+    surf_reset_pools()
+    comp_inited = 0
+    comp_init()
+    disp_gov_init()
+    disp_gov_set(1, 1)
+    disp_gov_set(4, 0 - 1)
+    disp_gov_set(2, 3)
+
+    s_bg = surf_create(100, 72, 1, 0)
+    surf_set_pos(s_bg, 10, 10, 1)
+    gfx_fill_grad_v(s_bg, 0, 0, 100, 72, px_rgb(16, 32, 64), px_rgb(64, 140, 220))
+    gfx_draw_border(s_bg, 0, 0, 100, 72, px_rgb(120, 200, 255))
+    gfx_draw_text(s_bg, 6, 6, "VALBG", px_rgb(255, 255, 255), 0 - 1)
+
+    s_gl = surf_create(56, 42, 5, 0)
+    surf_set_pos(s_gl, 24, 18, 5)
+    surf_clear(s_gl, px_argb(170, 230, 245, 255))
+    gfx_fill_rounded_rect(s_gl, 2, 2, 52, 38, 6, px_argb(190, 40, 90, 160))
+    gfx_draw_text(s_gl, 8, 8, "GLASS", px_rgb(255, 255, 255), 0 - 1)
+
+    s_fg = surf_create(48, 32, 10, 0)
+    surf_set_pos(s_fg, 54, 34, 10)
+    surf_clear(s_fg, px_argb(240, 24, 34, 48))
+    gfx_fill_rect_alpha(s_fg, 4, 4, 40, 10, px_argb(160, 60, 180, 120))
+    gfx_draw_text(s_fg, 6, 16, "CARD", px_rgb(240, 248, 255), 0 - 1)
+
+    w0 = comp_add_win(s_bg, 3, 1, "grad_bg")
+    w1 = comp_add_win(s_gl, 2, 5, "frosted_glass")
+    w2 = comp_add_win(s_fg, 1, 10, "shadow_card")
+    comp_set_opacity(w1, 185)
+    comp_set_fx(w1, 15, 6)
+    comp_set_opacity(w2, 240)
+    comp_set_fx(w2, 13, 8)
+    comp_set_focus(w2)
+    comp_rebalance()
+
+    # Ultra tier (fx=3, mask=15: alpha+blur+shadow+round)
+    comp_mark_all_dirty()
+    us_ultra = comp_present()
+    px_full = comp_last_blit_px
+    h_ultra = dhal_last_hash
+
+    # Balanced tier (fx=2, mask=13: blur disabled)
+    disp_gov_set(2, 2)
+    comp_mark_all_dirty()
+    us_bal = comp_present()
+    h_noblur = dhal_last_hash
+    when h_noblur == h_ultra {
+        out "RENDBENCH FAIL blur_noop
+"
+        ok = 0
+    }
+
+    # Perf tier (fx=1, mask=0: opaque fast-path)
+    disp_gov_set(2, 1)
+    comp_mark_all_dirty()
+    us_fast = comp_present()
+    h_fast = dhal_last_hash
+    when h_fast == h_noblur {
+        out "RENDBENCH FAIL fx_noop
+"
+        ok = 0
+    }
+
+    # 3) Dirty-rect partial update savings (back on Ultra)
+    disp_gov_set(2, 3)
+    comp_mark_all_dirty()
+    comp_present()
+    gfx_fill_rect_alpha(s_fg, 8, 6, 16, 10, px_argb(180, 255, 120, 40))
+    us_dirty = comp_present()
+    px_dirty = comp_last_blit_px
+    h_dirty = dhal_last_hash
+    when px_dirty <= 0 || px_dirty * 2 >= px_full {
+        out "RENDBENCH FAIL dirty_ratio
+"
+        ok = 0
+    }
+    dirty_pct = (px_dirty * 100) / px_full
+
+    # 4) Fate Adaptive Auto-Scaling Loop (3 -> 2 -> 1 -> 2 -> 3) + Manual Override check
+    disp_gov_set(1, 0)
+    disp_gov_set(2, 3)
+    p1 = disp_gov_tick_fx(26000, px_full, 6)
+    p2 = disp_gov_tick_fx(26000, px_full, 4)
+    th_hi = dg_throttled
+    p3 = disp_gov_tick_fx(4000, px_dirty, 1)
+    p4 = disp_gov_tick_fx(4000, px_dirty, 2)
+    th_lo = dg_throttled
+    when p1 != 2 || p2 != 1 || th_hi != 1 || p3 != 2 || p4 != 3 || th_lo != 0 {
+        out "RENDBENCH FAIL fate_adapt
+"
+        ok = 0
+    }
+    # Verify manual override resists spike
+    disp_gov_set(1, 1)
+    disp_gov_set(2, 2)
+    pm = disp_gov_tick_fx(32000, px_full, 4)
+    when pm != 2 {
+        out "RENDBENCH FAIL manual_lock
+"
+        ok = 0
+    }
+    disp_gov_set(1, 0)
+
+    # 5) Algebraic Inverse Teardown: destroy every benchmark window/surface & restore focus/tier
+    comp_destroy_win(w2)
+    comp_destroy_win(w1)
+    comp_destroy_win(w0)
+    surf_free(s_fg)
+    surf_free(s_gl)
+    surf_free(s_bg)
+    comp_focused_wid = 0 - 1
+    disp_gov_set(1, 0)
+    disp_gov_set(2, 3)
+    alg_reset_group(0)
+    inv_ok = alg_session_end(0, comp_win_count(), surf_count_active())
+    when inv_ok == 0 || comp_win_count() != 0 || surf_count_active() != 0 {
+        out "RENDBENCH FAIL alg_inv\n"
+        ok = 0
+    }
+
+    out "RENDBENCH pixels_full="
+    out px_full
+    out " pixels_dirty="
+    out px_dirty
+    out " dirty_pct="
+    out dirty_pct
+    out "% us_ultra="
+    out us_ultra
+    out " us_bal="
+    out us_bal
+    out " us_fast="
+    out us_fast
+    out " us_dirty="
+    out us_dirty
+    out "
+"
+    out "RENDBENCH hash_ultra="
+    out h_ultra
+    out " hash_noblur="
+    out h_noblur
+    out " hash_fast="
+    out h_fast
+    out " hash_dirty="
+    out h_dirty
+    out " fate="
+    out p1
+    out "->"
+    out p2
+    out "->"
+    out p3
+    out "->"
+    out p4
+    out " manual="
+    out pm
+    when ok == 1 { out " PASS
+" } otherwise { out " FAIL
+" }
+    dhal_status_print()
+    disp_gov_status_print()
+    -> ok
 }

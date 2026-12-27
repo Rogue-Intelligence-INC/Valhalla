@@ -1,12 +1,13 @@
+use bare/layout
 # Shared physical table allocator. State holds CAS lock, bump cursor,
 # address-ordered free list. A block header stores span, link and self tag.
 # The ABI masks local IRQs while this non-recursive lock is held.
 unified {
     i: 0.8
 }
-fn ta_get addr -> peek64(addr - 0x600000)
+fn ta_get addr -> peek64(addr - abi_data())
 fn ta_set addr value {
-    poke64(addr - 0x600000, value)
+    poke64(addr - abi_data(), value)
 }
 fn ta_header {
     # 消费描述符 3：经 Tile 句柄取块头长度；句柄为 0 或 family 不符则回落 32。

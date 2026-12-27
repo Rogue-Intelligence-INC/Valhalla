@@ -6,6 +6,8 @@ use val/user
 use val/fs
 use val/sess
 use val/why
+use val/clipboard
+use val/ime
 
 buf login_issue 160
 buf login_motd 160
@@ -165,6 +167,9 @@ fn login_nologin uid {
 fn login_session uid {
     val_uid = uid
     val_gid = vuser_gid(uid)
+    # Clear all interactive text on every authentication boundary.
+    clip_clear()
+    ime_clear()
     when platform.probe() == 3 {
         syscall.setuser(uid)
         syscall.hw(64, val_gid, 0)

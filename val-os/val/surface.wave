@@ -1,10 +1,42 @@
-# Val-OS Surface, 16-bit Z-Buffer & Dirty-Rect Manager.
+# Val-OS Surface, ARGB32 Pixel Helpers, 16-bit Z-Buffer, Space-Backed Dynamic Surfaces & Dirty-Rect Manager.
+use val/space
+use val/alg_group
+
 surf_inited = 0
 buf surf_tbl 1024
-buf surf_color_pool 32768
+buf surf_color_pool 65536
 buf surf_z_pool 16384
 surf_color_bump = 0
 surf_z_bump = 0
+
+# ARGB32 pixel helpers (0xAARRGGBB). Legacy 0x00RRGGBB remains compatible.
+fn px_argb a r g b -> (a % 256) * 16777216 + (r % 256) * 65536 + (g % 256) * 256 + (b % 256)
+fn px_rgb r g b -> 255 * 16777216 + (r % 256) * 65536 + (g % 256) * 256 + (b % 256)
+fn px_a c -> (c / 16777216) % 256
+fn px_r c -> (c / 65536) % 256
+fn px_g c -> (c / 256) % 256
+fn px_b c -> c % 256
+fn px_rgb24 c -> c % 16777216
+
+# Fast integer Porter-Duff src-over blend: (src * a + dst * (255 - a) + 128) / 256
+fn px_blend_over dst src alpha {
+    ? alpha <= 0 -> dst
+    ? alpha >= 255 -> 255 * 16777216 + (src % 16777216)
+    ia = 255 - alpha
+    sr = (src / 65536) % 256
+    sg = (src / 256) % 256
+    sb = src % 256
+    dr = (dst / 65536) % 256
+    dg = (dst / 256) % 256
+    dst_b = dst % 256
+    rr = (sr * alpha + dr * ia + 128) / 256
+    rg = (sg * alpha + dg * ia + 128) / 256
+    rb = (sb * alpha + dst_b * ia + 128) / 256
+    when rr > 255 { rr = 255 }
+    when rg > 255 { rg = 255 }
+    when rb > 255 { rb = 255 }
+    -> 255 * 16777216 + rr * 65536 + rg * 256 + rb
+}
 
 fn surf_desc id -> surf_tbl + id * 128
 
@@ -22,21 +54,137 @@ fn surf_init {
     -> 1
 }
 
-fn surf_reset_pools {
-    surf_inited = 0
-    -> surf_init()
-}
-
 fn surf_valid id {
     surf_init()
     ? id < 0 || id >= 8 || peek32(surf_desc(id)) == 0 -> 0
     -> 1
 }
 
-fn surf_create w h z with_z {
+fn surf_count_active {
     surf_init()
+    c = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        when peek32(surf_desc(i)) != 0 { c = c + 1 }
+        i = i + 1
+    }
+    -> c
+}
+
+fn surf_backing_mode id {
+    ? surf_valid(id) == 0 -> 0 - 1
+    -> peek32(surf_desc(id) + 100)
+}
+
+fn surf_space_pages_total {
+    surf_init()
+    tot = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = surf_desc(i)
+        when peek32(d) != 0 && peek32(d + 100) == 1 {
+            tot = tot + peek32(d + 116)
+        }
+        i = i + 1
+    }
+    -> tot
+}
+
+fn surf_set_owner id owner {
+    ? surf_valid(id) == 0 -> 0
+    poke32(surf_desc(id) + 88, owner)
+    -> 1
+}
+
+fn surf_owner id {
+    ? surf_valid(id) == 0 -> 0 - 1
+    -> peek32(surf_desc(id) + 88)
+}
+
+fn surf_free id {
+    ? surf_valid(id) == 0 -> 0
+    d = surf_desc(id)
+    was_dyn = peek32(d + 100)
+    ssid = peek32(d + 104)
+    poke32(d, 0)
+    poke32(d + 64, 0)
+    poke32(d + 84, 0)
+    poke32(d + 88, 0)
+    when was_dyn == 1 {
+        sp_set_used(ssid, 0)
+        sp_reclaim_gen(ssid, 0)
+        poke32(d + 100, 0)
+        poke32(d + 104, 0)
+        poke32(d + 108, 0)
+        poke32(d + 112, 0)
+        poke32(d + 116, 0)
+        alg_optimize_group(1, 0, surf_count_active())
+    }
+    when surf_count_active() == 0 {
+        surf_color_bump = 0
+        surf_z_bump = 0
+        i = 0
+        loop {
+            when i >= 8 { break }
+            di = surf_desc(i)
+            poke32(di + 32, 0)
+            poke32(di + 40, 0)
+            poke32(di + 92, 0)
+            poke32(di + 96, 0)
+            poke32(di + 100, 0)
+            poke32(di + 104, 0)
+            poke32(di + 108, 0)
+            poke32(di + 112, 0)
+            poke32(di + 116, 0)
+            i = i + 1
+        }
+    }
+    -> 1
+}
+
+fn surf_reset_pools {
+    when surf_inited == 1 {
+        i = 0
+        loop {
+            when i >= 8 { break }
+            d = surf_desc(i)
+            when peek32(d) != 0 && peek32(d + 100) == 1 {
+                surf_free(i)
+            }
+            i = i + 1
+        }
+    }
+    surf_inited = 0
+    -> surf_init()
+}
+
+fn surf_free_by_owner owner {
+    surf_init()
+    ? owner <= 0 -> 0
+    freed = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        d = surf_desc(i)
+        when peek32(d) != 0 && peek32(d + 88) == owner {
+            surf_free(i)
+            freed = freed + 1
+        }
+        i = i + 1
+    }
+    -> freed
+}
+
+# Allocate a Space-backed dynamic surface (breaks the 64 KB static pool ceiling).
+# Uses dedicated Space slots 16..23 (1-to-1 with surface slots 0..7) and reclaims on surf_free.
+fn surf_create_dynamic w h z with_z owner {
+    surf_init()
+    ? w <= 0 || h <= 0 -> 0 - 1
     cn = w * h * 4
     zn = with_z * w * h * 2
+    ? zn > 16384 - surf_z_bump -> 0 - 1
     slot = 0 - 1
     i = 0
     loop {
@@ -47,7 +195,40 @@ fn surf_create w h z with_z {
         }
         i = i + 1
     }
-    ? slot < 0 || surf_color_bump + cn > 32768 || surf_z_bump + zn > 16384 -> 0 - 1
+    ? slot < 0 -> 0 - 1
+
+    n_pages = (cn + 4095) / 4096
+    ssid = 16 + slot
+    sp_ensure_init()
+    sd = sp_desc(ssid)
+    when fb_r32(sd + 4) == 0 {
+        sp_create(ssid, n_pages * 4096, 0, 3)
+    }
+    sp_set_used(ssid, cn)
+    have = fb_r32(sd + 44)
+    when have < n_pages {
+        gr = sp_grow(ssid, n_pages - have)
+        when gr == 0 {
+            sp_set_used(ssid, 0)
+            sp_reclaim_gen(ssid, 0)
+            -> 0 - 1
+        }
+    }
+    ? fb_r32(sd + 44) < n_pages -> 0 - 1
+
+    base_pa = sp_page_at(ssid, 0)
+    ? base_pa == 0 -> 0 - 1
+    contig = 1
+    k = 1
+    loop {
+        when k >= n_pages { break }
+        when sp_page_at(ssid, k) != base_pa + k * 4096 {
+            contig = 0
+            break
+        }
+        k = k + 1
+    }
+
     d = surf_desc(slot)
     poke32(d, 1)
     poke32(d + 4, slot)
@@ -57,9 +238,81 @@ fn surf_create w h z with_z {
     poke32(d + 20, h)
     poke32(d + 24, z)
     poke32(d + 28, with_z)
-    poke32(d + 32, surf_color_bump)
+    poke32(d + 32, 0)
     poke32(d + 36, cn)
     poke32(d + 40, surf_z_bump)
+    poke32(d + 44, zn)
+    when zn > 0 { surf_z_bump = surf_z_bump + zn }
+    poke32(d + 48, 0)
+    poke32(d + 52, 0)
+    poke32(d + 56, w)
+    poke32(d + 60, h)
+    poke32(d + 64, 0)
+    poke32(d + 84, 0)
+    poke32(d + 88, owner)
+    poke32(d + 92, 0)
+    poke32(d + 96, zn)
+    poke32(d + 100, 1)
+    poke32(d + 104, ssid)
+    poke32(d + 108, base_pa)
+    poke32(d + 112, contig)
+    poke32(d + 116, n_pages)
+    alg_optimize_group(1, cn, surf_count_active())
+    -> slot
+}
+
+fn surf_create w h z with_z {
+    surf_init()
+    cn = w * h * 4
+    zn = with_z * w * h * 2
+    slot = 0 - 1
+    reused = 0
+    # 1) Try to reuse a freed static slot whose existing pool slice fits
+    i = 0
+    loop {
+        when i >= 8 { break }
+        di = surf_desc(i)
+        when peek32(di) == 0 && peek32(di + 100) == 0 && peek32(di + 92) >= cn && peek32(di + 96) >= zn {
+            slot = i
+            reused = 1
+            break
+        }
+        i = i + 1
+    }
+    # 2) Otherwise allocate a fresh slot from static bump pools, or fall back to Space-backed dynamic
+    when slot < 0 {
+        when surf_color_bump + cn > 65536 {
+            -> surf_create_dynamic(w, h, z, with_z, 0)
+        }
+        i = 0
+        loop {
+            when i >= 8 { break }
+            when peek32(surf_desc(i)) == 0 {
+                slot = i
+                break
+            }
+            i = i + 1
+        }
+        ? slot < 0 || surf_z_bump + zn > 16384 -> 0 - 1
+    }
+    d = surf_desc(slot)
+    poke32(d, 1)
+    poke32(d + 4, slot)
+    poke32(d + 8, 0)
+    poke32(d + 12, 0)
+    poke32(d + 16, w)
+    poke32(d + 20, h)
+    poke32(d + 24, z)
+    poke32(d + 28, with_z)
+    when reused == 0 {
+        poke32(d + 32, surf_color_bump)
+        poke32(d + 40, surf_z_bump)
+        poke32(d + 92, cn)
+        poke32(d + 96, zn)
+        surf_color_bump = surf_color_bump + cn
+        surf_z_bump = surf_z_bump + zn
+    }
+    poke32(d + 36, cn)
     poke32(d + 44, zn)
     poke32(d + 48, 0)
     poke32(d + 52, 0)
@@ -67,12 +320,23 @@ fn surf_create w h z with_z {
     poke32(d + 60, h)
     poke32(d + 64, 0)
     poke32(d + 84, 0)
-    surf_color_bump = surf_color_bump + cn
-    surf_z_bump = surf_z_bump + zn
+    poke32(d + 88, 0)
+    poke32(d + 100, 0)
+    poke32(d + 104, 0)
+    poke32(d + 108, 0)
+    poke32(d + 112, 0)
+    poke32(d + 116, 0)
     -> slot
 }
 
+fn surf_create_owned w h z with_z owner {
+    sid = surf_create(w, h, z, with_z)
+    when sid >= 0 { surf_set_owner(sid, owner) }
+    -> sid
+}
+
 fn surf_set_pos id x y z {
+    ? surf_valid(id) == 0 -> 0
     d = surf_desc(id)
     poke32(d + 8, x)
     poke32(d + 12, y)
@@ -81,6 +345,7 @@ fn surf_set_pos id x y z {
 }
 
 fn surf_set_clip id cx cy cw ch {
+    ? surf_valid(id) == 0 -> 0
     d = surf_desc(id)
     poke32(d + 48, m_clamp(cx, 0, peek32(d + 16)))
     poke32(d + 52, m_clamp(cy, 0, peek32(d + 20)))
@@ -92,12 +357,21 @@ fn surf_set_clip id cx cy cw ch {
 fn surf_mark_dirty id rx ry rw rh {
     ? surf_valid(id) == 0 || rw <= 0 || rh <= 0 -> 0
     d = surf_desc(id)
+    sw = peek32(d + 16)
+    sh = peek32(d + 20)
+    x2 = rx + rw
+    y2 = ry + rh
+    when rx < 0 { rx = 0 }
+    when ry < 0 { ry = 0 }
+    when x2 > sw { x2 = sw }
+    when y2 > sh { y2 = sh }
+    ? x2 <= rx || y2 <= ry -> 0
     when peek32(d + 64) == 0 {
         poke32(d + 64, 1)
         poke32(d + 68, rx)
         poke32(d + 72, ry)
-        poke32(d + 76, rw)
-        poke32(d + 80, rh)
+        poke32(d + 76, x2 - rx)
+        poke32(d + 80, y2 - ry)
         poke32(d + 84, 1)
     } otherwise {
         ox = peek32(d + 68)
@@ -106,8 +380,8 @@ fn surf_mark_dirty id rx ry rw rh {
         oy2 = oy + peek32(d + 80)
         when rx < ox { ox = rx }
         when ry < oy { oy = ry }
-        when rx + rw > ox2 { ox2 = rx + rw }
-        when ry + rh > oy2 { oy2 = ry + rh }
+        when x2 > ox2 { ox2 = x2 }
+        when y2 > oy2 { oy2 = y2 }
         poke32(d + 68, ox)
         poke32(d + 72, oy)
         poke32(d + 76, ox2 - ox)
@@ -117,22 +391,59 @@ fn surf_mark_dirty id rx ry rw rh {
     -> 1
 }
 
+fn surf_clear_dirty id {
+    ? surf_valid(id) == 0 -> 0
+    d = surf_desc(id)
+    poke32(d + 64, 0)
+    poke32(d + 84, 0)
+    -> 1
+}
+
 fn surf_w id -> peek32(surf_desc(id) + 16)
 fn surf_h id -> peek32(surf_desc(id) + 20)
 fn surf_x id -> peek32(surf_desc(id) + 8)
 fn surf_y id -> peek32(surf_desc(id) + 12)
 fn surf_has_z id -> peek32(surf_desc(id) + 28)
-fn surf_color_ptr id -> surf_color_pool + peek32(surf_desc(id) + 32)
+
+fn surf_px_addr id byte_off {
+    d = surf_desc(id)
+    when peek32(d + 100) == 0 {
+        -> surf_color_pool + peek32(d + 32) + byte_off
+    }
+    when peek32(d + 112) == 1 {
+        -> (peek32(d + 108) - abi_data()) + byte_off
+    }
+    pg = byte_off / 4096
+    pa = sp_page_at(peek32(d + 104), pg)
+    -> (pa - abi_data()) + (byte_off % 4096)
+}
+
+fn surf_color_ptr id {
+    d = surf_desc(id)
+    when peek32(d + 100) == 1 {
+        -> peek32(d + 108) - abi_data()
+    }
+    -> surf_color_pool + peek32(d + 32)
+}
 
 fn surf_clear id color {
     d = surf_desc(id)
     n = peek32(d + 16) * peek32(d + 20)
-    b = surf_color_pool + peek32(d + 32)
-    i = 0
-    loop {
-        when i >= n { break }
-        poke32(b + i * 4, color)
-        i = i + 1
+    when peek32(d + 100) == 0 || peek32(d + 112) == 1 {
+        b = surf_color_ptr(id)
+        i = 0
+        loop {
+            when i >= n { break }
+            poke32(b + i * 4, color)
+            i = i + 1
+        }
+    } otherwise {
+        i = 0
+        loop {
+            when i >= n { break }
+            poke32(surf_px_addr(id, i * 4), color)
+            i = i + 1
+        }
     }
     surf_mark_dirty(id, 0, 0, peek32(d + 16), peek32(d + 20))
     -> n
@@ -160,13 +471,29 @@ fn surf_put_px id x y color {
     cx = peek32(d + 48)
     cy = peek32(d + 52)
     ? x < cx || y < cy || x >= cx + peek32(d + 56) || y >= cy + peek32(d + 60) -> 0
-    poke32(surf_color_pool + peek32(d + 32) + (y * peek32(d + 16) + x) * 4, color)
+    poke32(surf_px_addr(id, (y * peek32(d + 16) + x) * 4), color)
+    -> 1
+}
+
+fn surf_blend_px id x y argb {
+    d = surf_desc(id)
+    cx = peek32(d + 48)
+    cy = peek32(d + 52)
+    ? x < cx || y < cy || x >= cx + peek32(d + 56) || y >= cy + peek32(d + 60) -> 0
+    a = px_a(argb)
+    ? a <= 0 -> 0
+    p = surf_px_addr(id, (y * peek32(d + 16) + x) * 4)
+    when a >= 255 {
+        poke32(p, argb)
+    } otherwise {
+        poke32(p, px_blend_over(peek32(p), argb, a))
+    }
     -> 1
 }
 
 fn surf_get_px id x y {
     d = surf_desc(id)
-    -> peek32(surf_color_pool + peek32(d + 32) + (y * peek32(d + 16) + x) * 4)
+    -> peek32(surf_px_addr(id, (y * peek32(d + 16) + x) * 4))
 }
 
 fn surf_get_z id x y {
@@ -191,6 +518,6 @@ fn surf_put_px_z id x y z16 color {
         poke(zb + off, z16 % 256)
         poke(zb + off + 1, (z16 / 256) % 256)
     }
-    poke32(surf_color_pool + peek32(d + 32) + idx * 4, color)
+    poke32(surf_px_addr(id, idx * 4), color)
     -> 1
 }

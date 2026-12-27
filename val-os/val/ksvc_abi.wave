@@ -1,3 +1,4 @@
+use bare/layout
 # Shared syscall and user-address policy for the Wave kernel service.
 # Native calls use the same code without remapping the caller's pages.
 
@@ -12,18 +13,25 @@ fn k_inside ptr n first limit {
     -> n <= limit - ptr
 }
 
-fn k_user_span ptr n write {
+# The current root is supplied by the existing user-check thunk. Read this
+# view's own non-present header, never another CPU's last exec size.
+fn k_user_span ptr n write root {
     ? n == 0 -> 1
-    ? write == 0 && k_inside(ptr, n, 0x400000, 0x600000) -> 1
-    ? k_inside(ptr, n, 0x600000, 0x700000) -> 1
+    when write == 0 && ptr >= abi_code() && ptr < abi_data() {
+        pt = abi_leaf(root, abi_origin())
+        ? pt == 0 -> 0
+        bytes = peek64(pt - abi_data()) / 2
+        -> k_inside(ptr, n, abi_code(), abi_code() + bytes)
+    }
+    ? k_inside(ptr, n, abi_data(), abi_data() + abi_linear()) -> 1
     -> k_inside(ptr, n, 0x8d0000, 0x8f0000)
 }
 
-fn k_user_address ptr n write {
+fn k_user_address ptr n write root {
     ? ptr <= 0 -> 0
-    when ptr < 0x100000 { ptr = ptr + 0x600000 }
+    when ptr < abi_linear() { ptr = ptr + abi_data() }
     when n == 0 { n = 1 }
-    ? k_user_span(ptr, n, write) -> ptr
+    ? k_user_span(ptr, n, write, root) -> ptr
     -> 0
 }
 
@@ -36,16 +44,16 @@ fn k_dispatch nr a table count user auth {
     } otherwise {
         ? nr < 0 || nr >= count - 1 -> 0
     }
-    handler = peek64(table - 0x600000 + index * 8)
+    handler = peek64(table - abi_data() + index * 8)
     ? handler == 0 -> 0
-    poke64(auth - 0x600000, k_requires_auth(nr, a))
+    poke64(auth - abi_data(), k_requires_auth(nr, a))
     -> handler
 }
 
 fn ksvc_abi mode a b c d e f {
     ? mode == 0 -> k_dispatch(a, b, c, d, e, f)
-    ? mode == 1 -> k_user_span(a, b, c)
-    ? mode == 2 -> k_user_address(a, b, c)
-    ? mode == 3 -> k_inside(a, b, 0, 0x100000)
+    ? mode == 1 -> k_user_span(a, b, c, d)
+    ? mode == 2 -> k_user_address(a, b, c, d)
+    ? mode == 3 -> k_inside(a, b, 0, abi_linear())
     -> 0
 }

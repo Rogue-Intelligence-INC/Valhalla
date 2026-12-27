@@ -1,3 +1,4 @@
+use layout
 # BIOS image, SVCP and VALVOL02. Host program. Build the directory before
 # opening the output so a missing file cannot truncate a working image.
 buf sector 512
@@ -21,7 +22,7 @@ file_count = 0
 
 fn stop code_id {
     out code_id
-    syscall.exit(1)
+    syscall.exit(code_id)
 }
 fn argument idx dest {
     n = arglen(idx)
@@ -145,12 +146,8 @@ fn node path kind mode {
 }
 fn seed source dest mode {
     n = measure(source)
-    # Original VALVOL02 seed file limit. The independent SVCP pack is always complete.
-    when n > 262144 {
-        out "Oversize seed omitted, bytes "
-        out n
-        -> 0
-    }
+    # Seed byte lengths and sector allocations are both u32 in VALVOL02.
+    when n <= 0 || n > volume_sectors * 512 { stop(22) }
     ptr = node(dest, 1, mode)
     allocated = (n + 4095) / 4096 * 8
     when allocated == 0 { allocated = 8 }
@@ -171,6 +168,10 @@ fn write_files i end_index {
     }
 }
 when argc() != 6 { stop(1) }
+# Read the Wave compiler's two PT_LOAD segments, not the host's memory map.
+prefix_of("out/val.elf", 176)
+when peek32(sector) != 0x464c457f || peek64(sector + 32) != 64 || peek64(sector + 80) != abi_code() || peek64(sector + 136) != abi_data() || peek64(sector + 160) != abi_linear() { stop(24) }
+elf_bytes = peek64(sector + 96)
 argument(1, in_boot)
 argument(2, in_stage)
 argument(3, in_kernel)
@@ -186,9 +187,9 @@ when stage_n < 64 || blocks(stage_n) > 255 || kernel_n <= 0 || payload_n <= 0 { 
 prefix_of(in_stage, 64)
 when peek64(sector) != 0x31455241424c4156 { stop(5) }
 prefix_of(in_wave, 16)
-when peek32(sector) != 0x45564157 { stop(6) }
+when elf_bytes != payload_n || payload_n > abi_code_room() || sector[4] != abi_version() || peek32(sector) != 0x45564157 { stop(6) }
 entry = sector[6] + sector[7] * 256 - 16
-when entry < 0 || entry >= payload_n { stop(7) }
+when abi_valid(payload_n, entry) == 0 { stop(7) }
 kernel_lba = 1 + blocks(stage_n)
 wave_lba = kernel_lba + blocks(kernel_n)
 pack_lba = wave_lba + blocks(payload_n)
@@ -211,6 +212,7 @@ node("/", 2, 493)
 node("/out", 2, 493)
 node("/gates", 2, 493)
 node("/tools", 2, 493)
+node("/apps", 2, 493)
 seed("out/hello_run.wave", "/hello.wave", 420)
 seed("out/spin_run.wave", "/spin.wave", 420)
 seed("out/wavec_bare.wave", "/wavec.wave", 420)
@@ -222,6 +224,8 @@ seed("gates/spin.wave", "/gates/spin.wave", 420)
 seed("gates/www.txt", "/www.txt", 420)
 seed("gates/netid.wave", "/gates/netid.wave", 420)
 seed("gates/span.txt", "/gates/span.txt", 420)
+seed("out/demo_run.wave", "/apps/demo.wave", 420)
+seed("apps/demo.mf", "/apps/demo.mf", 420)
 seed("out/touch.wave", "/tools/touch.wave", 493)
 seed("out/head.wave", "/tools/head.wave", 493)
 seed("out/tail.wave", "/tools/tail.wave", 493)

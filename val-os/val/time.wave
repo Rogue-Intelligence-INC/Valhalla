@@ -1,0 +1,98 @@
+# Time service: monotonic ticks + wall clock offset + timezone + NTP sync.
+# Uses bridge.ticks() as source of truth for monotonic time.
+
+use val/syslog
+use val/module_contract
+use val/net
+
+time_ready = 0
+time_tz_min = 0      # timezone offset from UTC in minutes
+time_utc_epoch = 0   # seconds, set by ntp/manual sync
+time_sync_epoch = 0  # local tick when synced
+time_synced = 0
+
+fn time_register {
+    when time_ready == 1 { -> 1 }
+    ? mc_declare(31, 4, 2, 256, 0, 1, "ticks,utc,tz,set,tzset") < 0 -> 0 - 1
+    time_ready = 1
+    syslog_write(1, 31, 100, "time svc ready")
+    -> 1
+}
+
+fn time_ticks {
+    -> bridge.ticks()
+}
+
+fn time_seconds {
+    hz = bridge.freq()
+    ? hz <= 0 -> 0
+    -> bridge.ticks() / hz
+}
+
+fn time_set_utc_epoch epoch {
+    ? time_register() < 0 || rights_can(9) == 0 -> 0 - 1
+    time_utc_epoch = epoch
+    time_sync_epoch = time_seconds()
+    time_synced = 1
+    -> epoch
+}
+
+fn time_now_utc {
+    when time_synced == 0 { -> 0 }
+    -> time_utc_epoch + (time_seconds() - time_sync_epoch)
+}
+
+fn time_now_local {
+    t = time_now_utc()
+    when t == 0 { -> 0 }
+    -> t + time_tz_min * 60
+}
+
+fn time_set_tz minutes {
+    ? time_register() < 0 || rights_can(9) == 0 -> 0 - 1
+    time_tz_min = minutes
+    -> minutes
+}
+
+fn time_tz {
+    -> time_tz_min
+}
+
+fn time_ntp_sync server_ip {
+    time_register()
+    # Placeholder NTP flow: requires UDP/123 network path. We record intent and
+    # keep deterministic fallback (manual epoch). Real NTP packet exchange can be
+    # wired once UDP socket service is exposed.
+    when net_ok() == 0 {
+        syslog_write(2, 31, 301, "ntp skipped: net down")
+        -> 0 - 1
+    }
+    syslog_write(1, 31, 300, "ntp sync requested")
+    # keep existing epoch caller may set manual epoch.
+    -> 0
+}
+
+fn time_status {
+    time_register()
+    out "Time ticks="
+    out time_ticks()
+    out " sec="
+    out time_seconds()
+    out " utc="
+    out time_now_utc()
+    out " tz_min="
+    out time_tz_min
+    out " synced="
+    out time_synced
+    out "\n"
+}
+
+fn time_module op arg1 arg2 dst cap {
+    ? time_register() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, time_ticks()) }
+    when op == 1 { -> mc_number(dst, cap, time_now_utc()) }
+    when op == 2 { -> mc_number(dst, cap, time_tz()) }
+    when op == 3 { -> mc_number(dst, cap, time_set_utc_epoch(arg1)) }
+    when op == 4 { -> mc_number(dst, cap, time_set_tz(arg1)) }
+    -> 0 - 4
+}

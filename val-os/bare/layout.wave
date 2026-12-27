@@ -7,5 +7,44 @@ MMU_POOL_BASE = 0x2c00000
 MMU_POOL_END = 0x2f00000
 PROCESS_AREA_BASE = 0x4000000
 PROCESS_REGION_STRIDE = 0x400000
-PROCESS_MEM_OFFSET = 0x200000
-PROCESS_MEM_BYTES = 0x100000
+
+# Absolute addresses are the Wave v4 compiler ABI (checked against its ELF).
+# Physical backing is selected separately by each view.
+fn abi_code -> 0x401000
+fn abi_data -> 0x700000
+fn abi_linear -> 0x100000
+fn abi_version -> 4
+# Wave language ABI. One shared RX leaf outside both the payload and linear RAM.
+fn abi_ticks -> 0x3000
+fn abi_hz -> abi_ticks() + 4
+fn abi_refresh -> abi_ticks() + 32
+fn abi_lang -> 0xda000
+fn abi_dispatch -> abi_lang() + 8
+fn abi_op_ticks -> 75
+fn abi_op_hz -> 82
+fn abi_user_bridge -> abi_data() - sp_chunk_size()
+fn abi_io -> abi_data() + 0x40000
+fn sp_chunk_size -> 4096
+fn sp_pages bytes -> (bytes + sp_chunk_size() - 1) / sp_chunk_size()
+fn abi_region -> sp_chunk_size() * (sp_chunk_size() / 8)
+fn abi_origin -> abi_code() / abi_region() * abi_region()
+fn abi_prefix -> abi_code() - abi_origin()
+fn abi_stack_offset -> 0x1a0000
+fn abi_stack_pages -> 32
+fn abi_stack_end -> abi_stack_offset() + abi_stack_pages() * sp_chunk_size()
+fn abi_code_room -> abi_data() - abi_code()
+fn abi_user_room {
+    room = abi_region() - abi_prefix()
+    ? abi_code_room() < room -> abi_code_room()
+    -> room
+}
+fn abi_valid bytes entry -> bytes > 0 && entry >= 0 && entry < bytes
+
+# Low-half page directory in a Wave CPU view. Only split PDEs have leaf tables.
+fn abi_page addr -> peek64(addr - abi_data()) / sp_chunk_size() * sp_chunk_size()
+fn abi_leaf root va {
+    pd = abi_page(abi_page(root))
+    entry = peek64(pd + va / abi_region() * 8 - abi_data())
+    ? entry % 2 == 0 || entry / 128 % 2 != 0 -> 0
+    -> entry / sp_chunk_size() * sp_chunk_size()
+}

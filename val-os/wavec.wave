@@ -1,3 +1,4 @@
+use bare/layout
 # wavec.wave — Wave self-host compiler
 # usage: wavec in.wave out.wave
 
@@ -723,7 +724,7 @@ fn store_local idx {
 fn load_global idx {
     e8(72)
     e8(184)
-    e64(6291456 + 851968 + idx * 8)
+    e64(abi_data() + 851968 + idx * 8)
     e8(72)
     e8(139)
     e8(0)
@@ -732,7 +733,7 @@ fn load_global idx {
 fn store_global idx {
     e8(72)
     e8(187)
-    e64(6291456 + 851968 + idx * 8)
+    e64(abi_data() + 851968 + idx * 8)
     e8(72)
     e8(137)
     e8(3)
@@ -789,7 +790,7 @@ fn mov_rbx_rax {
 fn emit_mem {
     e8(72)
     e8(187)
-    e64(6291456)
+    e64(abi_data())
     e8(72)
     e8(1)
     e8(216)
@@ -934,7 +935,7 @@ fn parse_syscall_args is_stmt {
             e8(94)
             e8(72)
             e8(187)
-            e64(6291456)
+            e64(abi_data())
             e8(72)
             e8(1)
             e8(222)
@@ -968,7 +969,7 @@ fn parse_syscall_args is_stmt {
             e8(94)
             e8(72)
             e8(187)
-            e64(6291456)
+            e64(abi_data())
             e8(72)
             e8(1)
             e8(222)
@@ -999,7 +1000,7 @@ fn parse_syscall_args is_stmt {
             when is_str == 0 {
                 e8(72)
                 e8(187)
-                e64(6291456)
+                e64(abi_data())
                 e8(72)
                 e8(1)
                 e8(223)
@@ -1101,7 +1102,7 @@ fn parse_primary {
                                 expect(18)
                                 e8(72)
                                 e8(184)
-                                e64(6291456 + 983040)
+                                e64(abi_data() + 983040)
                                 e8(72)
                                 e8(15)
                                 e8(182)
@@ -1566,7 +1567,7 @@ fn parse_stmt {
             e8(72)
             e8(129)
             e8(195)
-            e32(6291456)
+            e32(abi_data())
             e8(136)
             e8(3)
             -> 0
@@ -1608,7 +1609,7 @@ fn parse_stmt {
             e8(72)
             e8(129)
             e8(195)
-            e32(6291456)
+            e32(abi_data())
             e8(136)
             e8(3)
             -> 0
@@ -1697,7 +1698,7 @@ fn emit_pack {
     e8(36)
     e8(72)
     e8(187)
-    e64(6291456 + 983040)
+    e64(abi_data() + 983040)
     e8(136)
     e8(3)
     e8(72)
@@ -1904,7 +1905,7 @@ fn emit_arg_helpers {
     e8(8)
     e8(72)
     e8(187)
-    e64(6291456 + 983048)
+    e64(abi_data() + 983048)
     e8(72)
     e8(49)
     e8(201)
@@ -1948,7 +1949,7 @@ fn emit_arg_helpers {
     e8(16)
     e8(72)
     e8(187)
-    e64(6291456 + 983048)
+    e64(abi_data() + 983048)
     e8(72)
     e8(49)
     e8(201)
@@ -2351,7 +2352,7 @@ fn patch_all {
         when i >= ns { break }
         at = load64(sat, i)
         off = load64(soff, i)
-        addr = 4198400 + code_n + off
+        addr = abi_code() + code_n + off
         j = 0
         v = addr
         loop {
@@ -2416,7 +2417,7 @@ fn write_wave fd {
     hdr[1] = 65
     hdr[2] = 86
     hdr[3] = 69
-    hdr[4] = 4
+    hdr[4] = abi_version()
     hdr[5] = 0
     put16(6, 16)
     syscall.write(fd, hdr, 16)

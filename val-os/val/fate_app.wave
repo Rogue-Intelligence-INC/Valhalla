@@ -60,6 +60,8 @@ fn fa_init {
     fb_w32(f2 + 36, 4)
     fb_w32(f2 + 40, 4)
     fb_w32(f2 + 44, 0)
+    fb_w64(f2 + 48, 0)
+    fb_w64(f2 + 56, 0)
 
     fb_w32(ab, 0x46415050)
     -> 1
@@ -111,7 +113,7 @@ fn fa_budget subsys_id base_units {
     fast = base_units * bk + pk * 16 + qk
     when fb_r32(wc_base() + 8) <= 1 {
         rc = wc_exec_active(base_units)
-        when rc > 0 {
+        when rc > 0 && rc == fast {
             fast = rc
             fb_w64(ab + 24, fb_r64(ab + 24) + 1)
         }
@@ -180,6 +182,7 @@ fn fa_self_optimize {
     cand_cache = m_clamp(2 + (pr * 10) / 1000, 1, 16)
 
     # Re-evaluate active collapsed fast-path budget for shell/UI
+    before = fb_r64(ab + 24)
     b_live = fa_budget(4, cand_batch)
 
     ok = 1
@@ -197,6 +200,13 @@ fn fa_self_optimize {
         fb_w32(f2 + 36, cand_batch)
         fb_w32(f2 + 40, cand_cache)
         fb_w32(f2 + 44, pgen)
+        # Reuse the shell's actual verified collapse execution. Never publish
+        # the arithmetic fallback as evidence that an RX slot was executed.
+        fb_w64(f2 + 48, 0)
+        when fb_r64(ab + 24) > before {
+            fb_w64(f2 + 56, fb_r64(wc_base() + 16))
+            fb_w64(f2 + 48, b_live)
+        }
         fb_w64(f2 + 24, score)
         fb_w64(f2 + 8, fb_r64(f2 + 8) + 1)
     } otherwise {
@@ -211,6 +221,25 @@ fn fa_self_optimize {
     fa_emit(4, fb_r32(f2 + 32), b_live)
     fa_sync_cert()
     -> fb_r64(f2 + 0)
+}
+
+# Budget for optional batching only. A stale specialization leaves the
+# normal scalar operation available with all its original permissions.
+fn fa_module_limit {
+    f2 = fa_opt_base()
+    allowance = fb_r64(f2 + 48)
+    ? allowance <= 0 || fb_r32(fa_app_base() + 16) != 0 -> 0
+    wb = wc_base()
+    slot = fb_r32(wb + 8)
+    ? slot > 1 || fb_r32(wb + 120) != 0 -> 0
+    gen = fb_r64(wb + 16)
+    ? gen <= 0 || fb_r64(f2 + 56) != gen -> 0
+    sd = wc_slot_desc(slot)
+    ? fb_r64(sd + 24) != gen || fb_r32(sd) != 2 -> 0
+    ? fb_r32(sd + 36) != 0 || fb_r32(sd + 40) != 1 -> 0
+    inc = vg_incumbent()
+    ? fb_r32(inc + 36) != 1 || fb_r64(sd + 48) != fb_r64(inc + 40) -> 0
+    -> allowance
 }
 
 fn fa_sync_cert {

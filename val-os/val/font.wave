@@ -1,0 +1,288 @@
+# Font service: 8x8 ASCII + built-in 8x8 CJK (32 chars) + VFS external glyph table (16 slots).
+use val/gfx2d
+use val/surface
+use val/unicode
+use val/module_contract
+use val/fs
+
+font_ready = 0
+font_mode = 0
+font_cjk_cnt = 0
+buf font_cjk_cp 128
+buf font_cjk_bmp 256
+
+# Dynamic external glyph table (16 slots x 12 B = 192 B)
+font_ext_cnt = 0
+buf font_ext_cp 64
+buf font_ext_bmp 128
+buf font_vfs_buf 1024
+
+fn font_reg_cjk cp p01 p23 p45 p67 {
+    when font_cjk_cnt >= 32 { -> 0 }
+    i = font_cjk_cnt
+    poke32(font_cjk_cp + i * 4, cp)
+    b = font_cjk_bmp + i * 8
+    poke(b + 0, (p01 / 256) % 256)
+    poke(b + 1, p01 % 256)
+    poke(b + 2, (p23 / 256) % 256)
+    poke(b + 3, p23 % 256)
+    poke(b + 4, (p45 / 256) % 256)
+    poke(b + 5, p45 % 256)
+    poke(b + 6, (p67 / 256) % 256)
+    poke(b + 7, p67 % 256)
+    font_cjk_cnt = i + 1
+    -> 1
+}
+
+fn font_init {
+    when font_ready == 1 { -> 1 }
+    ? mc_declare(32, 9, 1, 256, 5, 1, "status") < 0 -> 0 - 1
+    font_ready = 1
+    font_mode = 0
+    font_cjk_cnt = 0
+    font_reg_cjk(20320, 9252, 28584, 10794, 11044)
+    font_reg_cjk(22909, 20290, 58447, 42084, 37900)
+    font_reg_cjk(19990, 10280, 65322, 10814, 8255)
+    font_reg_cjk(30028, 32346, 32346, 32292, 17540)
+    font_reg_cjk(25105, 13348, 65316, 26277, 11619)
+    font_reg_cjk(26159, 15396, 15360, 65304, 11999)
+    font_reg_cjk(30340, 17636, 45033, 43501, 41222)
+    font_reg_cjk(22312, 4351, 8292, 44836, 9263)
+    font_reg_cjk(20013, 4112, 32338, 21118, 4112)
+    font_reg_cjk(25991, 4351, 9252, 6168, 9411)
+    font_reg_cjk(36755, 17642, 20983, 17893, 17731)
+    font_reg_cjk(20837, 12304, 4136, 10308, 17538)
+    font_reg_cjk(27861, 33871, 1183, 17482, 37151)
+    font_reg_cjk(31995, 15888, 15368, 32272, 21650)
+    font_reg_cjk(32479, 17583, 25295, 17893, 2323)
+    font_reg_cjk(21629, 6180, 32385, 60841, 59656)
+    font_reg_cjk(36816, 40768, 40740, 18527, 41183)
+    font_reg_cjk(27874, 33871, 2463, 18762, 37914)
+    font_reg_cjk(21160, 57858, 65346, 17130, 1035)
+    font_reg_cjk(31383, 4351, 42306, 32346, 26238)
+    font_reg_cjk(21475, 126, 16962, 16962, 32256)
+    font_reg_cjk(21551, 4222, 17022, 16478, 21150)
+    font_reg_cjk(27979, 32861, 5525, 21845, 35093)
+    font_reg_cjk(35797, 16943, 57902, 9253, 12033)
+    font_reg_cjk(23436, 4351, 33084, 126, 9283)
+    font_reg_cjk(25104, 1151, 17524, 21842, 36099)
+    font_reg_cjk(23612, 32322, 32324, 18512, 18567)
+    font_reg_cjk(21495, 15396, 15360, 65312, 15876)
+    font_reg_cjk(26102, 58018, 61346, 58882, 518)
+    font_reg_cjk(37325, 16127, 32346, 32272, 32511)
+    font_reg_cjk(26126, 59301, 59301, 59141, 2323)
+    font_reg_cjk(20113, 15360, 65296, 8260, 65026)
+    -> 1
+}
+
+fn font_ext_clear {
+    font_ext_cnt = 0
+    -> 0
+}
+
+fn font_ext_find cp {
+    i = 0
+    loop {
+        when i >= font_ext_cnt { -> 0 - 1 }
+        when peek32(font_ext_cp + i * 4) == cp { -> i }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+# Load external 8x8 glyphs from VFS text file: lines of "cp:r0,r1,r2,r3,r4,r5,r6,r7"
+fn font_load_vfs path {
+    font_init()
+    fd = vfs_open(path, 0)
+    ? fd < 0 -> 0 - 1
+    n = vfs_read(fd, font_vfs_buf, 1023)
+    vfs_close(fd)
+    ? n <= 0 -> 0
+    poke(font_vfs_buf + n, 0)
+    loaded = 0
+    pos = 0
+    loop {
+        when pos >= n { break }
+        c = peek(font_vfs_buf + pos)
+        when c == 10 || c == 13 || c == 32 || c == 9 {
+            pos = pos + 1
+        }
+        otherwise {
+            when c == 35 {
+                loop {
+                    when pos >= n || peek(font_vfs_buf + pos) == 10 { break }
+                    pos = pos + 1
+                }
+            }
+            otherwise {
+                cp = 0
+                has_cp = 0
+                loop {
+                    when pos >= n { break }
+                    d = peek(font_vfs_buf + pos)
+                    when d < 48 || d > 57 { break }
+                    cp = cp * 10 + (d - 48)
+                    has_cp = 1
+                    pos = pos + 1
+                }
+                when has_cp == 1 && pos < n && peek(font_vfs_buf + pos) == 58 {
+                    pos = pos + 1
+                    slot = font_ext_find(cp)
+                    when slot < 0 && font_ext_cnt < 16 {
+                        slot = font_ext_cnt
+                        font_ext_cnt = font_ext_cnt + 1
+                    }
+                    when slot >= 0 {
+                        poke32(font_ext_cp + slot * 4, cp)
+                        b = font_ext_bmp + slot * 8
+                        r = 0
+                        loop {
+                            when r >= 8 { break }
+                            val = 0
+                            loop {
+                                when pos >= n { break }
+                                d = peek(font_vfs_buf + pos)
+                                when d < 48 || d > 57 { break }
+                                val = val * 10 + (d - 48)
+                                pos = pos + 1
+                            }
+                            poke(b + r, val % 256)
+                            when pos < n && peek(font_vfs_buf + pos) == 44 { pos = pos + 1 }
+                            r = r + 1
+                        }
+                        loaded = loaded + 1
+                    }
+                }
+                loop {
+                    when pos >= n || peek(font_vfs_buf + pos) == 10 { break }
+                    pos = pos + 1
+                }
+            }
+        }
+    }
+    -> loaded
+}
+
+fn font_set_mode m {
+    font_init()
+    font_mode = m
+    -> m
+}
+
+fn font_status {
+    font_init()
+    out "Font mode="
+    out font_mode
+    out " ascii=1 cjk="
+    out font_cjk_cnt
+    out " ext="
+    out font_ext_cnt
+    out "
+"
+}
+
+fn font_cjk_find cp {
+    font_init()
+    i = 0
+    loop {
+        when i >= font_cjk_cnt { -> 0 - 1 }
+        when peek32(font_cjk_cp + i * 4) == cp { -> i }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn font_cjk_has cp {
+    when font_ext_find(cp) >= 0 { -> 1 }
+    when font_cjk_find(cp) >= 0 { -> 1 }
+    -> 0
+}
+
+fn font_glyph_advance cp {
+    when unicode_is_cjk(cp) == 1 { -> 9 }
+    -> 8
+}
+
+fn font_draw_bmp sid x y b color {
+    a = px_a(color)
+    row = 0
+    loop {
+        when row >= 8 { break }
+        bits = peek(b + row)
+        col = 0
+        m = 128
+        loop {
+            when col >= 8 { break }
+            when (bits / m) % 2 != 0 {
+                when a > 0 && a < 255 { surf_blend_px(sid, x + col, y + row, color) }
+                otherwise { surf_put_px(sid, x + col, y + row, color) }
+            }
+            m = m / 2
+            col = col + 1
+        }
+        row = row + 1
+    }
+    surf_mark_dirty(sid, x, y, 8, 8)
+    -> 1
+}
+
+fn font_draw_cp sid x y cp color {
+    font_init()
+    when cp < 0 { cp = 63 }
+    when cp < 128 {
+        gfx_draw_char(sid, x, y, cp, color, 0 - 1)
+        -> 1
+    }
+    eidx = font_ext_find(cp)
+    when eidx >= 0 {
+        -> font_draw_bmp(sid, x, y, font_ext_bmp + eidx * 8, color)
+    }
+    idx = font_cjk_find(cp)
+    when idx >= 0 {
+        -> font_draw_bmp(sid, x, y, font_cjk_bmp + idx * 8, color)
+    }
+    gfx_draw_border(sid, x, y, 8, 8, color)
+    surf_put_px(sid, x + 2, y + 2, color)
+    surf_put_px(sid, x + 5, y + 5, color)
+    surf_put_px(sid, x + 5, y + 2, color)
+    surf_put_px(sid, x + 2, y + 5, color)
+    surf_mark_dirty(sid, x, y, 8, 8)
+    -> 1
+}
+
+fn font_measure_utf8 addr {
+    font_init()
+    w = 0
+    i = 0
+    loop {
+        c = peek(addr + i)
+        when c == 0 { -> w }
+        cp = utf8_decode(addr + i)
+        w = w + font_glyph_advance(cp)
+        i = i + utf8_len(c)
+        when w > 4000 { -> w }
+    }
+    -> w
+}
+
+fn font_draw_utf8 sid x y addr color {
+    font_init()
+    cx = x
+    i = 0
+    loop {
+        c = peek(addr + i)
+        when c == 0 { -> cx - x }
+        cp = utf8_decode(addr + i)
+        font_draw_cp(sid, cx, y, cp, color)
+        cx = cx + font_glyph_advance(cp)
+        i = i + utf8_len(c)
+        when cx > 2000 { -> cx - x }
+    }
+    -> cx - x
+}
+
+fn font_module op arg1 arg2 dst cap {
+    ? font_init() < 0 -> 0 - 1
+    when op == 0 { -> mc_number(dst, cap, font_mode) }
+    -> 0 - 4
+}

@@ -1,3 +1,4 @@
+use bare/layout
 # Val-OS Fate Passive Module Discovery & Active Enrollment Engine.
 # Lives in verified zero-overlap physical window 0x2F54800..0x2F557FF (4 KiB):
 #   0x2F54800..0x2F5487F  Registry Header (128 B, magic 0x46524547 "FREG")
@@ -15,6 +16,7 @@
 
 use val/fate_bus
 use val/eq_lib
+use val/fate_app
 use val/space
 use val/ipc_bus
 use val/syslog
@@ -31,15 +33,23 @@ use val/syslog
 # 0x2F55800..0x2F55FFF (2 KiB): 32 B header + 24 records x 80 B.
 
 fn fr_base -> 0x2F54800
+# Registry-indexed observations, separate from declared kind, verbs and rights.
+# Two eq_lib histories (payload bytes, measured us), then totals and rejections.
+# Per axis at +168/+192: classifications, prediction hits, remaining
+# classification work (sample visits), deferrals, saved copy iterations.
+# +216,224 are scoped input extent and pointer, +232,240 are plan and
+# generation. +248 is the next byte operand projected by the current equation.
+buf fr_observations 7680
 fn fr_max_mods -> 30
+fn fr_obs idx -> fr_observations + idx * 256
 fn fr_desc idx -> 0x2F54880 + idx * 128
 fn fr_evt_base -> 0x2F55800
 fn fr_evt_max -> 24
 fn fr_evt_rec idx -> fr_evt_base() + 32 + idx * 80
 
-fn fb_r8 phys -> peek(phys - 0x600000)
+fn fb_r8 phys -> peek(phys - abi_data())
 fn fb_w8 phys v {
-    poke(phys - 0x600000, v)
+    poke(phys - abi_data(), v)
     -> 0
 }
 
@@ -62,6 +72,12 @@ fn fr_ensure_init {
     loop {
         when i >= fr_max_mods() { break }
         da = fr_desc(i)
+        j = 0
+        loop {
+            when j >= 256 { break }
+            poke64(fr_obs(i) + j, 0)
+            j = j + 8
+        }
         j = 0
         loop {
             when j >= 128 { break }
@@ -144,8 +160,16 @@ fn fr_declare mod_id kind caps init_budget health_init {
 
 fn fr_report_usage mod_id delta_used latency_us err_code {
     fr_ensure_init()
+    # Passive SW serialization-demand capture (only once alg_group is live).
+    when mod_id != 12 && alg_ready() == 1 {
+        alg_serial_observe(0, mod_id, latency_us, 0, err_code)
+    }
     idx = fr_find(mod_id)
     ? idx < 0 -> 0
+    -> fr_report_at(idx, delta_used, latency_us, err_code)
+}
+
+fn fr_report_at idx delta_used latency_us err_code {
     da = fr_desc(idx)
     when delta_used > 0 {
         fb_w64(da + 40, fb_r64(da + 40) + delta_used)
@@ -160,6 +184,104 @@ fn fr_report_usage mod_id delta_used latency_us err_code {
         when h > 400 { fb_w32(da + 16, h - 400) } otherwise { fb_w32(da + 16, 100) }
     }
     -> 1
+}
+
+# Exact predictions renew an existing equation; a contradictory observation
+# ends its run. Exploration is paid for by work avoided, never by a wall-clock
+# zero. A contradicted equation cannot lend its old samples to a new run.
+fn fr_sample axis value stats {
+    count = peek32(axis + 64)
+    shape = peek32(axis + 68)
+    hit = 0
+    when count >= 3 && shape > 0 {
+        last = peek64(axis + (count - 1) * 8)
+        prior = peek64(axis + (count - 2) * 8)
+        when shape == 1 { hit = value == last && prior == last }
+        when shape == 2 { hit = value == last + (last - prior) }
+        when shape == 4 { hit = value == prior && prior != last }
+        when shape == 3 {
+            older = peek64(axis + (count - 3) * 8)
+            hit = value - last == (last - prior) * 2 - (prior - older)
+        }
+        when hit {
+            poke32(stats + 4, peek32(stats + 4) + 1)
+            poke32(stats + 8, 0)
+            ? shape == 1 && count == 8 && peek64(axis) == value -> count
+        } otherwise {
+            when shape <= 4 { count = 0 }
+            poke32(axis + 68, 0)
+        }
+    }
+    when count == 8 {
+        j = 1
+        loop {
+            when j >= count { break }
+            poke64(axis + (j - 1) * 8, peek64(axis + j * 8))
+            j = j + 1
+        }
+        count = count - 1
+    }
+    poke64(axis + count * 8, value)
+    count = count + 1
+    poke32(axis + 64, count)
+    ? hit || count < 3 -> count
+    debt = peek32(stats + 8)
+    when debt > 0 {
+        poke32(stats + 8, debt - 1)
+        poke32(stats + 12, peek32(stats + 12) + 1)
+        -> count
+    }
+    poke32(stats, peek32(stats) + 1)
+    poke32(stats + 8, count)
+    poke32(axis + 68, eq_classify_seq(abi_data() + axis, count))
+    -> count
+}
+
+fn fr_observe_call idx incoming rc elapsed {
+    p = fr_obs(idx)
+    when rc < 0 {
+        # A denied/invalid request is not evidence of service load or failure.
+        poke64(p + 160, peek64(p + 160) + 1)
+        -> rc
+    }
+    poke64(p + 144, peek64(p + 144) + incoming)
+    poke64(p + 152, peek64(p + 152) + rc)
+    fr_sample(p, incoming + rc, p + 168)
+    when elapsed > 0 { fr_sample(p + 72, elapsed, p + 192) }
+    fr_report_at(idx, 1, elapsed, 0)
+    -> rc
+}
+
+# Project each axis against its own moving mean. No addition of calls,
+# microseconds and bytes. Unknown histories preserve the observed demand.
+fn fr_axis_demand axis baseline forecast {
+    count = peek32(axis + 64)
+    shape = peek32(axis + 68)
+    ? shape == 0 || count < 3 -> 0
+    when shape == 1 {
+        when forecast != 0 { poke64(forecast, peek64(axis + (count - 1) * 8)) }
+        -> 0
+    }
+    total = 0
+    j = 0
+    loop {
+        when j >= count { break }
+        total = total + peek64(axis + j * 8)
+        j = j + 1
+    }
+    ? total <= 0 -> 0
+    last = peek64(axis + (count - 1) * 8)
+    prior = peek64(axis + (count - 2) * 8)
+    next = last
+    when shape == 2 { next = eq_predict_linear(0, prior, 1, last, 2) }
+    when shape == 4 { next = prior }
+    when forecast != 0 {
+        when next < 0 { next = 0 }
+        poke64(forecast, next)
+    }
+    # Relative increase in [0,1), independent of the axis unit.
+    ? next * count <= total -> 0
+    -> baseline * (next * count - total) / (next * count + total)
 }
 
 fn fr_mark_fault mod_id err_code {
@@ -318,6 +440,7 @@ fn fr_fate_loop_tick epoch {
             b = fb_r64(da + 24)
             used = fb_r64(da + 40)
             prev_u = fb_r64(da + 48)
+            base = ib * deff / 1000
             delta = used - prev_u
             when delta < 0 { delta = 0 }
             fb_w64(da + 48, used)
@@ -359,16 +482,42 @@ fn fr_fate_loop_tick epoch {
                 } otherwise {
                     fb_w64(da + 56, 0)
                     max_b = ib * 4
-                    when delta > b / 2 && b < max_b {
-                        step = ib / 4
-                        when step < 16 { step = 16 }
-                        b = b + step
-                        when b > max_b { b = max_b }
-                        fb_w64(da + 24, b)
+                    # Growth competes with observed calls in the existing
+                    # budget loop, even for infrequent expensive operations.
+                    obs = fr_obs(i)
+                    poke64(obs + 248, 0)
+                    growth = fr_axis_demand(obs, ib, obs + 248)
+                    timed = fr_axis_demand(obs + 72, ib, 0)
+                    when timed > growth { growth = timed }
+                    target = m_clamp(base + growth, ib / 2, max_b)
+                    step = ib / 4
+                    when delta > b / 2 {
+                        b = m_clamp(b + step, b, max_b)
+                    } otherwise {
+                        when peek32(obs + 68) != 0 {
+                            # Settle toward observed demand in either direction.
+                            # Preserve idle savings until there is renewed pressure.
+                            when target < b || growth > 0 {
+                                b = b + m_clamp(target - b, 0 - step, step)
+                            }
+                        }
                     }
+                    fb_w64(da + 24, b)
                 }
             }
 
+            obs = fr_obs(i)
+            when peek32(obs + 64) > 0 {
+                grant = 0
+                when delta > 0 && h >= 500 && err == 0 && peek32(obs + 68) != 0 {
+                    # Scale the predicted bytes by the actual budget relative
+                    # to this enrollment. The verified shell plan is a ceiling.
+                    ceiling = fa_module_limit()
+                    grant = m_clamp(peek64(obs + 248) * b / base, 0, ceiling)
+                }
+                poke64(obs + 232, grant)
+                poke64(obs + 240, fb_r64(wc_base() + 16))
+            }
             fb_w32(da + 64, fb_r32(da + 64) + 1)
             fb_w32(da + 68, fb_r32(da + 68) + 1)
             fb_w32(da + 88, epoch)

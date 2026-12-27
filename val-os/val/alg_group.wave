@@ -1,0 +1,536 @@
+# Val-OS Fate-Optimizable Algebraic Operator Groups (alg_group).
+# Composes Mathematics (val/math, val/eq_lib) + Voyager (val/voyager) + Fate (val/fate_registry).
+# Each group models a closed runtime operator family with Wave (i, e, r) parameters
+# and algebraic inverse session invariants.
+
+use val/math
+use val/eq_lib
+use val/space
+use val/voyager
+use val/fate_registry
+use val/fate_app
+
+alg_inited = 0
+buf alg_tbl 512
+alg_sess_wins = 0
+alg_sess_surfs = 0
+alg_sess_focus = 0 - 1
+alg_sess_manual = 0
+alg_sess_tier = 3
+
+# Descriptor layout (64 B per group, gid = 0..7):
+# +0:active +4:kind +8:param_i +12:param_e +16:param_r
+# +20:base_i +24:base_e +28:base_r +32:residual +36:gen
+# +40:inv_active +44:voyager_score +48:last_metric +52:last_aux
+# +56:best_score +60:opt_calls
+fn alg_desc gid -> alg_tbl + gid * 64
+
+fn alg_register_group gid kind pi pe pr {
+    ? gid < 0 || gid >= 8 -> 0
+    d = alg_desc(gid)
+    poke32(d + 0, 1)
+    poke32(d + 4, kind)
+    poke32(d + 8, pi)
+    poke32(d + 12, pe)
+    poke32(d + 16, pr)
+    poke32(d + 20, pi)
+    poke32(d + 24, pe)
+    poke32(d + 28, pr)
+    poke32(d + 32, 0)
+    poke32(d + 36, 0)
+    poke32(d + 40, 0)
+    poke32(d + 44, 1000)
+    poke32(d + 48, 0)
+    poke32(d + 52, 0)
+    poke32(d + 56, 1000)
+    poke32(d + 60, 0)
+    -> 1
+}
+
+fn alg_init {
+    ? alg_inited == 1 -> 1
+    alg_inited = 1
+    i = 0
+    loop {
+        when i >= 512 { break }
+        poke(alg_tbl + i, 0)
+        i = i + 1
+    }
+    sp_ensure_init()
+    vg_ensure_init()
+    # Group 0: ALG_COMP_FX (i=tile_h, e=blur_radius, r=alpha_mode)
+    alg_register_group(0, 1, 64, 2, 1)
+    # Group 1: ALG_SPACE_PAGE (i=grow_pages, e=reuse_bias, r=compact_threshold)
+    alg_register_group(1, 2, 4, 1, 8)
+    # Group 2: ALG_IPC_ROUTE (i=batch_limit, e=bridge_mode, r=priority_weight)
+    alg_register_group(2, 3, 8, 1, 100)
+    alg_ser_init()
+    # Passive Fate discovery enrollment (mod_id = 12)
+    fr_declare(12, 8, 32, 4096, 1000)
+    fr_set_caps(12, 4, 3, "opt,group,inv,status")
+    -> 1
+}
+
+fn alg_reset_group gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    d = alg_desc(gid)
+    ? peek32(d) == 0 -> 0
+    poke32(d + 8, peek32(d + 20))
+    poke32(d + 12, peek32(d + 24))
+    poke32(d + 16, peek32(d + 28))
+    poke32(d + 32, 0)
+    -> 1
+}
+
+fn alg_param_i gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    -> peek32(alg_desc(gid) + 8)
+}
+
+fn alg_param_e gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    -> peek32(alg_desc(gid) + 12)
+}
+
+fn alg_param_r gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    -> peek32(alg_desc(gid) + 16)
+}
+
+fn alg_gen gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    -> peek32(alg_desc(gid) + 36)
+}
+
+fn alg_score gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    -> peek32(alg_desc(gid) + 44)
+}
+
+fn alg_residual gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    -> peek32(alg_desc(gid) + 32)
+}
+
+fn alg_inv_depth gid {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    -> peek32(alg_desc(gid) + 40)
+}
+
+# Fate + Mathematics + Voyager optimization step for algebraic group gid.
+# Projects (i, e, r) + live metric into Voyager candidate tuple via m_simplex4,
+# validates Fate-0 envelope via vg_validate_tuple, evaluates vg_eval_score,
+# and adapts (i, e, r) using eq_lib equations.
+fn alg_optimize_group gid metric aux {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    d = alg_desc(gid)
+    ? peek32(d) == 0 -> 0
+
+    pi = peek32(d + 8)
+    pe = peek32(d + 12)
+    pr = peek32(d + 16)
+    gen = peek32(d + 36)
+    res = 0
+    changed = 0
+
+    when gid == 0 {
+        # ALG_COMP_FX: metric=frame_us, aux=blit_px
+        budget = eq_disp_frame_budget(60, 1000)
+        res = m_clamp(m_abs(metric - budget) / 20, 0, 10000)
+        when metric > 18000 {
+            when pi > 16 {
+                pi = pi / 2
+                changed = 1
+            }
+            when pe > 0 {
+                pe = pe - 1
+                changed = 1
+            }
+            when metric > 24000 && pr > 0 {
+                pr = 0
+                changed = 1
+            }
+        } otherwise {
+            when metric < 10000 {
+                when pi < 64 {
+                    pi = pi * 2
+                    when pi > 64 { pi = 64 }
+                    changed = 1
+                }
+                when pe < 2 {
+                    pe = pe + 1
+                    changed = 1
+                }
+                when pr < 1 {
+                    pr = 1
+                    changed = 1
+                }
+            }
+        }
+    }
+
+    when gid == 1 {
+        # ALG_SPACE_PAGE: metric=alloc_bytes, aux=active_surfs
+        res = m_clamp(metric / 256, 0, 10000)
+        when metric > 65536 {
+            when pi < 16 {
+                pi = pi * 2
+                when pi > 16 { pi = 16 }
+                changed = 1
+            }
+            when pe < 2 {
+                pe = 2
+                changed = 1
+            }
+            when pr > 4 {
+                pr = 4
+                changed = 1
+            }
+        } otherwise {
+            when metric <= 16384 {
+                when pi != 4 || pe != 1 || pr != 8 {
+                    pi = 4
+                    pe = 1
+                    pr = 8
+                    changed = 1
+                }
+            }
+        }
+    }
+
+    when gid == 2 {
+        # ALG_IPC_ROUTE: metric=ev_count, aux=bridge_hits
+        res = m_clamp(metric * 40 + aux * 25, 0, 10000)
+        when metric >= 4 || aux >= 2 {
+            when pi < 32 {
+                pi = pi * 2
+                when pi > 32 { pi = 32 }
+                changed = 1
+            }
+            when pe < 2 {
+                pe = 2
+                changed = 1
+            }
+            when pr < 200 {
+                pr = pr + 50
+                when pr > 200 { pr = 200 }
+                changed = 1
+            }
+        } otherwise {
+            when metric <= 1 && aux == 0 {
+                when pi != 8 || pe != 1 || pr != 100 {
+                    pi = 8
+                    pe = 1
+                    pr = 100
+                    changed = 1
+                }
+            }
+        }
+    }
+
+    when gid == 3 {
+        # ALG_SERIAL: metric=signal residual; demand raises drain mode r, calm lowers it.
+        res = m_clamp(metric * 250, 0, 10000)
+        when metric >= 2 && pr < 2 {
+            pr = 2
+            changed = 1
+        }
+        when metric == 0 && pr > 1 {
+            pr = 1
+            changed = 1
+        }
+    }
+
+    # Project algebraic group state into Voyager candidate tuple via Mathematics m_simplex4
+    deff = fb_r32(sp_desc(0) + 80)
+    deff = m_clamp(deff, 1000, 4000)
+    r0 = m_clamp(pi * 8 + 100, 50, 1000)
+    r1 = m_clamp(pe * 120 + 100, 50, 1000)
+    r2 = m_clamp(pr * 4 + 100, 50, 1000)
+    r3 = m_clamp(1000 - res / 12, 50, 1000)
+    cand = vg_candidate()
+    m_simplex4(r0, r1, r2, r3, cand)
+    bk = m_clamp(4 + pi / 4, 1, 64)
+    pk = m_clamp(2 + pe * 2, 1, 32)
+    sk = m_clamp(48 - res / 250, 8, 200)
+    qk = m_clamp(4 + pr / 8, 1, 64)
+    vg_stage_k(bk, pk, sk, qk)
+    vscore = peek32(d + 44)
+    when vg_validate_tuple(cand) == 1 {
+        vscore = vg_eval_score(cand, deff)
+    }
+
+    when changed == 1 { gen = gen + 1 }
+    poke32(d + 8, pi)
+    poke32(d + 12, pe)
+    poke32(d + 16, pr)
+    poke32(d + 32, res)
+    poke32(d + 36, gen)
+    poke32(d + 44, vscore)
+    poke32(d + 48, metric)
+    poke32(d + 52, aux)
+    when vscore > peek32(d + 56) { poke32(d + 56, vscore) }
+    poke32(d + 60, peek32(d + 60) + 1)
+
+    # Report algebraic group telemetry to Fate registry (mod_id = 12)
+    fr_report_usage(12, gid + 1, metric, vscore)
+    -> vscore
+}
+
+# Algebraic Inverse / Scoped Session Invariant
+fn alg_session_begin gid wins surfs focus_wid manual_mode fx_tier {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    d = alg_desc(gid)
+    alg_sess_wins = wins
+    alg_sess_surfs = surfs
+    alg_sess_focus = focus_wid
+    alg_sess_manual = manual_mode
+    alg_sess_tier = fx_tier
+    poke32(d + 40, peek32(d + 40) + 1)
+    -> 1
+}
+
+fn alg_session_end gid cur_wins cur_surfs {
+    alg_init()
+    ? gid < 0 || gid >= 8 -> 0
+    d = alg_desc(gid)
+    dep = peek32(d + 40)
+    when dep > 0 { poke32(d + 40, dep - 1) }
+    ? cur_wins == alg_sess_wins && cur_surfs == alg_sess_surfs -> 1
+    -> 0
+}
+
+fn alg_status_print {
+    alg_init()
+    flim = fa_module_limit()
+    out "AlgGroup fate_mod=12 flim="
+    out flim
+    out " groups=4\n"
+    g = 0
+    loop {
+        when g >= 4 { break }
+        d = alg_desc(g)
+        out "  G"
+        out g
+        when g == 0 { out " COMP_FX" }
+        when g == 1 { out " SPACE_PG" }
+        when g == 2 { out " IPC_RTE" }
+        when g == 3 { out " SERIAL" }
+        out " i="
+        out peek32(d + 8)
+        out " e="
+        out peek32(d + 12)
+        out " r="
+        out peek32(d + 16)
+        out " gen="
+        out peek32(d + 36)
+        out " vscore="
+        out peek32(d + 44)
+        out " res="
+        out peek32(d + 32)
+        out " inv="
+        out peek32(d + 40)
+        out "\n"
+        g = g + 1
+    }
+    -> 1
+}
+
+# Group 3 ALG_SERIAL: passive SW/HW serialization-demand discovery.
+# 16 slots x 48 B, auto-allocated by (ep_kind 0=SW/1=HW, ep_id).
+# +0 valid +4 kind +8 id +12 baseline_us +16 serial_mode +20 depth +24 ticket
+# +28 clean_streak +32 sig_mask(1 jitter,2 overlap,4 order) +36 obs +40 trips +44 residual
+buf alg_ser_tbl 768
+buf alg_ser_detail 64
+alg_ser_busy = 0
+alg_ser_ready = 0
+alg_ser_events = 0
+
+fn alg_ready -> alg_ser_ready
+
+fn alg_ser_init {
+    i = 0
+    loop {
+        when i >= 192 { break }
+        poke32(alg_ser_tbl + i * 4, 0)
+        i = i + 1
+    }
+    alg_ser_busy = 0
+    alg_ser_events = 0
+    alg_ser_ready = 1
+    alg_register_group(3, 4, 1, 3, 1)
+    -> 1
+}
+
+fn alg_ser_find ep_kind ep_id {
+    h = ep_id
+    when h < 0 { h = 0 - h }
+    s = alg_ser_tbl + ((h + ep_kind * 7) % 16) * 48
+    when peek32(s) == 1 && peek32(s + 4) == ep_kind && peek32(s + 8) == ep_id { -> s }
+    j = 0
+    loop {
+        when j >= 12 { break }
+        poke32(s + j * 4, 0)
+        j = j + 1
+    }
+    poke32(s, 1)
+    poke32(s + 4, ep_kind)
+    poke32(s + 8, ep_id)
+    -> s
+}
+
+fn alg_ser_emit ep_kind ep_id sig {
+    p = lc_put_str(alg_ser_detail, 0, 60, "[FateSerial] ep=")
+    p = lc_put_int(alg_ser_detail, p, 60, ep_kind * 1000 + ep_id)
+    p = lc_put_int(alg_ser_detail, p, 60, sig)
+    fr_emit_discovery(1 + ep_kind, alg_ser_detail)
+    alg_ser_events = alg_ser_events + 1
+    -> 1
+}
+
+fn alg_serial_observe ep_kind ep_id wait_us overlap_flag order_err {
+    alg_init()
+    ? alg_ser_busy == 1 -> 0
+    alg_ser_busy = 1
+    s = alg_ser_find(ep_kind, ep_id)
+    sig = 0
+    base = peek32(s + 12)
+    when wait_us > 0 {
+        when base > 0 && wait_us > base * 2 { sig = 1 }
+        when wait_us > 16000 { sig = 1 }
+        nb = wait_us
+        when base > 0 { nb = (base * 3 + wait_us) / 4 }
+        poke32(s + 12, nb)
+    }
+    when overlap_flag != 0 || peek32(s + 20) > 1 { sig = sig + 2 }
+    when order_err != 0 { sig = sig + 4 }
+    poke32(s + 32, sig)
+    poke32(s + 36, peek32(s + 36) + 1)
+    residual = sig
+    poke32(s + 44, residual)
+    when sig > 0 || peek32(s + 16) == 1 {
+        alg_optimize_group(3, residual, ep_kind * 1000 + ep_id)
+    }
+    when sig > 0 && residual >= alg_param_i(3) {
+        poke32(s + 40, peek32(s + 40) + 1)
+        poke32(s + 28, 0)
+        when peek32(s + 16) == 0 {
+            poke32(s + 16, 1)
+            alg_ser_emit(ep_kind, ep_id, sig)
+        }
+    } otherwise {
+        when sig == 0 && peek32(s + 16) == 1 {
+            cs = peek32(s + 28) + 1
+            poke32(s + 28, cs)
+            when cs >= alg_param_e(3) {
+                poke32(s + 16, 0)
+                poke32(s + 28, 0)
+            }
+        }
+    }
+    alg_ser_busy = 0
+    -> peek32(s + 16)
+}
+
+fn alg_serial_enter ep_kind ep_id {
+    alg_init()
+    s = alg_ser_find(ep_kind, ep_id)
+    dep = peek32(s + 20) + 1
+    poke32(s + 20, dep)
+    when dep > 1 { alg_serial_observe(ep_kind, ep_id, 0, 1, 0) }
+    when peek32(s + 16) == 1 {
+        poke32(s + 24, peek32(s + 24) + 1)
+        -> peek32(s + 24)
+    }
+    -> 0
+}
+
+fn alg_serial_leave ep_kind ep_id wait_us order_err {
+    alg_init()
+    s = alg_ser_find(ep_kind, ep_id)
+    dep = peek32(s + 20)
+    ov = 0
+    when dep > 1 { ov = 1 }
+    when dep > 0 { poke32(s + 20, dep - 1) }
+    alg_serial_observe(ep_kind, ep_id, wait_us, ov, order_err)
+    -> peek32(s + 20)
+}
+
+fn alg_ser_field ep_kind ep_id off {
+    alg_init()
+    h = ep_id
+    when h < 0 { h = 0 - h }
+    s = alg_ser_tbl + ((h + ep_kind * 7) % 16) * 48
+    when peek32(s) == 1 && peek32(s + 4) == ep_kind && peek32(s + 8) == ep_id { -> peek32(s + off) }
+    -> 0
+}
+
+fn alg_ser_mode ep_kind ep_id -> alg_ser_field(ep_kind, ep_id, 16)
+fn alg_ser_depth ep_kind ep_id -> alg_ser_field(ep_kind, ep_id, 20)
+fn alg_ser_sigmask ep_kind ep_id -> alg_ser_field(ep_kind, ep_id, 32)
+fn alg_ser_ep_trips ep_kind ep_id -> alg_ser_field(ep_kind, ep_id, 40)
+
+fn alg_serial_print {
+    alg_init()
+    out "AlgSerial G3 gen="
+    out alg_gen(3)
+    out " vscore="
+    out alg_score(3)
+    out "\n"
+    -> 1
+}
+
+# Self-test for algbench [6]. Returns 1 on PASS; packed trace in alg_ser_trace.
+alg_ser_trace = 0
+
+fn alg_ser_relax_loop ep_kind ep_id wait {
+    n = 0
+    loop {
+        when n >= 8 || alg_ser_mode(ep_kind, ep_id) == 0 { break }
+        alg_serial_observe(ep_kind, ep_id, wait, 0, 0)
+        n = n + 1
+    }
+    -> n
+}
+
+fn alg_serial_selftest {
+    alg_init()
+    ok = 1
+    when alg_ser_mode(1, 101) != 0 { ok = 0 }
+    alg_serial_observe(1, 101, 2000, 0, 0)
+    alg_serial_observe(1, 101, 2100, 0, 0)
+    alg_serial_observe(1, 101, 24000, 0, 1)
+    hw1 = alg_ser_mode(1, 101)
+    hsig = alg_ser_sigmask(1, 101)
+    tk1 = alg_serial_enter(1, 101)
+    alg_serial_leave(1, 101, 2000, 0)
+    tk2 = alg_serial_enter(1, 101)
+    alg_serial_leave(1, 101, 1900, 0)
+    n = alg_ser_relax_loop(1, 101, 2000)
+    hw2 = alg_ser_mode(1, 101)
+    when hw1 != 1 || hw2 != 0 || hsig != 5 || alg_ser_ep_trips(1, 101) < 1 || tk1 <= 0 || tk2 <= tk1 || n < 1 { ok = 0 }
+    when alg_ser_mode(0, 202) != 0 { ok = 0 }
+    alg_serial_enter(0, 202)
+    alg_serial_enter(0, 202)
+    ssig = alg_ser_sigmask(0, 202)
+    sw1 = alg_ser_mode(0, 202)
+    din = alg_ser_depth(0, 202)
+    alg_serial_leave(0, 202, 0, 0)
+    alg_serial_leave(0, 202, 0, 0)
+    m = alg_ser_relax_loop(0, 202, 0)
+    sw2 = alg_ser_mode(0, 202)
+    when sw1 != 1 || sw2 != 0 || (ssig / 2) % 2 != 1 || din != 2 || alg_ser_depth(0, 202) != 0 || m < 1 { ok = 0 }
+    when alg_gen(3) <= 0 || alg_score(3) <= 0 || alg_ser_events < 2 { ok = 0 }
+    alg_ser_trace = hw1 * 100000 + hw2 * 10000 + hsig * 1000 + sw1 * 100 + sw2 * 10 + (ssig % 10)
+    -> ok
+}

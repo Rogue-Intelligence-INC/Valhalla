@@ -16,6 +16,9 @@ use val/timer_svc
 use val/ipc_bus
 use val/svc_mgr
 use val/llm_ctrl
+use val/mods
+use val/app_runtime
+use val/mod_bench
 
 fn shell_fate_bind {
     fa_register(8)
@@ -243,10 +246,41 @@ fn do_help {
     out "sort uniq cut tr tee more diff basename dirname hexdump\n"
     out "uname ps top free fate mode gpu boot probe time pid run compile store clear exit\n"
     out "preserve gc organize net ping wifi bt audio usb disk vol hw drivers adapt gate settings\n"
-    out "dns tcp udp http httpd web desktop nic\n"
+    out "dns tcp udp http httpd web desktop nic mod mods\n"
     out "whoami passwd chmod kill halt reboot send recv\n"
     out "runbg wait jobs fg bg stop why\n"
     out "id groups useradd userdel fsck stat\n"
+}
+
+fn do_mod_for name at {
+    copy_from(at, arg2)
+    when peek(arg2) == 0 {
+        when mods_match(name, "time") { mc_text(arg2, 256, "ticks") }
+        otherwise { mc_text(arg2, 256, "status") }
+    }
+    next = skip_space(skip_word(at))
+    n = 0
+    poke(ipc, 0)
+    when next < line_n {
+        copy_from(next, ipc)
+        n = mods_parse_int(ipc)
+    }
+    mods_print_result(mods_dispatch(name, arg2, n, ipc, mods_result, 256))
+    -> 0
+}
+
+fn do_mod {
+    when first_arg() >= line_n {
+        mods_list()
+        -> 0
+    }
+    copy_from(first_arg(), arg)
+    when mods_match(arg, "bench") == 1 {
+        mod_bench()
+        -> 0
+    }
+    do_mod_for(arg, second_arg())
+    -> 0
 }
 
 fn do_search {
@@ -678,10 +712,6 @@ fn do_probe {
     out bridge.ticks()
 }
 
-fn do_time {
-    out peek32(12288)
-    out peek32(12292)
-}
 
 fn do_top {
     out peek32(12288)
@@ -814,10 +844,19 @@ fn do_disp {
         part_bench()
         -> 0
     }
+    when lc_buf_eq_str(disp_w1, "rendbench") == 1 {
+        comp_rend_bench()
+        -> 0
+    }
+    when lc_buf_eq_str(disp_w1, "hal") == 1 {
+        dhal_status_print()
+        -> 0
+    }
     out "disp status|res|mode|preset|scale|fx|particles|backend|scene|bench3d|benchpart
 "
     -> 0
 }
+
 
 fn do_llm {
     llm_boot()
@@ -900,12 +939,142 @@ fn do_llm {
     -> 0
 }
 
+fn do_app {
+    when first_arg() >= line_n {
+        app_status_print()
+        -> 0
+    }
+    copy_from(first_arg(), arg)
+    when lc_buf_eq_str(arg, "status") == 1 {
+        app_status_print()
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "run") == 1 {
+        when second_arg() >= line_n {
+            out "app run needs a manifest\n"
+            -> 0
+        }
+        copy_from(second_arg(), arg)
+        rc = app_run_vfs_pkg(arg, 2, 65, 20320)
+        out "app run pid="
+        out app_last_pid
+        out " ack="
+        out app_last_ack
+        out " echo="
+        out app_last_echo_a
+        out "/"
+        out app_last_echo_b
+        out " rc="
+        out rc
+        out "\n"
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "bench") == 1 || lc_buf_eq_str(arg, "selftest") == 1 {
+        app_runtime_bench()
+        -> 0
+    }
+    out "app status|bench|selftest|run <mf>
+"
+    -> 0
+}
+
+fn do_ime {
+    when first_arg() >= line_n {
+        ime_status()
+        -> 0
+    }
+    copy_from(first_arg(), arg)
+    when lc_buf_eq_str(arg, "status") == 1 {
+        ime_status()
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "en") == 1 {
+        ime_set_mode(0)
+        ime_status()
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "zh") == 1 {
+        ime_set_mode(1)
+        ime_status()
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "bench") == 1 {
+        ime_bench()
+        -> 0
+    }
+    out "ime status|en|zh|bench\n"
+    -> 0
+}
+
+fn do_alg {
+    copy_from(first_arg(), arg)
+    when first_arg() >= line_n {
+        alg_status_print()
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "status") == 1 {
+        alg_status_print()
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "bench") == 1 {
+        alg_bench()
+        -> 0
+    }
+    when lc_buf_eq_str(arg, "serial") == 1 {
+        alg_serial_print()
+        -> 0
+    }
+    out "alg status|serial|bench\n"
+    -> 0
+}
+
 fn dispatch {
     fate on
     took = 0
     ? line_n == 0 -> 0
     when cmd_is("help") {
         do_help()
+        took = 1
+    }
+    when cmd_is("app") {
+        do_app()
+        took = 1
+    }
+    when cmd_is("appbench") {
+        app_runtime_bench()
+        took = 1
+    }
+    when cmd_is("ime") {
+        do_ime()
+        took = 1
+    }
+    when cmd_is("imebench") {
+        ime_bench()
+        took = 1
+    }
+    when cmd_is("modbench") {
+        mod_bench()
+        took = 1
+    }
+    when cmd_is("alg") {
+        do_alg()
+        took = 1
+    }
+    when cmd_is("algbench") {
+        alg_bench()
+        took = 1
+    }
+    when cmd_is("mod") {
+        do_mod()
+        took = 1
+    }
+    when cmd_is("mods") {
+        mods_list()
+        took = 1
+    }
+    when cmd_is("time") {
+        mc_text(arg, 256, "time")
+        do_mod_for(arg, first_arg())
         took = 1
     }
     when cmd_is("search") {
@@ -1058,10 +1227,6 @@ fn dispatch {
     }
     when cmd_is("probe") {
         do_probe()
-        took = 1
-    }
-    when cmd_is("time") {
-        do_time()
         took = 1
     }
     when cmd_is("pid") {
@@ -1342,6 +1507,10 @@ fn dispatch {
         do_llm()
         took = 1
     }
+    when cmd_is("rendbench") {
+        comp_rend_bench()
+        took = 1
+    }
     when cmd_is("disp") {
         do_disp()
         took = 1
@@ -1470,16 +1639,7 @@ fn dispatch {
             when rec != 0 {
                 pid = rec - (rec / 65536) * 65536
                 when pid != 1 {
-                    vfs_dec(pid)
-                    putchar(32)
-                    vfs_dec((rec / 65536) - (rec / 16777216) * 256)
-                    putchar(32)
-                    vfs_dec((rec / 16777216) - (rec / 4294967296) * 256)
-                    putchar(32)
-                    vfs_dec((rec / 4294967296) - (rec / 1099511627776) * 256)
-                    putchar(32)
-                    vfs_dec(rec / 1099511627776)
-                    putchar(10)
+                    vfs_proc_row(rec, 1)
                     jobs_n = jobs_n + 1
                 }
             }

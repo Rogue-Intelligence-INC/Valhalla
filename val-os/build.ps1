@@ -4,9 +4,12 @@ $ErrorActionPreference = "Stop"
 $wave0 = (Resolve-Path -LiteralPath $WaveCompiler).Path
 Set-Location $PSScriptRoot
 New-Item -ItemType Directory -Force -Path out | Out-Null
+& "$PSScriptRoot/scripts/Generate-Modules.ps1"
 & $wave0 val/val.wave -o out/val.wave
 if ($LASTEXITCODE -ne 0) { throw "val.wave compile failed" }
 & $wave0 gates/hello.wave -o out/hello_run.wave
+& $wave0 apps/demo.wave -o out/demo_run.wave
+if ($LASTEXITCODE -ne 0) { throw "demo.wave compile failed" }
 if ($LASTEXITCODE -ne 0) { throw "hello.wave compile failed" }
 & $wave0 gates/rule.wave -o out/rule_run.wave
 if ($LASTEXITCODE -ne 0) { throw "rule.wave compile failed" }
@@ -36,23 +39,19 @@ $system = Join-Path (Split-Path -Parent $wave0) "system"
 foreach ($unit in "machine.wave","x86.wave","elf_object.wave") {
     Copy-Item -LiteralPath (Join-Path $system $unit) -Destination "out/$unit" -Force -ErrorAction Stop
 }
-& $wave0 bare/image.wave --dynamic --elf -o out/image-writer.elf
-if ($LASTEXITCODE -ne 0) { throw "Wave image writer compilation failed" }
-if ($env:OS -eq "Windows_NT") {
-    # WSL prints a localhost-proxy warning on stderr in NAT mode. PowerShell 5
-    # turns native stderr into an error record even with 2>$null, and
-    # $ErrorActionPreference = "Stop" would abort the build; route through cmd.
-    cmd /c "wsl.exe --exec ./out/image-writer.elf 2>nul"
-} else {
-    chmod +x out/image-writer.elf
-    if ($LASTEXITCODE -ne 0) { throw "Wave image writer permissions failed" }
-    & ./out/image-writer.elf
+# The existing Wave-in-Wave host emits both packers. The ELF from the
+# selected guest compiler supplies an independent address/size cross-check.
+$hostCompiler = Join-Path (Split-Path -Parent $wave0) "out/host-bootstrap/frozen-candidate-v1/candidate-final.exe"
+& $wave0 val/val.wave --elf -o out/val.elf
+if ($LASTEXITCODE -ne 0) { throw "Wave ABI emission failed" }
+foreach ($writer in "image","mkimg") {
+    & $hostCompiler "bare/$writer.wave" "out/$writer.exe"
+    if ($LASTEXITCODE -ne 0) { throw "Wave $writer compilation failed" }
 }
+& ./out/image.exe
 if ($LASTEXITCODE -ne 0) { throw "Wave machine image generation failed" }
-zig cc -std=c11 -O2 -o out/mkimg.exe bare/mkimg.c
-if ($LASTEXITCODE -ne 0) { throw "mkimg compile failed" }
-& out/mkimg.exe out/boot.bin out/stage2.bin out/valkern.bin out/val.wave out/valos.img
-if ($LASTEXITCODE -ne 0) { throw "mkimg failed" }
+& ./out/mkimg.exe out/boot.bin out/stage2.bin out/valkern.bin out/val.wave out/valos.img
+if ($LASTEXITCODE -ne 0) { throw "Wave mkimg failed ($LASTEXITCODE)" }
 Write-Output ("val.wave " + (Get-Item out/val.wave).Length)
 Write-Output ("valkern.bin " + (Get-Item out/valkern.bin).Length)
 Write-Output ("valos.img " + (Get-Item out/valos.img).Length)

@@ -1,3 +1,4 @@
+use bare/layout
 # Descriptor table and pipes for the native kernel.
 # All record storage is owned here and allocated from the independent table
 # arena.  The capacities are 64-bit runtime values, not packed 16-bit limits.
@@ -19,9 +20,9 @@ unified {
     i: 0.8
 }
 
-fn fd_at addr -> peek64(addr - 0x600000)
+fn fd_at addr -> peek64(addr - abi_data())
 fn fd_put_at addr value {
-    poke64(addr - 0x600000, value)
+    poke64(addr - abi_data(), value)
 }
 fn fd_base state -> fd_at(state)
 fn fd_rec state fd -> fd_base(state) + fd * 228
@@ -43,8 +44,8 @@ fn fd_publish state {
     -> 0
 }
 fn fd_copy_bytes dst src n {
-    d = dst - 0x600000
-    s = src - 0x600000
+    d = dst - abi_data()
+    s = src - abi_data()
     i = 0
     loop {
         when i + 8 > n { break }
@@ -126,16 +127,16 @@ fn fd_grow_pipes state {
 # pos/owner/perm/size, and use the signed accessor for C int fields.
 fn sx32 value ? value >= 2147483648 -> value - 4294967296
 fn sx32 value -> value
-fn fd_get32 state fd off -> peek32(fd_rec(state, fd) + off - 0x600000)
-fn fd_gets32 state fd off -> sx32(peek32(fd_rec(state, fd) + off - 0x600000))
+fn fd_get32 state fd off -> peek32(fd_rec(state, fd) + off - abi_data())
+fn fd_gets32 state fd off -> sx32(peek32(fd_rec(state, fd) + off - abi_data()))
 fn fd_put32 state fd off value {
-    poke32(fd_rec(state, fd) + off - 0x600000, value)
+    poke32(fd_rec(state, fd) + off - abi_data(), value)
 }
 fn pipe_rec state p -> fd_at(state + 8) + p * 48
-fn pipe_get32 state p off -> peek32(pipe_rec(state, p) + off - 0x600000)
-fn pipe_gets32 state p off -> sx32(peek32(pipe_rec(state, p) + off - 0x600000))
+fn pipe_get32 state p off -> peek32(pipe_rec(state, p) + off - abi_data())
+fn pipe_gets32 state p off -> sx32(peek32(pipe_rec(state, p) + off - abi_data()))
 fn pipe_put32 state p off value {
-    poke32(pipe_rec(state, p) + off - 0x600000, value)
+    poke32(pipe_rec(state, p) + off - abi_data(), value)
 }
 fn pipe_buf state p -> fd_at(pipe_rec(state, p) + 24)
 fn pipe_buf_cap state p -> fd_at(pipe_rec(state, p) + 32)
@@ -241,7 +242,7 @@ fn pipe_read_in state p buf n {
             bare.wait_irq()
         }
         r = pipe_gets32(state, p, 8)
-        poke(buf - 0x600000 + i, peek(pipe_buf(state, p) - 0x600000 + r))
+        poke(buf - abi_data() + i, peek(pipe_buf(state, p) - abi_data() + r))
         pipe_put32(state, p, 8, (r + 1) % cap)
         pipe_put32(state, p, 4, pipe_gets32(state, p, 4) - 1)
         i = i + 1
@@ -268,7 +269,7 @@ fn pipe_write_in state p buf n {
             bare.wait_irq()
         }
         w = pipe_gets32(state, p, 12)
-        poke(pipe_buf(state, p) - 0x600000 + w, peek(buf - 0x600000 + i))
+        poke(pipe_buf(state, p) - abi_data() + w, peek(buf - abi_data() + i))
         pipe_put32(state, p, 12, (w + 1) % cap)
         pipe_put32(state, p, 4, pipe_gets32(state, p, 4) + 1)
         i = i + 1
@@ -329,8 +330,8 @@ fn sys_pipe_in state dst {
     fd_put32(state, wfd, 16, 1)
     fd_put32(state, wfd, 4, p)
     fd_put32(state, wfd, 20, 1)
-    poke64(dst - 0x600000, rfd)
-    poke64(dst - 0x600000 + 8, wfd)
+    poke64(dst - abi_data(), rfd)
+    poke64(dst - abi_data() + 8, wfd)
     -> 0
 }
 
@@ -350,10 +351,10 @@ fn fd_record_addr state fd {
 fn fd_inspect state fd field {
     ? fd < 0 || fd >= fd_max(state) -> 0
     rec = fd_rec(state, fd)
-    ? field == 0 -> peek32(rec - 0x600000)
-    ? field == 1 -> peek32(rec + 16 - 0x600000)
-    ? field == 2 -> peek32(rec + 24 - 0x600000)
-    ? field == 3 -> peek32(rec + 28 - 0x600000)
+    ? field == 0 -> peek32(rec - abi_data())
+    ? field == 1 -> peek32(rec + 16 - abi_data())
+    ? field == 2 -> peek32(rec + 24 - abi_data())
+    ? field == 3 -> peek32(rec + 28 - abi_data())
     -> 0
 }
 

@@ -1,0 +1,24 @@
+# Standalone VFS userland app. Runs in its own process address space.
+# Shared user bridge is VA 0x6FF000 = linear offset -4096 (peek/poke are
+# linear offsets from abi_data 0x700000). App mailbox starts at page +2048,
+# past the language-dispatch leaf (ends near +0x40).
+br = 0 - 2048
+magic = peek32(br + 0)
+ev_type = peek32(br + 24)
+ev_a = peek32(br + 28)
+ev_b = peek32(br + 32)
+when magic == 1448232015 {
+    argb = 4278190080 + ev_type * 65536 + (ev_a % 256) * 256 + (ev_b % 256)
+    poke32(br + 36, 1448232016)
+    poke32(br + 40, 1)
+    poke32(br + 44, 2)
+    poke32(br + 48, 2)
+    poke32(br + 52, 8)
+    poke32(br + 56, 6)
+    poke32(br + 60, argb)
+    poke32(br + 64, 12000)
+    poke32(br + 68, ev_a + 1)
+    poke32(br + 72, ev_b * 2)
+    poke32(br + 76, 1)
+}
+syscall.exit(0)

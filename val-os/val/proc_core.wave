@@ -1,3 +1,4 @@
+use bare/layout
 # Process management for the native kernel: table, scheduling, child
 # switching, AP-side process runs, and exec. Replaces the proc logic
 # formerly in bare/kernel.c. Dynamic records and side arrays live in the
@@ -27,13 +28,13 @@
 #   88 ipc_from slot, 89 ipc_data slot, 90 allocator, 91 free,
 #   92 fd_wave_abi, 93 fd_wave_state, 94 table arena base, 95 arena end,
 #   96 process area base, 97 process stride, 98 process mem offset,
-#   99 process mem bytes, 103 proc ABI, 104/105 IRQ save/restore. 33..35 reference
+#   99 slot tail, 100 realize image, 101 time refresh, 103 proc ABI, 104/105 IRQ save/restore. 33..35 reference
 #   permanent kernel frames and 10 is the external FD slot.
 # State: +0 runtime table ptr, +8 proc stride, +16 path max,
 # +32 initial process capacity, +48 block base (owns both capacities),
 # +72 allocator, +88 free, +104 arena base,
 # +120 arena end, +136 fd ABI, +152 fd state, +168 process base,
-# +176 process stride, +184 process mem offset, +192 process mem bytes,
+# +176 process stride, +184 process mem offset, +192 slot tail (through stack),
 # +216 reader count, +224 retired proc blocks, +232 commit lock,
 # +240 retired FD nodes, +248 writer gate owner (cpu+1),
 # +264 per-reader view buckets, +272 bucket count,
@@ -47,9 +48,9 @@ unified {
     i: 0.8
 }
 
-fn pr_at addr -> peek64(addr - 0x600000)
+fn pr_at addr -> peek64(addr - abi_data())
 fn pr_put addr value {
-    poke64(addr - 0x600000, value)
+    poke64(addr - abi_data(), value)
 }
 fn pr_table_entry state idx -> pr_at(state) + idx * 8
 fn pr_dyn_slot state idx -> pr_at(pr_table_entry(state, idx))
@@ -74,7 +75,7 @@ fn pr_proccap state {
 }
 fn pr_procmax state -> pr_proccap(state)
 fn pr_cpu state -> bare.call(pr_read(state, 107))
-fn pr_bucket_count state -> peek32(state + 272 - 0x600000)
+fn pr_bucket_count state -> peek32(state + 272 - abi_data())
 fn pr_view_node state cpu create {
     cap = pr_bucket_count(state)
     ? cap <= 0 || cpu < 0 -> 0
@@ -83,7 +84,7 @@ fn pr_view_node state cpu create {
     steps = 0
     loop {
         when node == 0 { break }
-        when peek32(node - 0x600000) == cpu { -> node }
+        when peek32(node - abi_data()) == cpu { -> node }
         node = pr_at(node + 32)
         steps = steps + 1
         when steps > 64 { -> 0 }
@@ -91,16 +92,16 @@ fn pr_view_node state cpu create {
     ? create == 0 -> 0
     fresh = bare.call(pr_at(state + 72), 40, 8)
     ? fresh == 0 -> 0
-    poke32(fresh - 0x600000, cpu)
-    poke64(fresh + 32 - 0x600000, pr_at(bucket))
-    poke64(bucket - 0x600000, fresh)
-    poke32(state + 312 - 0x600000, peek32(state + 312 - 0x600000) + 1)
+    poke32(fresh - abi_data(), cpu)
+    poke64(fresh + 32 - abi_data(), pr_at(bucket))
+    poke64(bucket - abi_data(), fresh)
+    poke32(state + 312 - abi_data(), peek32(state + 312 - abi_data()) + 1)
     -> fresh
 }
 fn pr_view_active state {
     v = pr_view_node(state, pr_cpu(state), 0)
     ? v == 0 -> 0
-    ? peek32(v + 4 - 0x600000) == 0 -> 0
+    ? peek32(v + 4 - abi_data()) == 0 -> 0
     -> v
 }
 fn pr_block state {
@@ -120,24 +121,24 @@ fn pr_fd_current state {
     -> pr_at(pr_dyn_slot(state, 10))
 }
 fn pr_proc state slot -> pr_read(state, 0) + slot * pr_pstride(state)
-fn pr_f32 state slot off -> peek32(pr_proc(state, slot) + off - 0x600000)
+fn pr_f32 state slot off -> peek32(pr_proc(state, slot) + off - abi_data())
 fn pr_f32_put state slot off value {
-    poke32(pr_proc(state, slot) + off - 0x600000, value)
+    poke32(pr_proc(state, slot) + off - abi_data(), value)
 }
 fn pr_f64 state slot off -> pr_at(pr_proc(state, slot) + off)
 fn pr_f64_put state slot off value {
-    poke64(pr_proc(state, slot) + off - 0x600000, value)
+    poke64(pr_proc(state, slot) + off - abi_data(), value)
 }
-fn pr_s32 state idx -> peek32(pr_read(state, idx) - 0x600000)
+fn pr_s32 state idx -> peek32(pr_read(state, idx) - abi_data())
 fn pr_s32_put state idx value {
-    poke32(pr_read(state, idx) - 0x600000, value)
+    poke32(pr_read(state, idx) - abi_data(), value)
 }
 fn pr_s64_put state idx value {
     pr_put(pr_read(state, idx), value)
 }
 fn pr_copy dst src n {
-    d = dst - 0x600000
-    s = src - 0x600000
+    d = dst - abi_data()
+    s = src - abi_data()
     i = 0
     loop {
         when i + 8 > n { break }
@@ -152,8 +153,8 @@ fn pr_copy dst src n {
     -> 0
 }
 fn pr_copy_str dst src cap {
-    d = dst - 0x600000
-    s = src - 0x600000
+    d = dst - abi_data()
+    s = src - abi_data()
     i = 0
     loop {
         when i >= cap { break }
@@ -239,7 +240,7 @@ fn pr_valid_block state b {
     -> 1
 }
 fn pr_violation state {
-    poke32(state + 296 - 0x600000, peek32(state + 296 - 0x600000) + 1)
+    poke32(state + 296 - abi_data(), peek32(state + 296 - abi_data()) + 1)
     -> 0
 }
 # ── 分阶段提交的读入侧（通用形式在进程域的实例）─────────────────
@@ -250,7 +251,8 @@ fn pr_violation state {
 # 提交点 C = 释放写锁；对取锁读者构成原子可见性。
 # 证书读者(op39)不取锁，对它只是采样，不是快照。
 # 顺序律：读到 depth>0 者，其 (gen stamped ∧ block valid) 必已成立。
-# 遗留：块/FD 无效时记 violations 后继续，故合法性在本域是软约束。
+# 硬约束：块/FD 无效时记 violations，并在提交点拒绝本次读入（返回 -1），不改 depth / 视图 / gen。
+# b == 0 仍是首次发布前的合法 None，不拒绝。
 # ──────────────────────────────────────────────────────────────
 fn pr_enter state {
     flags = bare.call(pr_read(state, 104))
@@ -262,27 +264,35 @@ fn pr_enter state {
         bare.call(pr_read(state, 105), flags)
         -> 0 - 1
     }
-    depth = peek32(v + 4 - 0x600000)
+    depth = peek32(v + 4 - abi_data())
     when depth == 0 {
         b = pr_at(state + 48)
         f = pr_at(pr_dyn_slot(state, 10))
         # Before the first publication the block binding is None (0).
+        bad = 0
         when b != 0 && pr_valid_block(state, b) == 0 {
             pr_violation(state)
+            bad = 1
         }
         when f != 0 && pr_in_arena(state, f) == 0 {
             pr_violation(state)
+            bad = 1
         }
-        poke64(v + 16 - 0x600000, b)
-        poke64(v + 24 - 0x600000, f)
-        poke32(v + 8 - 0x600000, peek32(state + 280 - 0x600000))
+        when bad != 0 {
+            pr_wunlock(state)
+            bare.call(pr_read(state, 105), flags)
+            -> 0 - 1
+        }
+        poke64(v + 16 - abi_data(), b)
+        poke64(v + 24 - abi_data(), f)
+        poke32(v + 8 - abi_data(), peek32(state + 280 - abi_data()))
     }
-    poke32(v + 4 - 0x600000, depth + 1)
-    count = peek32(state + 216 - 0x600000)
-    poke32(state + 216 - 0x600000, count + 1)
-    poke32(state + 284 - 0x600000, peek32(state + 284 - 0x600000) + 1)
-    when count + 1 > peek32(state + 308 - 0x600000) {
-        poke32(state + 308 - 0x600000, count + 1)
+    poke32(v + 4 - abi_data(), depth + 1)
+    count = peek32(state + 216 - abi_data())
+    poke32(state + 216 - abi_data(), count + 1)
+    poke32(state + 284 - abi_data(), peek32(state + 284 - abi_data()) + 1)
+    when count + 1 > peek32(state + 308 - abi_data()) {
+        poke32(state + 308 - abi_data(), count + 1)
     }
     pr_wunlock(state)
     bare.call(pr_read(state, 105), flags)
@@ -293,9 +303,9 @@ fn pr_leave state {
     pr_wlock(state)
     v = pr_view_node(state, pr_cpu(state), 0)
     when v != 0 {
-        depth = peek32(v + 4 - 0x600000)
+        depth = peek32(v + 4 - abi_data())
         when depth > 1 {
-            poke32(v + 4 - 0x600000, depth - 1)
+            poke32(v + 4 - abi_data(), depth - 1)
         } otherwise {
             when pr_valid_block(state, pr_at(v + 16)) == 0 {
                 pr_violation(state)
@@ -303,14 +313,14 @@ fn pr_leave state {
             when pr_in_arena(state, pr_at(v + 24)) == 0 {
                 pr_violation(state)
             }
-            poke64(v + 16 - 0x600000, 0)
-            poke64(v + 24 - 0x600000, 0)
-            poke32(v + 8 - 0x600000, 0)
-            poke32(v + 4 - 0x600000, 0)
+            poke64(v + 16 - abi_data(), 0)
+            poke64(v + 24 - abi_data(), 0)
+            poke32(v + 8 - abi_data(), 0)
+            poke32(v + 4 - abi_data(), 0)
         }
     }
-    count = peek32(state + 216 - 0x600000)
-    when count > 0 { poke32(state + 216 - 0x600000, count - 1) }
+    count = peek32(state + 216 - abi_data())
+    when count > 0 { poke32(state + 216 - abi_data(), count - 1) }
     otherwise { pr_violation(state) }
     pr_wunlock(state)
     bare.call(pr_read(state, 105), flags)
@@ -334,21 +344,21 @@ fn pr_view_switch state newblock newfd {
         }
     }
     # Explicit writer transition: advance generation and switch writer's view.
-    gen = peek32(state + 280 - 0x600000) + 1
-    poke32(state + 280 - 0x600000, gen)
-    poke32(state + 288 - 0x600000, peek32(state + 288 - 0x600000) + 1)
-    when peek32(state + 216 - 0x600000) != 0 {
-        poke32(state + 304 - 0x600000, peek32(state + 304 - 0x600000) + 1)
+    gen = peek32(state + 280 - abi_data()) + 1
+    poke32(state + 280 - abi_data(), gen)
+    poke32(state + 288 - abi_data(), peek32(state + 288 - abi_data()) + 1)
+    when peek32(state + 216 - abi_data()) != 0 {
+        poke32(state + 304 - abi_data(), peek32(state + 304 - abi_data()) + 1)
     }
     when pr_valid_block(state, newblock) == 0 || pr_in_arena(state, newfd) == 0 {
         pr_violation(state)
     }
     v = pr_view_active(state)
     when v != 0 {
-        poke64(v + 16 - 0x600000, newblock)
-        poke64(v + 24 - 0x600000, newfd)
-        poke32(v + 8 - 0x600000, gen)
-        poke32(state + 292 - 0x600000, peek32(state + 292 - 0x600000) + 1)
+        poke64(v + 16 - abi_data(), newblock)
+        poke64(v + 24 - abi_data(), newfd)
+        poke32(v + 8 - abi_data(), gen)
+        poke32(state + 292 - abi_data(), peek32(state + 292 - abi_data()) + 1)
     }
     -> 0
 }
@@ -398,7 +408,7 @@ fn pr_retire state oldblock {
 fn pr_retire_fd state oldfd {
     ? oldfd == 0 -> 0
     # Raw FD arrays have no reusable header. If quiescent, free now.
-    when peek32(state + 216 - 0x600000) == 0 {
+    when peek32(state + 216 - abi_data()) == 0 {
         pending = pr_at(state + 240)
         pr_put(state + 240, 0)
         loop {
@@ -423,10 +433,10 @@ fn pr_retire_fd state oldfd {
     -> 0
 }
 fn pr_reap state {
-    when peek32(state + 216 - 0x600000) != 0 { -> 0 }
+    when peek32(state + 216 - abi_data()) != 0 { -> 0 }
     flags = bare.call(pr_read(state, 104))
     pr_wlock(state)
-    when peek32(state + 216 - 0x600000) != 0 {
+    when peek32(state + 216 - abi_data()) != 0 {
         pr_wunlock(state)
         bare.call(pr_read(state, 105), flags)
         -> 0
@@ -438,7 +448,7 @@ fn pr_reap state {
     pr_wunlock(state)
     bare.call(pr_read(state, 105), flags)
     when head != 0 || fds != 0 {
-        poke32(state + 300 - 0x600000, peek32(state + 300 - 0x600000) + 1)
+        poke32(state + 300 - abi_data(), peek32(state + 300 - abi_data()) + 1)
     }
     loop {
         ? fds == 0 -> 0
@@ -715,8 +725,7 @@ fn pr_ram_limit state {
     # pr_alloc rejects slot >= lim. Slot s occupies
     # [base + (s-1)*stride, base + (s-1)*stride + memoff + membytes).
     # max valid s = floor((ram - needed)/stride) + 1, so lim = that + 1.
-    # 128 MiB: needed = 0x4300000, floor(0x3D00000/0x400000) = 15,
-    # max valid s = 16 (ends at 0x7F00000), lim = 17; slot 17 starts at 0x8000000.
+    # Include the physical slot stack, not just the linear data segment.
     lim = (ram - needed) / stride + 2
     # Commit-point projection: check the last admitted slot s = lim - 1,
     # whose area is base + (lim - 2) * stride.
@@ -741,7 +750,7 @@ fn pr_boot_table state {
     # Reset process rows only. Kernel frames stay at their original addresses.
     total = pr_procmax(state) * pr_pstride(state)
     ? total <= 0 -> 0 - 1
-    p = rows - 0x600000
+    p = rows - abi_data()
     end = p + total
     loop {
         when p >= end { break }
@@ -762,8 +771,8 @@ fn pr_boot_table state {
     pool = pr_fate_pool(state)
     pr_f32_put(state, 0, 20, pool)
     pr_f32_put(state, 0, 48, 0)
-    pr_f64_put(state, 0, 24, 4194304)
-    pr_f64_put(state, 0, 32, 6291456)
+    pr_f64_put(state, 0, 24, abi_origin())
+    pr_f64_put(state, 0, 32, abi_data())
     pr_s32_put(state, 16, 0)
     pr_s32_put(state, 17, 0)
     -> 0
@@ -809,7 +818,7 @@ fn pr_alloc state {
         }
         st = pr_f32(state, slot, 16)
         when st == 0 || (pass != 0 && st == 3) {
-            rec = pr_proc(state, slot) - 0x600000
+            rec = pr_proc(state, slot) - abi_data()
             i = 0
             idx = pr_pstride(state)
             loop {
@@ -837,7 +846,7 @@ fn pr_alloc state {
             }
             pr_f64_put(state, slot, 24, area)
             pr_f64_put(state, slot, 32, area + pr_at(state + 184))
-            poke(pr_read(state, 8) + slot - 0x600000, 0)
+            poke(pr_read(state, 8) + slot - abi_data(), 0)
             -> slot
         }
         slot = slot + 1
@@ -849,7 +858,7 @@ fn pr_nest_restore state {
         cur = pr_s32(state, 16)
         when cur > 0 {
             pr_f32_put(state, cur, 16, 3)
-            poke32(pr_read(state, 5) + cur * 4 - 0x600000, 0)
+            poke32(pr_read(state, 5) + cur * 4 - abi_data(), 0)
         }
         pr_s32_put(state, 16, 0)
         pr_s32_put(state, 18, 0)
@@ -865,7 +874,7 @@ fn pr_nest_restore state {
     cur = pr_s32(state, 16)
     when cur > 0 {
         pr_f32_put(state, cur, 16, 3)
-        poke32(pr_read(state, 5) + cur * 4 - 0x600000, 0)
+        poke32(pr_read(state, 5) + cur * 4 - abi_data(), 0)
     }
     pr_f32_put(state, 0, 16, 1)
     pr_s32_put(state, 16, 0)
@@ -892,7 +901,7 @@ fn pr_preempt state {
     pr_copy_str(pr_read(state, 13), pr_read(state, 14), pr_pathmax(state))
     bare.call(pr_read(state, 44))
     pr_f32_put(state, slot, 16, 2)
-    poke32(pr_read(state, 5) + slot * 4 - 0x600000, 1)
+    poke32(pr_read(state, 5) + slot * 4 - abi_data(), 1)
     pr_f32_put(state, 0, 16, 1)
     pr_s64_put(state, 27, pr_f32(state, slot, 0))
     pr_s32_put(state, 16, 0)
@@ -903,29 +912,29 @@ fn pr_preempt state {
     -> 0
 }
 fn pr_save_frame_fields state slot frame {
-    fr = frame - 0x600000
+    fr = frame - abi_data()
     base = pr_read(state, 1) + slot * 128
-    poke64(base - 0x600000 + 0, peek64(fr + 112))
-    poke64(base - 0x600000 + 8, peek64(fr + 104))
-    poke64(base - 0x600000 + 16, peek64(fr + 96))
-    poke64(base - 0x600000 + 24, peek64(fr + 88))
-    poke64(base - 0x600000 + 32, peek64(fr + 80))
-    poke64(base - 0x600000 + 40, peek64(fr + 72))
-    poke64(base - 0x600000 + 48, peek64(fr + 64))
-    poke64(base - 0x600000 + 56, peek64(fr + 160))
-    poke64(base - 0x600000 + 64, peek64(fr + 56))
-    poke64(base - 0x600000 + 72, peek64(fr + 48))
-    poke64(base - 0x600000 + 80, peek64(fr + 40))
-    poke64(base - 0x600000 + 88, peek64(fr + 32))
-    poke64(base - 0x600000 + 96, peek64(fr + 24))
-    poke64(base - 0x600000 + 104, peek64(fr + 16))
-    poke64(base - 0x600000 + 112, peek64(fr + 8))
-    poke64(base - 0x600000 + 120, peek64(fr + 0))
-    poke64(pr_read(state, 2) + slot * 8 - 0x600000, peek64(fr + 136))
-    poke64(pr_read(state, 3) + slot * 8 - 0x600000, peek64(fr + 160))
+    poke64(base - abi_data() + 0, peek64(fr + 112))
+    poke64(base - abi_data() + 8, peek64(fr + 104))
+    poke64(base - abi_data() + 16, peek64(fr + 96))
+    poke64(base - abi_data() + 24, peek64(fr + 88))
+    poke64(base - abi_data() + 32, peek64(fr + 80))
+    poke64(base - abi_data() + 40, peek64(fr + 72))
+    poke64(base - abi_data() + 48, peek64(fr + 64))
+    poke64(base - abi_data() + 56, peek64(fr + 160))
+    poke64(base - abi_data() + 64, peek64(fr + 56))
+    poke64(base - abi_data() + 72, peek64(fr + 48))
+    poke64(base - abi_data() + 80, peek64(fr + 40))
+    poke64(base - abi_data() + 88, peek64(fr + 32))
+    poke64(base - abi_data() + 96, peek64(fr + 24))
+    poke64(base - abi_data() + 104, peek64(fr + 16))
+    poke64(base - abi_data() + 112, peek64(fr + 8))
+    poke64(base - abi_data() + 120, peek64(fr + 0))
+    poke64(pr_read(state, 2) + slot * 8 - abi_data(), peek64(fr + 136))
+    poke64(pr_read(state, 3) + slot * 8 - abi_data(), peek64(fr + 160))
     rf = peek64(fr + 152)
     when rf / 512 % 2 == 0 { rf = rf + 512 }
-    poke64(pr_read(state, 4) + slot * 8 - 0x600000, rf)
+    poke64(pr_read(state, 4) + slot * 8 - abi_data(), rf)
     -> 0
 }
 fn pr_on_tick state frame {
@@ -938,7 +947,7 @@ fn pr_on_tick state frame {
     cur = pr_s32(state, 16)
     when cur <= 0 { -> 0 }
     when frame == 0 { -> 0 }
-    when peek64(frame - 0x600000 + 144) != 59 { -> 0 }
+    when peek64(frame - abi_data() + 144) != 59 { -> 0 }
     slice = pr_s32(state, 22) + 1
     pr_s32_put(state, 22, slice)
     when slice < pr_slice(state) { -> 0 }
@@ -963,10 +972,18 @@ fn pr_on_tick state frame {
     }
     -> 0
 }
+fn pr_user_bridge state {
+    # Rebind after the selected view is active. Never expose a kernel callback.
+    poke64(abi_refresh(), 0)
+    bare.call(pr_read(state, 101))
+    poke64(abi_dispatch(), abi_user_bridge())
+    -> 1
+}
+
 fn pr_resume_slot state slot {
     ? slot <= 0 || slot >= pr_procmax(state) -> 0
     ? pr_read(state, 5) == 0 -> 0
-    ? peek32(pr_read(state, 5) + slot * 4 - 0x600000) == 0 -> 0
+    ? peek32(pr_read(state, 5) + slot * 4 - abi_data()) == 0 -> 0
     pr_slice_refresh(state)
     pr_copy(pr_read(state, 33), pr_read(state, 34), 128)
     pr_copy(pr_read(state, 11), pr_read(state, 10), pr_fdmax(state) * 228)
@@ -974,11 +991,11 @@ fn pr_resume_slot state slot {
     bare.call(pr_read(state, 43), pr_f64(state, slot, 24), pr_f64(state, slot, 32))
     pr_copy(pr_read(state, 10), pr_read(state, 6) + slot * pr_fdmax(state) * 228, pr_fdmax(state) * 228)
     pr_copy_str(pr_read(state, 13), pr_read(state, 7) + slot * pr_pathmax(state), pr_pathmax(state))
-    poke64(12320, 0)
+    pr_user_bridge(state)
     pr_copy(pr_read(state, 34), pr_read(state, 1) + slot * 128, 128)
-    pr_s64_put(state, 30, peek64(pr_read(state, 2) + slot * 8 - 0x600000))
-    pr_s64_put(state, 31, peek64(pr_read(state, 3) + slot * 8 - 0x600000))
-    pr_s64_put(state, 32, peek64(pr_read(state, 4) + slot * 8 - 0x600000))
+    pr_s64_put(state, 30, peek64(pr_read(state, 2) + slot * 8 - abi_data()))
+    pr_s64_put(state, 31, peek64(pr_read(state, 3) + slot * 8 - abi_data()))
+    pr_s64_put(state, 32, peek64(pr_read(state, 4) + slot * 8 - abi_data()))
     pr_s32_put(state, 16, slot)
     pr_f32_put(state, slot, 16, 1)
     pr_f32_put(state, 0, 16, 2)
@@ -1014,7 +1031,7 @@ fn pr_idle_run state {
         ? i >= pr_procmax(state) -> 0
         when pr_f32(state, i, 48) == 0 {
             when pr_f32(state, i, 16) == 2 {
-                when peek32(pr_read(state, 5) + i * 4 - 0x600000) != 0 { -> i }
+                when peek32(pr_read(state, 5) + i * 4 - abi_data()) != 0 { -> i }
             }
         }
         i = i + 1
@@ -1022,21 +1039,21 @@ fn pr_idle_run state {
 }
 fn pr_watch_kick state {
     ticks = bare.call(pr_read(state, 67))
-    poke32(pr_read(state, 65) - 0x600000, ticks)
+    poke32(pr_read(state, 65) - abi_data(), ticks)
     pr_s32_put(state, 66, 0)
     -> 0
 }
 fn pr_watch_tick state {
     now = bare.call(pr_read(state, 67))
     when pr_s32(state, 72) != 0 {
-        poke32(pr_read(state, 65) - 0x600000, now)
+        poke32(pr_read(state, 65) - abi_data(), now)
         -> 0
     }
     when pr_s32(state, 41) != 0 {
-        poke32(pr_read(state, 65) - 0x600000, now)
+        poke32(pr_read(state, 65) - abi_data(), now)
         -> 0
     }
-    mark = peek32(pr_read(state, 65) - 0x600000)
+    mark = peek32(pr_read(state, 65) - abi_data())
     when mark != 0 {
         when now - mark > 60000 {
             when pr_s32(state, 66) == 0 {
@@ -1052,7 +1069,7 @@ fn pr_watch_tick state {
 }
 fn pr_crash_note state vec err rip {
     bufaddr = state + 2064
-    p = bufaddr - 0x600000
+    p = bufaddr - abi_data()
     poke(p + 0, 99)
     poke(p + 1, 114)
     poke(p + 2, 97)
@@ -1124,7 +1141,7 @@ fn pr_ap_fault_done state core {
     slot = bare.call(pr_read(state, 76), core)
     ? slot <= 0 -> 0
     pr_f32_put(state, slot, 16, 3)
-    poke32(pr_read(state, 5) + slot * 4 - 0x600000, 0)
+    poke32(pr_read(state, 5) + slot * 4 - abi_data(), 0)
     pr_s64_put(state, 28, 139)
     -> 0
 }
@@ -1179,9 +1196,9 @@ fn pr_ap_run state core {
     when st == 4 || st == 3 { -> 0 }
     pr_f32_put(state, slot, 16, 1)
     bare.call(pr_read(state, 43), pr_f64(state, slot, 24), pr_f64(state, slot, 32))
-    poke64(12320, 0)
-    ip = peek64(pr_read(state, 2) + slot * 8 - 0x600000)
-    sp = peek64(pr_read(state, 3) + slot * 8 - 0x600000)
+    pr_user_bridge(state)
+    ip = peek64(pr_read(state, 2) + slot * 8 - abi_data())
+    sp = peek64(pr_read(state, 3) + slot * 8 - abi_data())
     when bare.call(pr_read(state, 59), core) != 0 {
         pr_suspend(state)
         bare.call(pr_read(state, 63), ip, sp)
@@ -1190,7 +1207,7 @@ fn pr_ap_run state core {
         # 128 bytes of registers followed by the AP control fields.
         frame = bare.call(pr_read(state, 60), core)
         ? frame == 0 -> 0 - 1
-        flags = peek64(pr_read(state, 4) + slot * 8 - 0x600000)
+        flags = peek64(pr_read(state, 4) + slot * 8 - abi_data())
         pr_copy(frame, pr_read(state, 1) + slot * 128, 128)
         pr_suspend(state)
         bare.call(pr_read(state, 64), frame, ip, sp, flags)
@@ -1202,12 +1219,12 @@ fn pr_ap_run state core {
 fn pr_ends_wave addr {
     n = 0
     loop {
-        when peek(addr - 0x600000 + n) == 0 { break }
+        when peek(addr - abi_data() + n) == 0 { break }
         n = n + 1
         when n > 4096 { break }
     }
     ? n < 5 -> 0
-    base = addr - 0x600000 + n - 5
+    base = addr - abi_data() + n - 5
     ? peek(base) != 46 -> 0
     ? peek(base + 1) != 119 -> 0
     ? peek(base + 2) != 97 -> 0
@@ -1216,7 +1233,7 @@ fn pr_ends_wave addr {
     -> 1
 }
 fn pr_has_wave0 addr {
-    base = addr - 0x600000
+    base = addr - abi_data()
     i = 0
     loop {
         ? peek(base + i) == 0 -> 0
@@ -1243,20 +1260,20 @@ fn pr_exec state pathp argvp bg {
     ea2 = pr_read(state, 38)
     ea3 = pr_read(state, 39)
     bare.call(pr_read(state, 52), ea0, pathp, pr_pathmax(state))
-    poke(ea1 - 0x600000, 0)
-    poke(ea2 - 0x600000, 0)
-    poke(ea3 - 0x600000, 0)
+    poke(ea1 - abi_data(), 0)
+    poke(ea2 - abi_data(), 0)
+    poke(ea3 - abi_data(), 0)
     argc = 1
     when argvp != 0 {
-        a1p = peek64(argvp - 0x600000 + 8)
+        a1p = peek64(argvp - abi_data() + 8)
         when a1p != 0 {
             bare.call(pr_read(state, 52), ea1, a1p, pr_pathmax(state))
             argc = 2
-            a2p = peek64(argvp - 0x600000 + 16)
+            a2p = peek64(argvp - abi_data() + 16)
             when a2p != 0 {
                 bare.call(pr_read(state, 52), ea2, a2p, pr_pathmax(state))
                 argc = 3
-                a3p = peek64(argvp - 0x600000 + 24)
+                a3p = peek64(argvp - abi_data() + 24)
                 when a3p != 0 {
                     bare.call(pr_read(state, 52), ea3, a3p, pr_pathmax(state))
                     argc = 4
@@ -1267,14 +1284,14 @@ fn pr_exec state pathp argvp bg {
     load = ea0
     when pr_has_wave0(ea0) != 0 {
         load = pr_read(state, 81)
-        poke(ea0 - 0x600000 + 0, 119)
-        poke(ea0 - 0x600000 + 1, 97)
-        poke(ea0 - 0x600000 + 2, 118)
-        poke(ea0 - 0x600000 + 3, 101)
-        poke(ea0 - 0x600000 + 4, 99)
-        poke(ea0 - 0x600000 + 5, 0)
-        when peek(ea2 - 0x600000) == 45 {
-            when peek(ea2 - 0x600000 + 1) == 111 {
+        poke(ea0 - abi_data() + 0, 119)
+        poke(ea0 - abi_data() + 1, 97)
+        poke(ea0 - abi_data() + 2, 118)
+        poke(ea0 - abi_data() + 3, 101)
+        poke(ea0 - abi_data() + 4, 99)
+        poke(ea0 - abi_data() + 5, 0)
+        when peek(ea2 - abi_data()) == 45 {
+            when peek(ea2 - abi_data() + 1) == 111 {
                 pr_copy_str(ea2, ea3, pr_pathmax(state))
                 argc = 3
             }
@@ -1298,15 +1315,18 @@ fn pr_exec state pathp argvp bg {
     ? slot < 0 -> 0 - 1
     pr_copy_str(pr_read(state, 9) + slot * pr_pathmax(state), load, pr_pathmax(state))
     pr_f32_put(state, 0, 16, 2)
-    pr_s32_put(state, 16, slot)
-    poke32(pr_read(state, 5) + slot * 4 - 0x600000, 0)
-    bare.call(pr_read(state, 43), pr_f64(state, slot, 24), pr_f64(state, slot, 32))
+    # Keep the caller mapped through VFS reads. No partial child view is visible.
+    poke32(pr_read(state, 5) + slot * 4 - abi_data(), 0)
+    area = pr_f64(state, slot, 24)
     kin = 0
     when pr_s32(state, 82) != 0 { kin = 1 }
     pr_s32_put(state, 41, kin)
     entryp = state + 2048
-    when bare.call(pr_read(state, 54), load, entryp) != 0 {
-        poke32(pr_read(state, 41) - 0x600000, 0)
+    pr_put(entryp + 8, area + abi_prefix())
+    rc = bare.call(pr_read(state, 54), load, entryp)
+    when rc == 0 { rc = bare.call(pr_read(state, 100), area, pr_at(entryp + 8)) }
+    when rc != 0 {
+        poke32(pr_read(state, 41) - abi_data(), 0)
         bare.call(pr_read(state, 42))
         pr_f32_put(state, slot, 16, 0)
         pr_f32_put(state, 0, 16, 1)
@@ -1314,10 +1334,12 @@ fn pr_exec state pathp argvp bg {
         pr_s32_put(state, 19, 0)
         -> 0 - 1
     }
-    poke32(pr_read(state, 41) - 0x600000, 0)
-    entry = peek32(entryp - 0x600000)
+    poke32(pr_read(state, 41) - abi_data(), 0)
+    pr_s32_put(state, 16, slot)
+    bare.call(pr_read(state, 43), area, pr_f64(state, slot, 32))
+    entry = peek32(entryp - abi_data())
     bare.call(pr_read(state, 55))
-    poke64(12320, 0)
+    pr_user_bridge(state)
     poke64(917504 + 16, 2)
     i = 0
     loop {
@@ -1327,16 +1349,16 @@ fn pr_exec state pathp argvp bg {
         when i == 1 { src = ea1 }
         when i == 2 { src = ea2 }
         when i == 3 { src = ea3 }
-        dst = 6291456 + 253952 + i * 96
+        dst = abi_data() + 253952 + i * 96
         n = 0
         loop {
             when n >= 95 { break }
-            c = peek(src - 0x600000 + n)
+            c = peek(src - abi_data() + n)
             when c == 0 { break }
-            poke(dst - 0x600000 + n, c)
+            poke(dst - abi_data() + n, c)
             n = n + 1
         }
-        poke(dst - 0x600000 + n, 0)
+        poke(dst - abi_data() + n, 0)
         i = i + 1
     }
     core = pr_f32(state, slot, 48)
@@ -1364,17 +1386,17 @@ fn pr_exec state pathp argvp bg {
         pr_f32_put(state, slot, 48, 0)
         core = 0
     }
-    sb = stack_at - 0x600000
+    sb = stack_at - abi_data()
     poke64(sb + 0, argc)
-    poke64(sb + 8, 6291456 + 253952)
+    poke64(sb + 8, abi_data() + 253952)
     v1 = 0
-    when argc > 1 { v1 = 6291456 + 253952 + 96 }
+    when argc > 1 { v1 = abi_data() + 253952 + 96 }
     poke64(sb + 16, v1)
     v2 = 0
-    when argc > 2 { v2 = 6291456 + 253952 + 192 }
+    when argc > 2 { v2 = abi_data() + 253952 + 192 }
     poke64(sb + 24, v2)
     v3 = 0
-    when argc > 3 { v3 = 6291456 + 253952 + 288 }
+    when argc > 3 { v3 = abi_data() + 253952 + 288 }
     poke64(sb + 32, v3)
     poke64(sb + 40, 0)
     poke64(sb + 48, 0)
@@ -1382,10 +1404,10 @@ fn pr_exec state pathp argvp bg {
         pid = pr_f32(state, slot, 0)
         pr_copy(pr_read(state, 6) + slot * pr_fdmax(state) * 228, pr_read(state, 10), pr_fdmax(state) * 228)
         pr_copy_str(pr_read(state, 7) + slot * pr_pathmax(state), pr_read(state, 13), pr_pathmax(state))
-        poke64(pr_read(state, 2) + slot * 8 - 0x600000, 4198400 + entry)
-        poke64(pr_read(state, 3) + slot * 8 - 0x600000, 0x8e0000)
-        poke64(pr_read(state, 4) + slot * 8 - 0x600000, 514)
-        poke32(pr_read(state, 5) + slot * 4 - 0x600000, 1)
+        poke64(pr_read(state, 2) + slot * 8 - abi_data(), abi_code() + entry)
+        poke64(pr_read(state, 3) + slot * 8 - abi_data(), 0x8e0000)
+        poke64(pr_read(state, 4) + slot * 8 - abi_data(), 514)
+        poke32(pr_read(state, 5) + slot * 4 - abi_data(), 1)
         bare.call(pr_read(state, 58), core, 1)
         pr_copy(pr_read(state, 10), pr_read(state, 11), pr_fdmax(state) * 228)
         pr_copy_str(pr_read(state, 13), pr_read(state, 14), pr_pathmax(state))
@@ -1420,7 +1442,7 @@ fn pr_exec state pathp argvp bg {
     pr_s32_put(state, 22, 0)
     pr_s64_put(state, 27, 0)
     pr_suspend(state)
-    bare.call(pr_read(state, 51), 4198400 + entry, 0x8e0000)
+    bare.call(pr_read(state, 51), abi_code() + entry, 0x8e0000)
     pr_resume(state)
     -> 0 - 1
 }
@@ -1433,7 +1455,7 @@ fn pr_wait state status {
     when status != 0 {
         code = pr_at(pr_read(state, 28)) % 256
         when code < 0 { code = code + 256 }
-        poke32(status - 0x600000, code * 256)
+        poke32(status - abi_data(), code * 256)
     }
     i = 1
     loop {
@@ -1460,34 +1482,34 @@ fn pr_slot_by_pid_any state pid {
 fn pr_adapter_path state slot {
     ? slot < 0 || slot >= pr_procmax(state) -> 0
     p = pr_read(state, 9) + slot * pr_pathmax(state)
-    ? peek(p - 0x600000) != 47 -> 0
-    ? peek(p - 0x600000 + 1) != 97 -> 0
-    ? peek(p - 0x600000 + 2) != 100 -> 0
-    ? peek(p - 0x600000 + 3) != 97 -> 0
-    ? peek(p - 0x600000 + 4) != 112 -> 0
-    ? peek(p - 0x600000 + 5) != 116 -> 0
-    ? peek(p - 0x600000 + 6) != 47 -> 0
+    ? peek(p - abi_data()) != 47 -> 0
+    ? peek(p - abi_data() + 1) != 97 -> 0
+    ? peek(p - abi_data() + 2) != 100 -> 0
+    ? peek(p - abi_data() + 3) != 97 -> 0
+    ? peek(p - abi_data() + 4) != 112 -> 0
+    ? peek(p - abi_data() + 5) != 116 -> 0
+    ? peek(p - abi_data() + 6) != 47 -> 0
     -> 1
 }
 fn pr_ipc_send state dst from src n {
     ? dst < 0 || dst >= pr_procmax(state) -> 0 - 1
     ? n > 256 -> 0 - 1
-    poke(pr_read(state, 88) + dst - 0x600000, from)
-    poke(pr_read(state, 8) + dst - 0x600000, n)
+    poke(pr_read(state, 88) + dst - abi_data(), from)
+    poke(pr_read(state, 8) + dst - abi_data(), n)
     pr_copy(pr_read(state, 89) + dst * 256, src, n)
     -> 0
 }
 fn pr_ipc_size state slot {
     ? slot < 0 || slot >= pr_procmax(state) -> 0
-    -> peek(pr_read(state, 8) + slot - 0x600000)
+    -> peek(pr_read(state, 8) + slot - abi_data())
 }
 fn pr_ipc_recv state slot dst n {
     ? slot < 0 || slot >= pr_procmax(state) -> 0 - 1
     ? n > 256 -> 0 - 1
-    poke(dst - 0x600000, n)
-    poke(dst - 0x600000 + 1, peek(pr_read(state, 88) + slot - 0x600000))
+    poke(dst - abi_data(), n)
+    poke(dst - abi_data() + 1, peek(pr_read(state, 88) + slot - abi_data()))
     pr_copy(dst + 2, pr_read(state, 89) + slot * 256, n)
-    poke(pr_read(state, 8) + slot - 0x600000, 0)
+    poke(pr_read(state, 8) + slot - abi_data(), 0)
     -> 0
 }
 fn pr_active_count state first {
@@ -1503,43 +1525,43 @@ fn pr_active_count state first {
 
 fn proc_core_impl op state a b c d e {
     when op == 20 {
-        poke64(state - 0x600000, a)
-        poke64(state + 8 - 0x600000, b)
-        poke64(state + 16 - 0x600000, c)
-        poke64(state + 32 - 0x600000, d)
-        poke64(state + 48 - 0x600000, 0)
-        poke64(state + 72 - 0x600000, pr_read(state, 90))
-        poke64(state + 88 - 0x600000, pr_read(state, 91))
-        poke64(state + 104 - 0x600000, pr_read(state, 94))
-        poke64(state + 120 - 0x600000, pr_read(state, 95))
-        poke64(state + 136 - 0x600000, pr_read(state, 92))
-        poke64(state + 152 - 0x600000, pr_read(state, 93))
-        poke64(state + 168 - 0x600000, pr_read(state, 96))
-        poke64(state + 176 - 0x600000, pr_read(state, 97))
-        poke64(state + 184 - 0x600000, pr_read(state, 98))
-        poke64(state + 192 - 0x600000, pr_read(state, 99))
-        poke32(state + 216 - 0x600000, 0)
-        poke64(state + 224 - 0x600000, 0)
-        poke64(state + 240 - 0x600000, 0)
-        poke32(state + 248 - 0x600000, 0)
-        poke64(state + 256 - 0x600000, 0)
+        poke64(state - abi_data(), a)
+        poke64(state + 8 - abi_data(), b)
+        poke64(state + 16 - abi_data(), c)
+        poke64(state + 32 - abi_data(), d)
+        poke64(state + 48 - abi_data(), 0)
+        poke64(state + 72 - abi_data(), pr_read(state, 90))
+        poke64(state + 88 - abi_data(), pr_read(state, 91))
+        poke64(state + 104 - abi_data(), pr_read(state, 94))
+        poke64(state + 120 - abi_data(), pr_read(state, 95))
+        poke64(state + 136 - abi_data(), pr_read(state, 92))
+        poke64(state + 152 - abi_data(), pr_read(state, 93))
+        poke64(state + 168 - abi_data(), pr_read(state, 96))
+        poke64(state + 176 - abi_data(), pr_read(state, 97))
+        poke64(state + 184 - abi_data(), pr_read(state, 98))
+        poke64(state + 192 - abi_data(), pr_read(state, 99))
+        poke32(state + 216 - abi_data(), 0)
+        poke64(state + 224 - abi_data(), 0)
+        poke64(state + 240 - abi_data(), 0)
+        poke32(state + 248 - abi_data(), 0)
+        poke64(state + 256 - abi_data(), 0)
         buckets = 64
         pr_h_certify(state)
         when peek32(12548) > buckets { buckets = peek32(12548) }
         when buckets < 8 { buckets = 8 }
         when buckets % 2 != 0 { buckets = buckets + 1 }
         vb = bare.call(pr_at(state + 72), buckets * 8, 8)
-        poke64(state + 264 - 0x600000, vb)
-        poke32(state + 272 - 0x600000, buckets)
-        poke32(state + 280 - 0x600000, 1)
-        poke32(state + 284 - 0x600000, 0)
-        poke32(state + 288 - 0x600000, 0)
-        poke32(state + 292 - 0x600000, 0)
-        poke32(state + 296 - 0x600000, 0)
-        poke32(state + 300 - 0x600000, 0)
-        poke32(state + 304 - 0x600000, 0)
-        poke32(state + 308 - 0x600000, 0)
-        poke32(state + 312 - 0x600000, 0)
+        poke64(state + 264 - abi_data(), vb)
+        poke32(state + 272 - abi_data(), buckets)
+        poke32(state + 280 - abi_data(), 1)
+        poke32(state + 284 - abi_data(), 0)
+        poke32(state + 288 - abi_data(), 0)
+        poke32(state + 292 - abi_data(), 0)
+        poke32(state + 296 - abi_data(), 0)
+        poke32(state + 300 - abi_data(), 0)
+        poke32(state + 304 - abi_data(), 0)
+        poke32(state + 308 - abi_data(), 0)
+        poke32(state + 312 - abi_data(), 0)
 
         -> bare.call(pr_read(state, 92), 15, pr_read(state, 93), pr_read(state, 103), state)
     }
@@ -1625,9 +1647,9 @@ fn proc_core_impl op state a b c d e {
         -> 0
     }
     ? op == 27 -> pr_procmax(state)
-    ? op == 28 -> peek32(pr_read(state, 5) + a * 4 - 0x600000)
+    ? op == 28 -> peek32(pr_read(state, 5) + a * 4 - abi_data())
     when op == 29 {
-        poke32(pr_read(state, 5) + a * 4 - 0x600000, b)
+        poke32(pr_read(state, 5) + a * 4 - abi_data(), b)
         -> 0
     }
     ? op == 30 -> pr_adapter_path(state, a)
@@ -1636,7 +1658,7 @@ fn proc_core_impl op state a b c d e {
     ? op == 33 -> pr_ipc_recv(state, a, b, c)
     ? op == 34 -> pr_slot_by_pid_any(state, a)
     ? op == 35 -> pr_active_count(state, a)
-    ? op == 39 -> peek32(state + 280 + a * 4 - 0x600000)
+    ? op == 39 -> peek32(state + 280 + a * 4 - abi_data())
     -> 0
 }
 
@@ -1669,7 +1691,10 @@ fn proc_core op state a b c d e {
     ? op >= 40 && op <= 45 -> pr_h_cert(op)
     pr_reap(state)
     pr_writer_acquire(state)
-    pr_enter(state)
+    when pr_enter(state) != 0 {
+        pr_writer_release(state)
+        -> 0 - 1
+    }
     rc = proc_core_impl(op, state, a, b, c, d, e)
     pr_leave(state)
     pr_reap(state)

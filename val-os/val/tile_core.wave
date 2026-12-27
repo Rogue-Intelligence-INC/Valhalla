@@ -1,3 +1,4 @@
+use bare/layout
 # Tile four-pool allocator dispatch for the native kernel.
 # Reads and writes the TILE slot block at offset 0xD9000 of the Wave
 # memory window, exactly as the former C implementation did.
@@ -215,11 +216,63 @@ fn tl_refresh {
     -> 0
 }
 
+# Only complete pages inside a pool are replaceable. Partial boundary pages
+# stay in the original linear mapping; a neighbor may own their other bytes.
+fn tl_realize idx top {
+    page = sp_chunk_size()
+    base = tl_pool(idx, 0)
+    pool_end = base + tl_pool(idx, 8)
+    ? base < tl(88) || pool_end > tl(96) || pool_end > tl_budget() || top > pool_end -> 0
+    first = sp_pages(base)
+    end = sp_pages(top)
+    when end > pool_end / page { end = pool_end / page }
+    need = end - first
+    count = sp_mapped(idx)
+    ? need <= count -> 1
+    # No user view may mount the supervisor Space pool.
+    pt = abi_leaf(bare.cr3(), abi_data())
+    ? pt == 0 -> 0
+    addr = abi_data() + first * page
+    pte = pt + addr % abi_region() / page * 8
+    i = count
+    loop {
+        when i >= need { break }
+        old = fb_r64(pte + i * 8)
+        ? old % 8 != 3 || old / page != addr / page + i -> 0
+        i = i + 1
+    }
+    d = sp_desc(idx)
+    ? sp_ensure_resident(idx) == 0 -> 0
+    missing = need - fb_r32(d + 44)
+    when missing > 0 { ? sp_grow(idx, missing) == 0 -> 0 }
+    sp_read_begin(idx)
+    loop {
+        when count >= need { break }
+        pa = sp_page_at(idx, count)
+        when pa == 0 {
+            sp_read_end(idx)
+            -> 0
+        }
+        va = addr + count * page
+        j = 0
+        loop {
+            when j >= page { break }
+            fb_w64(pa + j, fb_r64(va + j))
+            j = j + 8
+        }
+        fb_w64(pte + count * 8, pa + 3)
+        bare.invlpg(va)
+        count = count + 1
+        fb_w32(sp_offload_meta(idx) + 48, count)
+    }
+    sp_read_end(idx)
+    -> 1
+}
+
 fn tl_free idx {
     size = tl_pool(idx, 8)
     bump = tl_pool(idx, 16)
-    ? size <= bump -> 0
-    -> size - bump
+    -> sp_tile_free(idx, tl_pool(idx, 0), size, bump)
 }
 
 fn tl_fits idx size {
@@ -255,17 +308,17 @@ fn tl_score idx need hits {
 }
 
 fn tl_select need {
-    fresh = peek32(0x121301c - 0x600000)
-    chosen = peek32(0x1213018 - 0x600000)
+    fresh = peek32(sp_place_ready())
+    chosen = peek32(sp_place_choice())
     when fresh != 0 {
         when chosen < 4 {
             when tl_fits(chosen, need) {
-                poke32(0x121301c - 0x600000, 0)
+                poke32(sp_place_ready(), 0)
                 -> chosen
             }
         }
     }
-    poke32(0x121301c - 0x600000, 0)
+    poke32(sp_place_ready(), 0)
     best = 0 - 1
     bests = 0
     idx = 0
@@ -297,10 +350,9 @@ fn tl_alloc idx size {
     base = tl_pool(idx, 0)
     psize = tl_pool(idx, 8)
     bump = tl_pool(idx, 16)
-    when bump + size > psize {
-        sp_grow(idx, 1)
-        -> 0
-    }
+    ? size < 0 || bump > psize || size > psize - bump -> 0
+    ? tl_realize(idx, base + bump + size) == 0 -> 0
+    sp_set_used(idx, bump + size)
     tl_put(128 + idx * 32 + 16, bump + size)
     tl_put(128 + idx * 32 + 24, tl_pool(idx, 24) + size)
     tl_refresh()
@@ -339,6 +391,7 @@ fn tl_dispatch {
                     otherwise { used = 0 }
                     aligned = (size + 7) / 8 * 8
                     when addr + aligned == base + bump { bump = addr - base }
+                    sp_set_used(i, bump)
                     tl_put(128 + i * 32 + 16, bump)
                     tl_put(128 + i * 32 + 24, used)
                     i = 4

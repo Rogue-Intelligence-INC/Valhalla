@@ -1,3 +1,4 @@
+use bare/layout
 # Interrupt tables, controller setup and vector dispatch for the native kernel.
 
 unified {
@@ -5,9 +6,9 @@ unified {
 }
 
 fn irq_idt table vectors idtr count slots selector {
-    dst = table - 0x600000
-    src = vectors - 0x600000
-    desc = idtr - 0x600000
+    dst = table - abi_data()
+    src = vectors - abi_data()
+    desc = idtr - abi_data()
     i = 0
     loop {
         when i == slots { break }
@@ -58,12 +59,12 @@ fn irq_syscall entry {
 }
 
 fn irq_event vec err frame counter callbacks {
-    table = callbacks - 0x600000
+    table = callbacks - abi_data()
     when vec < 32 {
         bare.call(peek64(table), vec, err, frame)
         -> 0
     }
-    ticks = counter - 0x600000
+    ticks = counter - abi_data()
     when vec == 32 {
         poke32(ticks, peek32(ticks) + 1)
         bare.call(peek64(table + 8))
@@ -79,13 +80,13 @@ fn irq_event vec err frame counter callbacks {
     }
     when vec == 48 || vec == 49 {
         when vec == 48 { bare.call(peek64(table + 56), frame) }
-        poke32(0xfee000b0 - 0x600000, 0)
+        poke32(0xfee000b0 - abi_data(), 0)
     }
     -> 0
 }
 
 fn irq_tss base gdt index rsp ist {
-    tp = base - 0x600000
+    tp = base - abi_data()
     i = 0
     loop {
         when i >= 104 { break }
@@ -95,7 +96,7 @@ fn irq_tss base gdt index rsp ist {
     poke64(tp + 4, rsp)
     poke64(tp + 36, ist)
     poke32(tp + 100, 104 * 65536)
-    dp = gdt - 0x600000 + index * 8
+    dp = gdt - abi_data() + index * 8
     lo = 103 + (base % 0x1000000) * 65536 + 0x890000000000
     lo = lo + (base / 0x1000000 % 256) * 0x100000000000000
     poke64(dp, lo)
@@ -103,7 +104,7 @@ fn irq_tss base gdt index rsp ist {
 }
 
 fn irq_gdt base gdt rsp ist {
-    p = gdt - 0x600000
+    p = gdt - abi_data()
     poke64(p, 0)
     poke64(p + 8, 0x00cf9a000000ffff)
     poke64(p + 16, 0x00cf92000000ffff)

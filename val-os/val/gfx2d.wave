@@ -1,5 +1,42 @@
-# Val-OS Clipped 2D Graphics & 8x8 Monospace Text Engine.
+# Val-OS Clipped 2D Graphics, Alpha/Effects Primitives & 8x8 Monospace Text Engine.
 use val/surface
+
+buf gfx_blur_line 2048
+gfx_dst_ptr = 0
+gfx_dst_w = 0
+gfx_dst_h = 0
+gfx_dst_ox = 0
+gfx_dst_oy = 0
+
+fn gfx_in_rounded_rect px py w h r {
+    ? r <= 0 -> 1
+    dx = 0
+    dy = 0
+    chk = 0
+    when px < r && py < r {
+        dx = r - 1 - px
+        dy = r - 1 - py
+        chk = 1
+    }
+    when px >= w - r && py < r {
+        dx = px - (w - r)
+        dy = r - 1 - py
+        chk = 1
+    }
+    when px < r && py >= h - r {
+        dx = r - 1 - px
+        dy = py - (h - r)
+        chk = 1
+    }
+    when px >= w - r && py >= h - r {
+        dx = px - (w - r)
+        dy = py - (h - r)
+        chk = 1
+    }
+    ? chk == 0 -> 1
+    ? dx * dx + dy * dy <= r * r -> 1
+    -> 0
+}
 
 fn gfx_fill_rect sid x y w h color {
     ? surf_valid(sid) == 0 || w <= 0 || h <= 0 -> 0
@@ -16,6 +53,256 @@ fn gfx_fill_rect sid x y w h color {
     }
     surf_mark_dirty(sid, x, y, w, h)
     -> w * h
+}
+
+fn gfx_fill_rect_alpha sid x y w h argb {
+    ? surf_valid(sid) == 0 || w <= 0 || h <= 0 -> 0
+    a = px_a(argb)
+    ? a <= 0 -> 0
+    when a >= 255 { -> gfx_fill_rect(sid, x, y, w, h, argb) }
+    py = 0
+    loop {
+        when py >= h { break }
+        px = 0
+        loop {
+            when px >= w { break }
+            surf_blend_px(sid, x + px, y + py, argb)
+            px = px + 1
+        }
+        py = py + 1
+    }
+    surf_mark_dirty(sid, x, y, w, h)
+    -> w * h
+}
+
+fn gfx_fill_rounded_rect sid x y w h radius argb {
+    ? surf_valid(sid) == 0 || w <= 0 || h <= 0 -> 0
+    r = radius
+    when r < 0 { r = 0 }
+    when r > w / 2 { r = w / 2 }
+    when r > h / 2 { r = h / 2 }
+    a = px_a(argb)
+    drawn = 0
+    py = 0
+    loop {
+        when py >= h { break }
+        px = 0
+        loop {
+            when px >= w { break }
+            when gfx_in_rounded_rect(px, py, w, h, r) != 0 {
+                when a > 0 && a < 255 {
+                    surf_blend_px(sid, x + px, y + py, argb)
+                } otherwise {
+                    surf_put_px(sid, x + px, y + py, argb)
+                }
+                drawn = drawn + 1
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    surf_mark_dirty(sid, x, y, w, h)
+    -> drawn
+}
+
+fn gfx_fill_grad_v sid x y w h top_argb bot_argb {
+    ? surf_valid(sid) == 0 || w <= 0 || h <= 0 -> 0
+    ta = px_a(top_argb)
+    ba = px_a(bot_argb)
+    legacy = 0
+    when ta == 0 && ba == 0 { legacy = 1 }
+    tr = px_r(top_argb)
+    tg = px_g(top_argb)
+    tb = px_b(top_argb)
+    br = px_r(bot_argb)
+    bg = px_g(bot_argb)
+    bb = px_b(bot_argb)
+    denom = h - 1
+    when denom < 1 { denom = 1 }
+    py = 0
+    loop {
+        when py >= h { break }
+        cr = tr + ((br - tr) * py) / denom
+        cg = tg + ((bg - tg) * py) / denom
+        cb = tb + ((bb - tb) * py) / denom
+        ca = 255
+        when legacy == 0 { ca = ta + ((ba - ta) * py) / denom }
+        c = px_argb(ca, cr, cg, cb)
+        px = 0
+        loop {
+            when px >= w { break }
+            when legacy == 0 && ca < 255 {
+                surf_blend_px(sid, x + px, y + py, c)
+            } otherwise {
+                surf_put_px(sid, x + px, y + py, c)
+            }
+            px = px + 1
+        }
+        py = py + 1
+    }
+    surf_mark_dirty(sid, x, y, w, h)
+    -> w * h
+}
+
+# Soft multi-step drop shadow directly into a raw composite pixel buffer at tile origin (ox, oy).
+fn gfx_draw_shadow_buf x y w h spread alpha {
+    buf_ptr = gfx_dst_ptr
+    buf_w = gfx_dst_w
+    buf_h = gfx_dst_h
+    ox = gfx_dst_ox
+    oy = gfx_dst_oy
+    ? spread <= 0 || alpha <= 0 || w <= 0 || h <= 0 -> 0
+    when spread > 12 { spread = 12 }
+    sh_c = 255 * 16777216
+    s = spread
+    loop {
+        when s <= 0 { break }
+        step_a = (alpha * (spread - s + 1)) / (spread * 2 + 1)
+        when step_a > 0 {
+            sx0 = x + 2 - s
+            sy0 = y + 3 - s
+            sx1 = x + 2 + w + s
+            sy1 = y + 3 + h + s
+            when sx0 < ox { sx0 = ox }
+            when sy0 < oy { sy0 = oy }
+            when sx1 > ox + buf_w { sx1 = ox + buf_w }
+            when sy1 > oy + buf_h { sy1 = oy + buf_h }
+            py = sy0
+            loop {
+                when py >= sy1 { break }
+                row = buf_ptr + (py - oy) * buf_w * 4
+                px = sx0
+                loop {
+                    when px >= sx1 { break }
+                    # Skip interior covered by the window itself
+                    when px < x || px >= x + w || py < y || py >= y + h {
+                        p = row + (px - ox) * 4
+                        poke32(p, px_blend_over(peek32(p), sh_c, step_a))
+                    }
+                    px = px + 1
+                }
+                py = py + 1
+            }
+        }
+        s = s - 1
+    }
+    -> 1
+}
+
+fn gfx_draw_shadow sid x y w h spread alpha {
+    ? surf_valid(sid) == 0 || spread <= 0 || alpha <= 0 -> 0
+    gfx_dst_ptr = surf_color_ptr(sid)
+    gfx_dst_w = surf_w(sid)
+    gfx_dst_h = surf_h(sid)
+    gfx_dst_ox = 0
+    gfx_dst_oy = 0
+    gfx_draw_shadow_buf(x, y, w, h, spread, alpha)
+    surf_mark_dirty(sid, x - spread + 2, y - spread + 3, w + spread * 2, h + spread * 2)
+    -> 1
+}
+
+# Fast 2-pass separable box blur directly on any ARGB32 pixel buffer.
+fn gfx_box_blur_buf rx ry rw rh radius {
+    buf_ptr = gfx_dst_ptr
+    buf_w = gfx_dst_w
+    buf_h = gfx_dst_h
+    ? radius <= 0 || rw <= 0 || rh <= 0 -> 0
+    when rx < 0 {
+        rw = rw + rx
+        rx = 0
+    }
+    when ry < 0 {
+        rh = rh + ry
+        ry = 0
+    }
+    when rx + rw > buf_w { rw = buf_w - rx }
+    when ry + rh > buf_h { rh = buf_h - ry }
+    when rw > 512 { rw = 512 }
+    when rh > 512 { rh = 512 }
+    ? rw <= 0 || rh <= 0 -> 0
+    r = m_clamp(radius, 1, 8)
+    # Pass 1: Horizontal blur
+    y = 0
+    loop {
+        when y >= rh { break }
+        row = buf_ptr + (ry + y) * buf_w * 4
+        x = 0
+        loop {
+            when x >= rw { break }
+            sr = 0
+            sg = 0
+            sb = 0
+            cnt = 0
+            k = 0 - r
+            loop {
+                when k > r { break }
+                nx = rx + x + k
+                when nx < rx { nx = rx }
+                when nx >= rx + rw { nx = rx + rw - 1 }
+                c = peek32(row + nx * 4)
+                sr = sr + (c / 65536) % 256
+                sg = sg + (c / 256) % 256
+                sb = sb + c % 256
+                cnt = cnt + 1
+                k = k + 1
+            }
+            poke32(gfx_blur_line + x * 4, 255 * 16777216 + (sr / cnt) * 65536 + (sg / cnt) * 256 + (sb / cnt))
+            x = x + 1
+        }
+        x = 0
+        loop {
+            when x >= rw { break }
+            poke32(row + (rx + x) * 4, peek32(gfx_blur_line + x * 4))
+            x = x + 1
+        }
+        y = y + 1
+    }
+    # Pass 2: Vertical blur
+    x = 0
+    loop {
+        when x >= rw { break }
+        y = 0
+        loop {
+            when y >= rh { break }
+            sr = 0
+            sg = 0
+            sb = 0
+            cnt = 0
+            k = 0 - r
+            loop {
+                when k > r { break }
+                ny = ry + y + k
+                when ny < ry { ny = ry }
+                when ny >= ry + rh { ny = ry + rh - 1 }
+                c = peek32(buf_ptr + (ny * buf_w + (rx + x)) * 4)
+                sr = sr + (c / 65536) % 256
+                sg = sg + (c / 256) % 256
+                sb = sb + c % 256
+                cnt = cnt + 1
+                k = k + 1
+            }
+            poke32(gfx_blur_line + y * 4, 255 * 16777216 + (sr / cnt) * 65536 + (sg / cnt) * 256 + (sb / cnt))
+            y = y + 1
+        }
+        y = 0
+        loop {
+            when y >= rh { break }
+            poke32(buf_ptr + ((ry + y) * buf_w + (rx + x)) * 4, peek32(gfx_blur_line + y * 4))
+            y = y + 1
+        }
+        x = x + 1
+    }
+    -> rw * rh
+}
+
+fn gfx_box_blur_rect sid x y w h radius {
+    ? surf_valid(sid) == 0 -> 0
+    gfx_dst_ptr = surf_color_ptr(sid)
+    gfx_dst_w = surf_w(sid)
+    gfx_dst_h = surf_h(sid)
+    n = gfx_box_blur_buf(x, y, w, h, radius)
+    when n > 0 { surf_mark_dirty(sid, x, y, w, h) }
+    -> n
 }
 
 fn gfx_draw_border sid x y w h color {

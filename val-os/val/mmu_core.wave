@@ -1,3 +1,4 @@
+use bare/layout
 # Runtime x86-64 page tables. Stage2 supplies the initial identity map.
 # The on-demand page arena is [0x2c00000,0x2f00000), disjoint from the
 # table arena [0x2400000,0x2800000), SMP arena [0x2800000,0x2c00000),
@@ -10,9 +11,9 @@ unified {
     i: 0.8
 }
 
-fn vm_read addr -> peek64(addr - 0x600000)
+fn vm_read addr -> peek64(addr - abi_data())
 fn vm_write addr value {
-    poke64(addr - 0x600000, value)
+    poke64(addr - abi_data(), value)
 }
 fn vm_page value -> value / 4096 * 4096
 fn vm_large value -> value / 0x200000 * 0x200000
@@ -37,7 +38,7 @@ fn vm_current_record state {
 }
 
 fn vm_zero addr bytes {
-    ptr = addr - 0x600000
+    ptr = addr - abi_data()
     end = ptr + bytes
     loop {
         ? ptr >= end -> 0
@@ -47,8 +48,8 @@ fn vm_zero addr bytes {
 }
 
 fn vm_copy_page dest src {
-    outp = dest - 0x600000
-    inp = src - 0x600000
+    outp = dest - abi_data()
+    inp = src - abi_data()
     end = inp + 4096
     loop {
         ? inp == end -> 0
@@ -80,7 +81,7 @@ fn vm_stack_table pt stack {
     loop {
         ? i == 512 -> 0
         value = 0x800000 + i * 4096 + 3
-        when i >= 208 && i < 240 { value = stack + (i - 208) * 4096 + 7 }
+        when i >= 208 && i < 208 + abi_stack_pages() { value = stack + (i - 208) * 4096 + 7 }
         vm_write(pt + i * 8, value)
         i = i + 1
     }
@@ -96,24 +97,83 @@ fn vm_split_stack state {
     -> 0
 }
 
+# Slot prefix and the gap after linear memory are kernel-only PT storage.
+# Boot owns its own pair in the MMU pool. No per-switch allocation.
+fn vm_realize state code bytes bridge {
+    chunk = sp_chunk_size()
+    region = abi_region()
+    os = code == abi_origin()
+    ? bytes <= 0 || bytes > abi_code_room() -> 0 - 1
+    pt = code
+    data = code + region
+    dt = data + abi_linear()
+    flags = 5
+    when os {
+        ? vm_can_alloc(state, 2) == 0 -> 0 - 1
+        pt = vm_alloc(state)
+        dt = vm_alloc(state)
+        data = abi_data()
+        flags = 1
+    } otherwise {
+        ? bytes > abi_user_room() || code % region != 0 -> 0 - 1
+        vm_zero(pt, chunk)
+        ? bridge == 0 || bridge % chunk != 0 -> 0 - 1
+        ? abi_user_bridge() < abi_origin() + region || abi_user_bridge() >= abi_data() -> 0 - 1
+        vm_zero(dt, chunk)
+        vm_write(dt + (abi_user_bridge() % region / chunk) * 8, bridge + flags + 2)
+        vm_zero(data + abi_stack_offset(), abi_stack_pages() * chunk)
+    }
+    # Leave the prefix invisible. A non-present PTE carries this view's exact byte count.
+    vm_write(pt, bytes * 2)
+    end = abi_prefix() + bytes
+    p = abi_prefix()
+    loop {
+        when p >= end { break }
+        page = pt
+        when p >= region { page = dt }
+        vm_write(page + (p % region) / chunk * 8, code + p + flags)
+        p = p + chunk
+    }
+    loop {
+        when end >= p { break }
+        poke(code + end - abi_data(), 0)
+        end = end + 1
+    }
+    p = 0
+    first = abi_data() % region / chunk
+    loop {
+        when p >= abi_linear() { break }
+        vm_write(dt + (first + p / chunk) * 8, data + p + flags + 2)
+        p = p + chunk
+    }
+    when os {
+        vm_write(state + 24, pt)
+        vm_write(state + 32, dt)
+        vm_view(state, code, data, 0)
+    }
+    -> 0
+}
+
 fn vm_view state code data user {
     rec = vm_current_record(state)
     pd = 0x92000
     when rec != 0 { pd = vm_read(rec + 32) }
-    flags = 0x83
+    code_pt = vm_read(state + 24) + 3
+    data_pt = vm_read(state + 32) + 3
     when user {
         when rec == 0 {
             vm_split_stack(state)
-            when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), data + 0x1A0000) }
+            when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), data + abi_stack_offset()) }
         }
-        flags = 0x87
+        code_pt = code + 7
+        data_pt = data + abi_linear() + 7
     } otherwise {
         when rec == 0 {
             when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), 0x8d0000) }
         }
     }
-    vm_write(pd + 16, vm_large(code) + flags)
-    vm_write(pd + 24, vm_large(data) + flags)
+    vm_write(pd + 16, code_pt)
+    vm_write(pd + 24, data_pt)
     bare.load_cr3(bare.cr3())
 }
 
@@ -122,7 +182,7 @@ fn vm_prepare state cpu {
     ? vm_rec(state, cpu) != 0 -> 1
     # Root, PDPT, four PDs, 32 stack pages, stack PT and the AP record.
     # Preflight all 40 pages before allocating any of them.
-    ? vm_can_alloc(state, 40) == 0 -> 0
+    ? vm_can_alloc(state, 8 + abi_stack_pages()) == 0 -> 0
     rec = vm_alloc(state)
     ? rec == 0 -> 0
     root = vm_alloc(state)
@@ -141,7 +201,7 @@ fn vm_prepare state cpu {
     ? stack == 0 -> 0
     i = 1
     loop {
-        when i >= 32 { break }
+        when i >= abi_stack_pages() { break }
         when vm_alloc(state) == 0 { -> 0 }
         i = i + 1
     }
@@ -166,8 +226,8 @@ fn vm_prepare state cpu {
     when flags / 4 % 2 == 0 { flags = flags + 4 }
     vm_write(root, pdpt + flags)
     vm_stack_table(pt, stack)
-    vm_write(pd_base + 16, 0x400083)
-    vm_write(pd_base + 24, 0x600083)
+    vm_write(pd_base + 16, vm_read(state + 24) + 3)
+    vm_write(pd_base + 24, vm_read(state + 32) + 3)
     vm_write(pd_base + 32, pt + 7)
     vm_write(rec, vm_read(state + 16))
     vm_write(rec + 8, cpu)
@@ -197,7 +257,9 @@ fn vm_map_one state root addr {
     } otherwise {
         ? entry / 128 % 2 != 0 -> 0
     }
-    vm_write(pd + (addr / 0x200000 % 512) * 8, addr + 0x83)
+    slot = pd + (addr / 0x200000 % 512) * 8
+    ? vm_read(slot) % 2 != 0 -> 0
+    vm_write(slot, addr + 0x83)
     -> 1
 }
 
@@ -220,7 +282,7 @@ fn vm_map state phys bytes {
     }
 }
 
-fn mmu_core op state a b unused_c unused_d unused_e {
+fn mmu_core op state a b bridge unused_d unused_e {
     when op == 0 {
         vm_write(state, 0)
         vm_write(state + 8, 0)
@@ -231,7 +293,8 @@ fn mmu_core op state a b unused_c unused_d unused_e {
         when pdpt / 4 % 2 == 0 { vm_write(0x91000, pdpt + 4) }
         -> 0
     }
-    when op == 1 { vm_view(state, 0x400000, 0x600000, 0) }
+    ? op == 15 -> vm_realize(state, a, b, bridge)
+    when op == 1 { vm_view(state, abi_origin(), abi_data(), 0) }
     when op == 2 { vm_view(state, a, b, 1) }
     ? op == 3 -> vm_read(state)
     when op == 4 {
@@ -257,7 +320,7 @@ fn mmu_core op state a b unused_c unused_d unused_e {
         when op == 9 || op == 10 { width = 1 }
         when op == 11 || op == 12 { width = 4 }
         vm_map(state, a, width)
-        addr = a - 0x600000
+        addr = a - abi_data()
         ? op == 9 -> peek(addr)
         ? op == 11 -> peek32(addr)
         ? op == 13 -> peek64(addr)

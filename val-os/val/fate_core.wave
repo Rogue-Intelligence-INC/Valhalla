@@ -1,3 +1,4 @@
+use bare/layout
 # Fate field dispatch for the native kernel.
 # Reads and writes the FATE slot block at offset 0xD8000 of the Wave
 # memory window, exactly as the former C implementation did.
@@ -9,9 +10,9 @@ unified {
     i: 0.8
 }
 
-fn fa_at addr -> peek64(addr - 0x600000)
+fn fa_at addr -> peek64(addr - abi_data())
 fn fa_put_at addr value {
-    poke64(addr - 0x600000, value)
+    poke64(addr - abi_data(), value)
 }
 fn fa off -> peek64(884736 + off)
 fn fa_put off value {

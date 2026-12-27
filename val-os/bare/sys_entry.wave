@@ -10,10 +10,10 @@ fn service_context service_enter service_leave service_saved_regs service_ret_rs
     save_to(64, rsp, pc, 0, service_ret_rsp)
     locate(rsp, pc, 16384, service_wave_stack)
     store_value(64, rsp, 0, 0, 1)
-    store_value(64, rsp, 8, 0, 0x600000)
+    store_value(64, rsp, 8, 0, abi_data())
     store_value(64, rsp, 16, 0, 0)
     fetch(32, rax, pc, 0, service_entry)
-    increment_by(64, rax, 0x401000)
+    increment_by(64, rax, abi_code())
     jump_reg(rax)
 
     mark(service_leave)

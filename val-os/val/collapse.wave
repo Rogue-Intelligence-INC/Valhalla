@@ -1,3 +1,4 @@
+use bare/layout
 # Val-OS Wave Collapse: 5-Stage W^X-Verified Dynamic Specialization Pipeline.
 # Lives at unused physical page 0x2F0F000..0x2F0FFFF (4 KiB, between Mathematics
 # 0x2F0E000..0x2F0EFFF and O-Ring 0x2F10000..0x2F4FFFF). Zero overlap with P1/P2/P3.
@@ -22,8 +23,8 @@ fn wc_base -> 0x2F0F000
 fn wc_slot_desc idx -> 0x2F0F100 + idx * 128
 fn wc_slot_code idx -> 0x2F0F400 + idx * 1024
 
-fn wc_r8 phys -> peek(phys - 0x600000)
-fn wc_w8 phys v { poke(phys - 0x600000, v) }
+fn wc_r8 phys -> peek(phys - abi_data())
+fn wc_w8 phys v { poke(phys - abi_data(), v) }
 
 fn wc_violation {
     wb = wc_base()
@@ -176,6 +177,14 @@ fn wc_stage_generate slot skel_id {
     qk = fb_r32(inc + 28)
     sgen = fb_r64(inc + 40)
 
+    # Reusing the inactive slot invalidates any older rollback reference.
+    wb = wc_base()
+    when fb_r32(wb + 12) == slot {
+        fb_w32(wb + 12, 0xFFFFFFFF)
+        fb_w64(wb + 24, 0)
+    }
+    fb_w64(sd + 24, 0)
+    fb_w64(sd + 80, 0)
     # Strict W^X staging permission: RW + NX (perm_w=1, perm_x=0)
     fb_w32(sd + 40, 0)
     fb_w32(sd + 36, 1)
@@ -329,13 +338,7 @@ fn wc_publish slot apic_id {
     old_gen = fb_r64(wb + 16)
     new_gen = old_gen + 1
 
-    fb_w64(sd + 24, new_gen)
-    fb_w32(wb + 12, old_act)
-    fb_w64(wb + 24, old_gen)
-    fb_w32(wb + 8, slot)
-    fb_w64(wb + 16, new_gen)
-    fb_w64(wb + 40, fb_r64(wb + 40) + 1)
-
+    # Do not flip the executable view unless FateBus accepts the same proposal.
     # Publish via FateBus 4-step P-DoubleBuf & emit O-Ring kind=4 observation
     hb = fb_h_base()
     h_lim = fb_r64(hb + 48)
@@ -344,15 +347,25 @@ fn wc_publish slot apic_id {
     p_old = fb_r64(pb + 8)
     inc = vg_incumbent()
     aq = fb_r32(inc + 32)
-    g1 = fb_policy_prepare(700, 500, 600, 3, h_lim, aq + new_gen * 16)
-    when g1 == p_old + 1 {
-        when fb_policy_validate() == 1 {
-            when fb_policy_publish(g1) == g1 {
-                fb_policy_retire(p_old)
-                fb_w64(wb + 104, g1)
-            }
-        }
-    }
+    # Specialization may change flags, not replace the current Fate weights.
+    policy = fb_policy_read_begin()
+    im = fb_r64(policy + 8)
+    em = fb_r64(policy + 16)
+    rm = fb_r64(policy + 24)
+    mode = fb_r64(policy + 32)
+    fb_policy_read_end()
+    g1 = fb_policy_prepare(im, em, rm, mode, h_lim, aq + new_gen * 16)
+    ? g1 != p_old + 1 -> 0
+    ? fb_policy_validate() != 1 -> 0
+    ? fb_policy_publish(g1) != g1 -> 0
+    fb_w64(sd + 24, new_gen)
+    fb_w32(wb + 12, old_act)
+    fb_w64(wb + 24, old_gen)
+    fb_w32(wb + 8, slot)
+    fb_w64(wb + 16, new_gen)
+    fb_w64(wb + 40, fb_r64(wb + 40) + 1)
+    fb_w64(wb + 104, g1)
+    fb_policy_retire(p_old)
     fb_oring_push(apic_id, 4, new_gen, slot, aq)
     wc_sync_cert()
     -> new_gen
@@ -400,6 +413,7 @@ fn wc_rollback {
     cur = fb_r32(wb + 8)
     cur_g = fb_r64(wb + 16)
     prev_g = fb_r64(wb + 24)
+    ? prev_g <= 0 || fb_r64(ps + 24) != prev_g -> 0
     fb_w32(wb + 8, prev)
     fb_w64(wb + 16, prev_g)
     fb_w32(wb + 12, cur)
@@ -410,9 +424,10 @@ fn wc_rollback {
 }
 
 # Execute active verified RX slot on the real x86-64 CPU via hw_native op 90
-fn wc_exec_active arg0 {
+fn wc_exec_active arg0 -> wc_exec_slot(fb_r32(wc_base() + 8), arg0)
+
+fn wc_exec_slot slot arg0 {
     wb = wc_base()
-    slot = fb_r32(wb + 8)
     ? slot > 1 -> 0 - 1
     wc_enter(slot)
     res = syscall.hw(90, slot, arg0)
@@ -431,18 +446,35 @@ fn wc_collapse skel_id apic_id {
     -> wc_publish(slot, apic_id)
 }
 
-# Called by val/adapt.wave: maps any discovered/unknown device strictly to a
-# verified protocol skeleton and binds it through the 5-stage Wave Collapse pipeline.
-fn wc_adapt_bind dev_class vendor device {
-    wc_ensure_init()
+# A verified RX slot is a trial, never a device certificate. Keep the live
+# slot and generation intact until the probe, driver and receipt agree.
+fn wc_adapt_ready slot gen dev_class ids loc {
     wb = wc_base()
-    skel = wc_skel_for_class(dev_class)
-    g = wc_collapse(skel, 0)
-    when g > 0 {
-        fb_w64(wb + 96, fb_r64(wb + 96) + 1)
-        -> skel
+    ? slot < 0 || slot > 1 || fb_r32(wb + 8) == slot -> 0
+    ? gen != fb_r64(wb + 16) + 1 -> 0
+    sd = wc_slot_desc(slot)
+    ? fb_r64(sd + 24) != 0 || fb_r32(sd + 4) != wc_skel_for_class(dev_class) -> 0
+    ? fb_r32(sd + 80) != ids || fb_r32(sd + 84) != loc -> 0
+    ? fb_r64(sd + 48) != fb_r64(vg_incumbent() + 40) -> 0
+    ? fb_r32(sd) != 2 || fb_r32(sd + 36) != 0 || fb_r32(sd + 40) != 1 -> 0
+    -> 1
+}
+
+fn wc_adapt_bind dev_class ids loc {
+    wc_ensure_init()
+    slot = wc_pick_staging()
+    ? slot < 0 -> 0 - 1
+    ? wc_stage_generate(slot, wc_skel_for_class(dev_class)) <= 0 -> 0 - 1
+    ? wc_verify_and_flip_rx(slot) != 1 -> 0 - 1
+    sd = wc_slot_desc(slot)
+    fb_w32(sd + 80, ids)
+    fb_w32(sd + 84, loc)
+    expected = ids * fb_r32(sd + 64) + fb_r32(sd + 68) * 16 + fb_r32(sd + 76)
+    when wc_exec_slot(slot, ids) != expected {
+        wc_zero_slot(slot)
+        -> 0 - 1
     }
-    -> 0
+    -> slot
 }
 
 # ── P4 Boot Self-Test (deterministic, idempotent) ─────────────────────

@@ -1,3 +1,4 @@
+use bare/layout
 # e1000, Ethernet, ARP, IPv4, ICMP, DHCP, UDP, TCP, DNS. Written in Wave.
 # Inbound waits answer ARP before TCP.
 
@@ -1318,19 +1319,19 @@ fn na_ensure {
 }
 
 fn na_epoch {
-    -> peek64(0x2F03000 + 16 - 0x600000)
+    -> peek64(0x2F03000 + 16 - abi_data())
 }
 
 fn na_mod_health {
     rb = 0x2F54800
-    cnt = peek32(rb + 8 - 0x600000)
+    cnt = peek32(rb + 8 - abi_data())
     when cnt <= 0 || cnt > 30 { -> 1000 }
     i = 0
     loop {
         when i >= cnt { break }
         da = rb + 128 + i * 128
-        when peek32(da - 0x600000) == 1 {
-            -> peek32(da + 16 - 0x600000)
+        when peek32(da - abi_data()) == 1 {
+            -> peek32(da + 16 - abi_data())
         }
         i = i + 1
     }
@@ -1339,22 +1340,22 @@ fn na_mod_health {
 
 fn na_report delta err lat {
     rb = 0x2F54800
-    cnt = peek32(rb + 8 - 0x600000)
+    cnt = peek32(rb + 8 - abi_data())
     when cnt <= 0 || cnt > 30 { -> 0 }
     i = 0
     loop {
         when i >= cnt { break }
         da = rb + 128 + i * 128
-        when peek32(da - 0x600000) == 1 {
+        when peek32(da - abi_data()) == 1 {
             when delta > 0 {
-                poke64(da + 40 - 0x600000, peek64(da + 40 - 0x600000) + delta)
-                poke64(da + 56 - 0x600000, 0)
+                poke64(da + 40 - abi_data(), peek64(da + 40 - abi_data()) + delta)
+                poke64(da + 56 - abi_data(), 0)
             }
-            when lat >= 0 { poke32(da + 80 - 0x600000, lat) }
+            when lat >= 0 { poke32(da + 80 - abi_data(), lat) }
             when err != 0 {
-                poke32(da + 20 - 0x600000, err)
-                h = peek32(da + 16 - 0x600000)
-                when h > 400 { poke32(da + 16 - 0x600000, h - 400) } otherwise { poke32(da + 16 - 0x600000, 100) }
+                poke32(da + 20 - abi_data(), err)
+                h = peek32(da + 16 - abi_data())
+                when h > 400 { poke32(da + 16 - abi_data(), h - 400) } otherwise { poke32(da + 16 - abi_data(), 100) }
             }
             -> 1
         }

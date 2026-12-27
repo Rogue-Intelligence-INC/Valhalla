@@ -1,0 +1,127 @@
+# Shared Fate-2 service contract. Hardware authority stays in existing backends.
+# id identifies a service; kind classifies it; the dispatcher's op number is
+# private to that service. These three namespaces must never be conflated.
+use val/fate_registry
+use val/rights
+
+fn mc_declare id kind caps budget topic perm verbs {
+    idx = fr_find(id)
+    when idx >= 0 {
+        da = fr_desc(idx)
+        ? fb_r32(da + 4) != kind || fb_r32(da + 8) != caps -> 0 - 1
+        ? fb_r32(da + 92) != topic || fb_r32(da + 96) != perm -> 0 - 1
+        -> idx
+    }
+    idx = fr_declare(id, kind, caps, budget, 1000)
+    ? idx < 0 -> 0 - 1
+    ? fr_set_caps(id, topic, perm, verbs) == 0 -> 0 - 1
+    -> idx
+}
+
+fn mc_allow right {
+    ? right == 0 -> 1
+    -> rights_can(right)
+}
+
+fn mc_cstrlen ptr cap {
+    i = 0
+    loop {
+        ? i >= cap -> i
+        ? peek(ptr + i) == 0 -> i
+        i = i + 1
+    }
+}
+
+# Reuse only the bounded extent from this invocation. No content is cached.
+fn mc_extent obs ptr cap {
+    n = peek64(obs + 216)
+    when n > 0 && peek64(obs + 224) == ptr {
+        ? n - 1 > cap -> cap
+        -> n - 1
+    }
+    -> mc_cstrlen(ptr, cap)
+}
+
+# A grant controls how many bytes may use word moves. The caller supplies
+# the established bounds. No over-read, no dropped tail, no repeated effects.
+fn mc_copy obs dst src n {
+    i = 0
+    allowance = peek64(obs + 232)
+    when allowance > n { allowance = n }
+    when allowance >= 8 && (dst >= src + n || src >= dst + n) {
+        wb = wc_base()
+        slot = fb_r32(wb + 8)
+        current = 0
+        when slot <= 1 && peek64(obs + 240) == fb_r64(wb + 16) && fb_r32(wb + 120) == 0 {
+            current = fb_r64(vg_incumbent() + 40) == fb_r64(wc_slot_desc(slot) + 48)
+        }
+        when current {
+            loop {
+                when i + 8 > allowance { break }
+                poke64(dst + i, peek64(src + i))
+                i = i + 8
+            }
+            saved = i - i / 8
+            poke64(obs + 184, peek64(obs + 184) + saved)
+            debt = peek32(obs + 176)
+            when debt > 0 {
+                when saved >= debt { poke32(obs + 176, 0) }
+                otherwise { poke32(obs + 176, debt - saved) }
+            }
+        }
+    }
+    loop {
+        when i >= n { break }
+        poke(dst + i, peek(src + i))
+        i = i + 1
+    }
+    -> n
+}
+
+fn mc_text dst cap text {
+    ? cap <= 0 -> 0 - 1
+    count = len(text)
+    when count >= cap { count = cap - 1 }
+    i = 0
+    loop {
+        when i >= count { break }
+        poke(dst + i, text[i])
+        i = i + 1
+    }
+    poke(dst + i, 0)
+    -> i
+}
+
+fn mc_number dst cap value {
+    ? cap < 2 -> 0 - 1
+    neg = 0
+    when value < 0 {
+        neg = 1
+        value = 0 - value
+    }
+    ptr = dst
+    n = 0
+    loop {
+        ? n >= cap - 1 -> 0 - 1
+        poke(ptr + n, 48 + value % 10)
+        n = n + 1
+        value = value / 10
+        when value == 0 { break }
+    }
+    when neg {
+        ? n >= cap - 1 -> 0 - 1
+        poke(ptr + n, 45)
+        n = n + 1
+    }
+    i = 0
+    loop {
+        when i >= n / 2 { break }
+        a = peek(ptr + i)
+        b = peek(ptr + n - i - 1)
+        poke(ptr + i, b)
+        poke(ptr + n - i - 1, a)
+        i = i + 1
+    }
+    poke(ptr + n, 0)
+    -> n
+}

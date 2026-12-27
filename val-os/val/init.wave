@@ -6,6 +6,8 @@ use val/shell
 use val/sess
 
 fn val_logout {
+    clip_clear()
+    ime_clear()
     val_sess_save()
     when platform.probe() == 3 { syscall.hw(43, 0, 0) }
     -> 0
