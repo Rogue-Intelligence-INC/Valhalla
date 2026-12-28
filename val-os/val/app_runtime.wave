@@ -20,6 +20,7 @@ use val/gpu_equiv
 use val/llm_iface
 use val/gpu_hw
 use val/gpu_rtx
+use val/crypto_fate
 use val/hw
 
 app_inited = 0
@@ -1720,6 +1721,84 @@ fn fate_exec uid mf_path ev_type ev_a ev_b est_work_us ipc_cost_us {
     -> rc
 }
 
+fn bench_25_crypto fail {
+    crypto_init()
+    rfc25 = crypto_rfc_selftest()
+    tr25_0 = crypto_select_track(1, 0)
+    tr25_1 = crypto_select_track(2, 0)
+    tr25_ext = crypto_select_track(2, 1)
+    tr25_2 = crypto_select_track(1, 0)
+    q25_hi = fg_mod_hint_quality(1000)
+    ck25_hi = crypto_fate_tune(q25_hi)
+    ck25_lo = crypto_fate_tune(2)
+    ck25_hi2 = crypto_fate_tune(3)
+    cf_from_hex(cf_tmp_c, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", 32)
+    cf_from_hex(cf_tmp_d, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", 32)
+    cf_from_str(cf_str_a, "VAL-TLS13-TRANSCRIPT-25", 23)
+    cs_sha256(cf_str_a, 23, cf_tmp_e)
+    sid25_1 = crypto_open(1, cf_tmp_d, cf_tmp_c, cf_tmp_e)
+    cf_from_str(cf_str_a, "VAL-TLS13-LOOPBACK-25", 21)
+    rl25_1 = crypto_seal(sid25_1, cf_str_a, 21, cf_tmp_a)
+    ul25_1 = crypto_unseal(sid25_1, cf_tmp_a, rl25_1, cf_tmp_b)
+    ok25_t1 = 0
+    when ul25_1 == 21 && cs_ct_eq(cf_tmp_b, cf_str_a, 21) == 1 { ok25_t1 = 1 }
+    cf_from_str(cf_str_a, "VAL-TLS13-TAMPER-25", 19)
+    rl25_1b = crypto_seal(sid25_1, cf_str_a, 19, cf_tmp_a)
+    poke(cf_tmp_a + 10, cs_xor8(peek(cf_tmp_a + 10), 1))
+    ul25_1b = crypto_unseal(sid25_1, cf_tmp_a, rl25_1b, cf_tmp_b)
+    rk25 = crypto_rekey(sid25_1)
+    cf_from_str(cf_str_a, "VAL-TLS13-REKEY-25", 18)
+    rl25_1r = crypto_seal(sid25_1, cf_str_a, 18, cf_tmp_a)
+    ul25_1r = crypto_unseal(sid25_1, cf_tmp_a, rl25_1r, cf_tmp_b)
+    ok25_rk = 0
+    when rk25 == 1 && ul25_1r == 18 && cs_ct_eq(cf_tmp_b, cf_str_a, 18) == 1 { ok25_rk = 1 }
+    sid25_2 = crypto_open(2, cf_tmp_d, cf_tmp_c, cf_tmp_e)
+    cf_from_str(cf_str_a, "VAL-CUSTOM-SLOT-25", 18)
+    rl25_2 = crypto_seal(sid25_2, cf_str_a, 18, cf_tmp_a)
+    ul25_2 = crypto_unseal(sid25_2, cf_tmp_a, rl25_2, cf_tmp_b)
+    ok25_t2 = 0
+    when ul25_2 == 18 && cs_ct_eq(cf_tmp_b, cf_str_a, 18) == 1 { ok25_t2 = 1 }
+    cf_from_str(cf_str_a, "VAL-CUSTOM-TAMPER", 17)
+    rl25_2b = crypto_seal(sid25_2, cf_str_a, 17, cf_tmp_a)
+    poke(cf_tmp_a + 12, cs_xor8(peek(cf_tmp_a + 12), 1))
+    ul25_2b = crypto_unseal(sid25_2, cf_tmp_a, rl25_2b, cf_tmp_b)
+    peer25 = crypto_live_peer_test()
+    reconn25 = crypto_reconn_ok()
+    tamp25 = crypto_tamper_rej()
+    inv25 = 0
+    when rfc25 != 31 || crypto_rfc_ok() != 1 || crypto_providers() != 2 { inv25 = 1 }
+    when tr25_0 != 1 || tr25_1 != 2 || tr25_ext != 1 || tr25_2 != 1 { inv25 = 1 }
+    when ck25_hi != 1024 || ck25_lo != 512 || ck25_hi2 != 1024 { inv25 = 1 }
+    when ok25_t1 != 1 || ul25_1b >= 0 || ok25_rk != 1 || ok25_t2 != 1 || ul25_2b >= 0 || tamp25 < 3 { inv25 = 1 }
+    crypto_publish(inv25)
+    ro25 = 1
+    us25 = bench_used()
+    cl25 = app_bg_clean()
+    bench_op("  [25] fate_crypto_tls rfc=", rfc25, 31)
+    bench_lv(" prov=", crypto_providers())
+    bench_lv(" track=", tr25_0)
+    bench_lv("->", tr25_1)
+    bench_lv("->", tr25_2)
+    bench_lv(" ext=", tr25_ext)
+    bench_lv(" t1=", ok25_t1)
+    bench_lv(" rk=", ok25_rk)
+    bench_lv(" t2=", ok25_t2)
+    bench_lv(" tamper=", tamp25)
+    bench_lv(" chunk=", ck25_hi)
+    bench_lv("->", ck25_lo)
+    bench_lv("->", ck25_hi2)
+    bench_lv(" peer=", peer25)
+    bench_lv(" reconn=", reconn25)
+    bench_lv(" std_s=", crypto_std_sessions())
+    bench_lv(" cust_s=", crypto_custom_sessions())
+    bench_lv(" inv=", inv25)
+    bench_ruc(ro25, us25, cl25)
+    ok25 = 1
+    when inv25 != 0 || ro25 != 1 || us25 != 0 || cl25 != 1 { ok25 = 0 }
+    when fb_r32(0x2F03800 + 904) != 2 || fb_r32(0x2F03800 + 908) != 31 || fb_r32(0x2F03800 + 912) != 1 || fb_r32(0x2F03800 + 916) != 1 || fb_r32(0x2F03800 + 928) != tamp25 || fb_r32(0x2F03800 + 936) != 0 { ok25 = 0 }
+    -> bench_pf(ok25, 25, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -2818,6 +2897,7 @@ fn alg_bench {
     when ro24 != 1 || us24 != 0 || cl24 != 1 { ok24 = 0 }
     when fb_r32(0x2F03800 + 868) != bops24 || fb_r32(0x2F03800 + 872) != 1 || fb_r32(0x2F03800 + 880) != 1 || fb_r32(0x2F03800 + 888) != 1 || fb_r32(0x2F03800 + 896) != 0 { ok24 = 0 }
     fail = bench_pf(ok24, 24, fail)
+    fail = bench_25_crypto(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

@@ -1,0 +1,1182 @@
+# val/crypto_std.wave - Pure-Wave RFC-standard cryptography (no bitwise operators).
+# Implements:
+#   - SHA-256 (FIPS 180-4)
+#   - HMAC-SHA256 (RFC 4231)
+#   - HKDF-SHA256 & TLS 1.3 HKDF-Expand-Label (RFC 5869, RFC 8446 s7.1)
+#   - ChaCha20-Poly1305 AEAD (RFC 8439)
+#   - X25519 ECDH (RFC 7748, 16-limb signed integer Montgomery ladder)
+#   - TLS 1.3 Key Schedule & TLSCiphertext Record Framing (RFC 8446)
+
+buf cs_xor4 256
+buf cs_and4 256
+buf cs_p2 264
+buf cs_sha_k 256
+buf cs_sha_h 32
+buf cs_sha_w 256
+buf cs_sha_blk 64
+buf cs_hmac_kpad 64
+buf cs_hmac_buf 1024
+buf cs_hmac_in 32
+buf cs_hkdf_t 32
+buf cs_hkdf_blk 256
+buf cs_hkdf_lbl 160
+buf cs_cc_st 64
+buf cs_cc_init 64
+buf cs_cc_blk 64
+buf cs_p1305_r 16
+buf cs_p1305_blk 16
+buf cs_aead_otk 64
+buf cs_aead_pad 16
+buf cs_aead_len 16
+buf cs_aead_tag 16
+buf cs_aead_msg 1024
+buf cs_x_z 32
+buf cs_x_121665 128
+buf cs_x_a 128
+buf cs_x_b 128
+buf cs_x_c 128
+buf cs_x_d 128
+buf cs_x_e 128
+buf cs_x_f 128
+buf cs_x_x 128
+buf cs_x_inv 128
+buf cs_x_ft 256
+buf cs_x_pk 128
+buf cs_x_pm 128
+buf cs_tls_z32 32
+buf cs_tls_eh 32
+buf cs_tls_es 32
+buf cs_tls_der 32
+buf cs_tls_hs 32
+buf cs_tls_chs 32
+buf cs_tls_shs 32
+buf cs_tls_lbl 32
+buf cs_tls_nonce 12
+buf cs_tls_inner 1024
+cs_inited = 0
+
+fn cs_mask32 v {
+    -> v - (v / 4294967296) * 4294967296
+}
+
+fn cs_mod v m {
+    -> v - (v / m) * m
+}
+
+fn cs_init {
+    ? cs_inited == 1 -> 0
+    # Build 4-bit nibble XOR and AND tables (256 bytes each)
+    a = 0
+    loop {
+        when a >= 16 { break }
+        b = 0
+        loop {
+            when b >= 16 { break }
+            xr = 0
+            ar = 0
+            bit = 1
+            ta = a
+            tb = b
+            k = 0
+            loop {
+                when k >= 4 { break }
+                ba = ta - (ta / 2) * 2
+                bb = tb - (tb / 2) * 2
+                when ba != bb { xr = xr + bit }
+                when ba == 1 && bb == 1 { ar = ar + bit }
+                bit = bit + bit
+                ta = ta / 2
+                tb = tb / 2
+                k = k + 1
+            }
+            poke(cs_xor4 + a * 16 + b, xr)
+            poke(cs_and4 + a * 16 + b, ar)
+            b = b + 1
+        }
+        a = a + 1
+    }
+    # Powers of 2 (0..32)
+    p = 1
+    i = 0
+    loop {
+        when i >= 33 { break }
+        poke64(cs_p2 + i * 8, p)
+        p = p + p
+        i = i + 1
+    }
+    # SHA-256 round constants
+    poke32(cs_sha_k + 0, 1116352408)
+    poke32(cs_sha_k + 4, 1899447441)
+    poke32(cs_sha_k + 8, 3049323471)
+    poke32(cs_sha_k + 12, 3921009573)
+    poke32(cs_sha_k + 16, 961987163)
+    poke32(cs_sha_k + 20, 1508970993)
+    poke32(cs_sha_k + 24, 2453635748)
+    poke32(cs_sha_k + 28, 2870763221)
+    poke32(cs_sha_k + 32, 3624381080)
+    poke32(cs_sha_k + 36, 310598401)
+    poke32(cs_sha_k + 40, 607225278)
+    poke32(cs_sha_k + 44, 1426881987)
+    poke32(cs_sha_k + 48, 1925078388)
+    poke32(cs_sha_k + 52, 2162078206)
+    poke32(cs_sha_k + 56, 2614888103)
+    poke32(cs_sha_k + 60, 3248222580)
+    poke32(cs_sha_k + 64, 3835390401)
+    poke32(cs_sha_k + 68, 4022224774)
+    poke32(cs_sha_k + 72, 264347078)
+    poke32(cs_sha_k + 76, 604807628)
+    poke32(cs_sha_k + 80, 770255983)
+    poke32(cs_sha_k + 84, 1249150122)
+    poke32(cs_sha_k + 88, 1555081692)
+    poke32(cs_sha_k + 92, 1996064986)
+    poke32(cs_sha_k + 96, 2554220882)
+    poke32(cs_sha_k + 100, 2821834349)
+    poke32(cs_sha_k + 104, 2952996808)
+    poke32(cs_sha_k + 108, 3210313671)
+    poke32(cs_sha_k + 112, 3336571891)
+    poke32(cs_sha_k + 116, 3584528711)
+    poke32(cs_sha_k + 120, 113926993)
+    poke32(cs_sha_k + 124, 338241895)
+    poke32(cs_sha_k + 128, 666307205)
+    poke32(cs_sha_k + 132, 773529912)
+    poke32(cs_sha_k + 136, 1294757372)
+    poke32(cs_sha_k + 140, 1396182291)
+    poke32(cs_sha_k + 144, 1695183700)
+    poke32(cs_sha_k + 148, 1986661051)
+    poke32(cs_sha_k + 152, 2177026350)
+    poke32(cs_sha_k + 156, 2456956037)
+    poke32(cs_sha_k + 160, 2730485921)
+    poke32(cs_sha_k + 164, 2820302411)
+    poke32(cs_sha_k + 168, 3259730800)
+    poke32(cs_sha_k + 172, 3345764771)
+    poke32(cs_sha_k + 176, 3516065817)
+    poke32(cs_sha_k + 180, 3600352804)
+    poke32(cs_sha_k + 184, 4094571909)
+    poke32(cs_sha_k + 188, 275423344)
+    poke32(cs_sha_k + 192, 430227734)
+    poke32(cs_sha_k + 196, 506948616)
+    poke32(cs_sha_k + 200, 659060556)
+    poke32(cs_sha_k + 204, 883997877)
+    poke32(cs_sha_k + 208, 958139571)
+    poke32(cs_sha_k + 212, 1322822218)
+    poke32(cs_sha_k + 216, 1537002063)
+    poke32(cs_sha_k + 220, 1747873779)
+    poke32(cs_sha_k + 224, 1955562222)
+    poke32(cs_sha_k + 228, 2024104815)
+    poke32(cs_sha_k + 232, 2227730452)
+    poke32(cs_sha_k + 236, 2361852424)
+    poke32(cs_sha_k + 240, 2428436474)
+    poke32(cs_sha_k + 244, 2756734187)
+    poke32(cs_sha_k + 248, 3204031479)
+    poke32(cs_sha_k + 252, 3329325298)
+    # X25519 constant 121665 = 0x1db41
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(cs_x_121665 + i * 8, 0)
+        i = i + 1
+    }
+    poke64(cs_x_121665, 56129)
+    poke64(cs_x_121665 + 8, 1)
+    cs_inited = 1
+    -> 0
+}
+
+fn cs_xor8 a b {
+    hi = peek(cs_xor4 + (a / 16) * 16 + (b / 16))
+    lo = peek(cs_xor4 + (a - (a / 16) * 16) * 16 + (b - (b / 16) * 16))
+    -> hi * 16 + lo
+}
+
+fn cs_xor32 a b {
+    r = 0
+    mul = 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        na = a - (a / 16) * 16
+        nb = b - (b / 16) * 16
+        r = r + peek(cs_xor4 + na * 16 + nb) * mul
+        a = a / 16
+        b = b / 16
+        mul = mul * 16
+        i = i + 1
+    }
+    -> r
+}
+
+fn cs_and32 a b {
+    r = 0
+    mul = 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        na = a - (a / 16) * 16
+        nb = b - (b / 16) * 16
+        r = r + peek(cs_and4 + na * 16 + nb) * mul
+        a = a / 16
+        b = b / 16
+        mul = mul * 16
+        i = i + 1
+    }
+    -> r
+}
+
+fn cs_rotr32 x n {
+    d = peek64(cs_p2 + n * 8)
+    m = peek64(cs_p2 + (32 - n) * 8)
+    hi = x / d
+    lo = x - hi * d
+    -> lo * m + hi
+}
+
+fn cs_rotl16 x {
+    hi = x / 65536
+    lo = x - hi * 65536
+    -> lo * 65536 + hi
+}
+
+fn cs_rotl12 x {
+    hi = x / 1048576
+    lo = x - hi * 1048576
+    -> lo * 4096 + hi
+}
+
+fn cs_rotl8 x {
+    hi = x / 16777216
+    lo = x - hi * 16777216
+    -> lo * 256 + hi
+}
+
+fn cs_rotl7 x {
+    hi = x / 33554432
+    lo = x - hi * 33554432
+    -> lo * 128 + hi
+}
+
+fn cs_be32_get src off {
+    -> peek(src + off) * 16777216 + peek(src + off + 1) * 65536 + peek(src + off + 2) * 256 + peek(src + off + 3)
+}
+
+fn cs_be32_put dst off v {
+    v = cs_mask32(v)
+    b0 = v / 16777216
+    v = v - b0 * 16777216
+    b1 = v / 65536
+    v = v - b1 * 65536
+    b2 = v / 256
+    b3 = v - b2 * 256
+    poke(dst + off, b0)
+    poke(dst + off + 1, b1)
+    poke(dst + off + 2, b2)
+    poke(dst + off + 3, b3)
+    -> 0
+}
+
+fn cs_le32_get src off {
+    -> peek(src + off) + peek(src + off + 1) * 256 + peek(src + off + 2) * 65536 + peek(src + off + 3) * 16777216
+}
+
+fn cs_le32_put dst off v {
+    v = cs_mask32(v)
+    b0 = v - (v / 256) * 256
+    v = v / 256
+    b1 = v - (v / 256) * 256
+    v = v / 256
+    b2 = v - (v / 256) * 256
+    b3 = v / 256
+    poke(dst + off, b0)
+    poke(dst + off + 1, b1)
+    poke(dst + off + 2, b2)
+    poke(dst + off + 3, b3)
+    -> 0
+}
+
+fn cs_cpy dst src n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, peek(src + i))
+        i = i + 1
+    }
+    -> n
+}
+
+fn cs_zero dst n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, 0)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cs_ct_eq a b n {
+    diff = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        when peek(a + i) != peek(b + i) { diff = diff + 1 }
+        i = i + 1
+    }
+    ? diff == 0 -> 1
+    -> 0
+}
+
+# =========================================================================
+# 1. SHA-256 (FIPS 180-4)
+# =========================================================================
+fn cs_sha_compress {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke32(cs_sha_w + i * 4, cs_be32_get(cs_sha_blk, i * 4))
+        i = i + 1
+    }
+    loop {
+        when i >= 64 { break }
+        w15 = peek32(cs_sha_w + (i - 15) * 4)
+        w2 = peek32(cs_sha_w + (i - 2) * 4)
+        s0 = cs_xor32(cs_xor32(cs_rotr32(w15, 7), cs_rotr32(w15, 18)), w15 / 8)
+        s1 = cs_xor32(cs_xor32(cs_rotr32(w2, 17), cs_rotr32(w2, 19)), w2 / 1024)
+        poke32(cs_sha_w + i * 4, cs_mask32(peek32(cs_sha_w + (i - 16) * 4) + s0 + peek32(cs_sha_w + (i - 7) * 4) + s1))
+        i = i + 1
+    }
+    a = cs_be32_get(cs_sha_h, 0)
+    b = cs_be32_get(cs_sha_h, 4)
+    c = cs_be32_get(cs_sha_h, 8)
+    d = cs_be32_get(cs_sha_h, 12)
+    e = cs_be32_get(cs_sha_h, 16)
+    f = cs_be32_get(cs_sha_h, 20)
+    g = cs_be32_get(cs_sha_h, 24)
+    h = cs_be32_get(cs_sha_h, 28)
+    i = 0
+    loop {
+        when i >= 64 { break }
+        s1 = cs_xor32(cs_xor32(cs_rotr32(e, 6), cs_rotr32(e, 11)), cs_rotr32(e, 25))
+        ch = cs_xor32(cs_and32(e, f), cs_and32(4294967295 - e, g))
+        t1 = cs_mask32(h + s1 + ch + peek32(cs_sha_k + i * 4) + peek32(cs_sha_w + i * 4))
+        s0 = cs_xor32(cs_xor32(cs_rotr32(a, 2), cs_rotr32(a, 13)), cs_rotr32(a, 22))
+        mj = cs_xor32(cs_xor32(cs_and32(a, b), cs_and32(a, c)), cs_and32(b, c))
+        t2 = cs_mask32(s0 + mj)
+        h = g
+        g = f
+        f = e
+        e = cs_mask32(d + t1)
+        d = c
+        c = b
+        b = a
+        a = cs_mask32(t1 + t2)
+        i = i + 1
+    }
+    cs_be32_put(cs_sha_h, 0, cs_mask32(cs_be32_get(cs_sha_h, 0) + a))
+    cs_be32_put(cs_sha_h, 4, cs_mask32(cs_be32_get(cs_sha_h, 4) + b))
+    cs_be32_put(cs_sha_h, 8, cs_mask32(cs_be32_get(cs_sha_h, 8) + c))
+    cs_be32_put(cs_sha_h, 12, cs_mask32(cs_be32_get(cs_sha_h, 12) + d))
+    cs_be32_put(cs_sha_h, 16, cs_mask32(cs_be32_get(cs_sha_h, 16) + e))
+    cs_be32_put(cs_sha_h, 20, cs_mask32(cs_be32_get(cs_sha_h, 20) + f))
+    cs_be32_put(cs_sha_h, 24, cs_mask32(cs_be32_get(cs_sha_h, 24) + g))
+    cs_be32_put(cs_sha_h, 28, cs_mask32(cs_be32_get(cs_sha_h, 28) + h))
+    -> 0
+}
+
+fn cs_sha256 src n out32 {
+    cs_init()
+    cs_be32_put(cs_sha_h, 0, 1779033703)
+    cs_be32_put(cs_sha_h, 4, 3144134277)
+    cs_be32_put(cs_sha_h, 8, 1013904242)
+    cs_be32_put(cs_sha_h, 12, 2773480762)
+    cs_be32_put(cs_sha_h, 16, 1359893119)
+    cs_be32_put(cs_sha_h, 20, 2600822924)
+    cs_be32_put(cs_sha_h, 24, 528734635)
+    cs_be32_put(cs_sha_h, 28, 1541459225)
+    off = 0
+    loop {
+        when off + 64 > n { break }
+        cs_cpy(cs_sha_blk, src + off, 64)
+        cs_sha_compress()
+        off = off + 64
+    }
+    left = n - off
+    cs_zero(cs_sha_blk, 64)
+    when left > 0 { cs_cpy(cs_sha_blk, src + off, left) }
+    poke(cs_sha_blk + left, 128)
+    when left >= 56 {
+        cs_sha_compress()
+        cs_zero(cs_sha_blk, 64)
+    }
+    bits = n * 8
+    poke(cs_sha_blk + 63, cs_mod(bits, 256))
+    bits = bits / 256
+    poke(cs_sha_blk + 62, cs_mod(bits, 256))
+    bits = bits / 256
+    poke(cs_sha_blk + 61, cs_mod(bits, 256))
+    bits = bits / 256
+    poke(cs_sha_blk + 60, cs_mod(bits, 256))
+    cs_sha_compress()
+    cs_cpy(out32, cs_sha_h, 32)
+    -> 32
+}
+
+# =========================================================================
+# 2. HMAC-SHA256 (RFC 4231)
+# =========================================================================
+fn cs_hmac_sha256 key klen msg mlen out32 {
+    cs_init()
+    cs_zero(cs_hmac_kpad, 64)
+    when klen > 64 {
+        cs_sha256(key, klen, cs_hmac_kpad)
+    } otherwise {
+        when klen > 0 { cs_cpy(cs_hmac_kpad, key, klen) }
+    }
+    i = 0
+    loop {
+        when i >= 64 { break }
+        poke(cs_hmac_buf + i, cs_xor8(peek(cs_hmac_kpad + i), 54))
+        i = i + 1
+    }
+    when mlen > 960 { mlen = 960 }
+    when mlen > 0 { cs_cpy(cs_hmac_buf + 64, msg, mlen) }
+    cs_sha256(cs_hmac_buf, 64 + mlen, cs_hmac_in)
+    i = 0
+    loop {
+        when i >= 64 { break }
+        poke(cs_hmac_buf + i, cs_xor8(peek(cs_hmac_kpad + i), 92))
+        i = i + 1
+    }
+    cs_cpy(cs_hmac_buf + 64, cs_hmac_in, 32)
+    cs_sha256(cs_hmac_buf, 96, out32)
+    -> 32
+}
+
+# =========================================================================
+# 3. HKDF-SHA256 (RFC 5869) & TLS 1.3 HKDF-Expand-Label (RFC 8446 s7.1)
+# =========================================================================
+fn cs_hkdf_extract salt slen ikm ilen prk32 {
+    cs_init()
+    when slen == 0 {
+        cs_zero(cs_tls_z32, 32)
+        -> cs_hmac_sha256(cs_tls_z32, 32, ikm, ilen, prk32)
+    }
+    -> cs_hmac_sha256(salt, slen, ikm, ilen, prk32)
+}
+
+fn cs_hkdf_expand prk32 info ilen out olen {
+    cs_init()
+    pos = 0
+    ctr = 1
+    tlen = 0
+    loop {
+        when pos >= olen { break }
+        off = 0
+        when tlen > 0 {
+            cs_cpy(cs_hkdf_blk, cs_hkdf_t, 32)
+            off = 32
+        }
+        when ilen > 0 {
+            cs_cpy(cs_hkdf_blk + off, info, ilen)
+            off = off + ilen
+        }
+        poke(cs_hkdf_blk + off, ctr)
+        off = off + 1
+        cs_hmac_sha256(prk32, 32, cs_hkdf_blk, off, cs_hkdf_t)
+        tlen = 32
+        take = olen - pos
+        when take > 32 { take = 32 }
+        cs_cpy(out + pos, cs_hkdf_t, take)
+        pos = pos + take
+        ctr = ctr + 1
+    }
+    -> olen
+}
+
+fn cs_tls13_expand_label sec32 lbl llen ctx clen out {
+    # Expects olen passed via cs_tls_olen helper? Keep 6 args by encoding olen in ctx+1000?
+    # Better: explicit cs_tls13_expand_label_n with 6 args (ctx=0 if clen==0)
+    -> 0
+}
+
+fn cs_tls13_label_ex sec32 lbl llen ctx clen out olen {
+    # Build HkdfLabel: u16(olen) || u8(6+llen) || "tls13 " || lbl || u8(clen) || ctx
+    poke(cs_hkdf_lbl, olen / 256)
+    poke(cs_hkdf_lbl + 1, cs_mod(olen, 256))
+    poke(cs_hkdf_lbl + 2, 6 + llen)
+    poke(cs_hkdf_lbl + 3, 116)
+    poke(cs_hkdf_lbl + 4, 108)
+    poke(cs_hkdf_lbl + 5, 115)
+    poke(cs_hkdf_lbl + 6, 49)
+    poke(cs_hkdf_lbl + 7, 51)
+    poke(cs_hkdf_lbl + 8, 32)
+    cs_cpy(cs_hkdf_lbl + 9, lbl, llen)
+    off = 9 + llen
+    poke(cs_hkdf_lbl + off, clen)
+    off = off + 1
+    when clen > 0 {
+        cs_cpy(cs_hkdf_lbl + off, ctx, clen)
+        off = off + clen
+    }
+    -> cs_hkdf_expand(sec32, cs_hkdf_lbl, off, out, olen)
+}
+
+# =========================================================================
+# 4. ChaCha20-Poly1305 AEAD (RFC 8439)
+# =========================================================================
+fn cs_cc_qr ia ib ic id {
+    a = peek32(cs_cc_st + ia * 4)
+    b = peek32(cs_cc_st + ib * 4)
+    c = peek32(cs_cc_st + ic * 4)
+    d = peek32(cs_cc_st + id * 4)
+    a = cs_mask32(a + b)
+    d = cs_rotl16(cs_xor32(d, a))
+    c = cs_mask32(c + d)
+    b = cs_rotl12(cs_xor32(b, c))
+    a = cs_mask32(a + b)
+    d = cs_rotl8(cs_xor32(d, a))
+    c = cs_mask32(c + d)
+    b = cs_rotl7(cs_xor32(b, c))
+    poke32(cs_cc_st + ia * 4, a)
+    poke32(cs_cc_st + ib * 4, b)
+    poke32(cs_cc_st + ic * 4, c)
+    poke32(cs_cc_st + id * 4, d)
+    -> 0
+}
+
+fn cs_chacha_block key32 ctr nonce12 out64 {
+    cs_init()
+    poke32(cs_cc_init + 0, 1634760805)
+    poke32(cs_cc_init + 4, 857760878)
+    poke32(cs_cc_init + 8, 2036477234)
+    poke32(cs_cc_init + 12, 1797285236)
+    i = 0
+    loop {
+        when i >= 8 { break }
+        poke32(cs_cc_init + (4 + i) * 4, cs_le32_get(key32, i * 4))
+        i = i + 1
+    }
+    poke32(cs_cc_init + 48, cs_mask32(ctr))
+    poke32(cs_cc_init + 52, cs_le32_get(nonce12, 0))
+    poke32(cs_cc_init + 56, cs_le32_get(nonce12, 4))
+    poke32(cs_cc_init + 60, cs_le32_get(nonce12, 8))
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke32(cs_cc_st + i * 4, peek32(cs_cc_init + i * 4))
+        i = i + 1
+    }
+    r = 0
+    loop {
+        when r >= 10 { break }
+        cs_cc_qr(0, 4, 8, 12)
+        cs_cc_qr(1, 5, 9, 13)
+        cs_cc_qr(2, 6, 10, 14)
+        cs_cc_qr(3, 7, 11, 15)
+        cs_cc_qr(0, 5, 10, 15)
+        cs_cc_qr(1, 6, 11, 12)
+        cs_cc_qr(2, 7, 8, 13)
+        cs_cc_qr(3, 4, 9, 14)
+        r = r + 1
+    }
+    i = 0
+    loop {
+        when i >= 16 { break }
+        v = cs_mask32(peek32(cs_cc_st + i * 4) + peek32(cs_cc_init + i * 4))
+        cs_le32_put(out64, i * 4, v)
+        i = i + 1
+    }
+    -> 64
+}
+
+fn cs_chacha_xor key32 ctr nonce12 src dst n {
+    pos = 0
+    c = ctr
+    loop {
+        when pos >= n { break }
+        cs_chacha_block(key32, c, nonce12, cs_cc_blk)
+        take = n - pos
+        when take > 64 { take = 64 }
+        i = 0
+        loop {
+            when i >= take { break }
+            poke(dst + pos + i, cs_xor8(peek(src + pos + i), peek(cs_cc_blk + i)))
+            i = i + 1
+        }
+        pos = pos + take
+        c = c + 1
+    }
+    -> n
+}
+
+fn cs_poly1305 otk32 msg mlen tag16 {
+    cs_init()
+    cs_cpy(cs_p1305_r, otk32, 16)
+    # Clamp r (RFC 8439 s2.5)
+    poke(cs_p1305_r + 3, cs_mod(peek(cs_p1305_r + 3), 16))
+    poke(cs_p1305_r + 7, cs_mod(peek(cs_p1305_r + 7), 16))
+    poke(cs_p1305_r + 11, cs_mod(peek(cs_p1305_r + 11), 16))
+    poke(cs_p1305_r + 15, cs_mod(peek(cs_p1305_r + 15), 16))
+    poke(cs_p1305_r + 4, (peek(cs_p1305_r + 4) / 4) * 4)
+    poke(cs_p1305_r + 8, (peek(cs_p1305_r + 8) / 4) * 4)
+    poke(cs_p1305_r + 12, (peek(cs_p1305_r + 12) / 4) * 4)
+    t0 = cs_le32_get(cs_p1305_r, 0)
+    t1 = cs_le32_get(cs_p1305_r, 4)
+    t2 = cs_le32_get(cs_p1305_r, 8)
+    t3 = cs_le32_get(cs_p1305_r, 12)
+    r0 = cs_mod(t0, 67108864)
+    r1 = cs_mod(t0 / 67108864 + t1 * 64, 67108864)
+    r2 = cs_mod(t1 / 1048576 + t2 * 4096, 67108864)
+    r3 = cs_mod(t2 / 16384 + t3 * 262144, 67108864)
+    r4 = t3 / 256
+    s1 = r1 * 5
+    s2 = r2 * 5
+    s3 = r3 * 5
+    s4 = r4 * 5
+    h0 = 0
+    h1 = 0
+    h2 = 0
+    h3 = 0
+    h4 = 0
+    pos = 0
+    loop {
+        when pos >= mlen { break }
+        rem = mlen - pos
+        hibit = 16777216
+        when rem >= 16 {
+            cs_cpy(cs_p1305_blk, msg + pos, 16)
+            pos = pos + 16
+        } otherwise {
+            cs_zero(cs_p1305_blk, 16)
+            cs_cpy(cs_p1305_blk, msg + pos, rem)
+            poke(cs_p1305_blk + rem, 1)
+            hibit = 0
+            pos = mlen
+        }
+        b0 = cs_le32_get(cs_p1305_blk, 0)
+        b1 = cs_le32_get(cs_p1305_blk, 4)
+        b2 = cs_le32_get(cs_p1305_blk, 8)
+        b3 = cs_le32_get(cs_p1305_blk, 12)
+        h0 = h0 + cs_mod(b0, 67108864)
+        h1 = h1 + cs_mod(b0 / 67108864 + b1 * 64, 67108864)
+        h2 = h2 + cs_mod(b1 / 1048576 + b2 * 4096, 67108864)
+        h3 = h3 + cs_mod(b2 / 16384 + b3 * 262144, 67108864)
+        h4 = h4 + b3 / 256 + hibit
+        d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+        c = d0 / 67108864
+        h0 = d0 - c * 67108864
+        d1 = d1 + c
+        c = d1 / 67108864
+        h1 = d1 - c * 67108864
+        d2 = d2 + c
+        c = d2 / 67108864
+        h2 = d2 - c * 67108864
+        d3 = d3 + c
+        c = d3 / 67108864
+        h3 = d3 - c * 67108864
+        d4 = d4 + c
+        c = d4 / 67108864
+        h4 = d4 - c * 67108864
+        h0 = h0 + c * 5
+        c = h0 / 67108864
+        h0 = h0 - c * 67108864
+        h1 = h1 + c
+    }
+    # Final carry & conditional reduction mod (2^130 - 5)
+    c = h1 / 67108864
+    h1 = h1 - c * 67108864
+    h2 = h2 + c
+    c = h2 / 67108864
+    h2 = h2 - c * 67108864
+    h3 = h3 + c
+    c = h3 / 67108864
+    h3 = h3 - c * 67108864
+    h4 = h4 + c
+    c = h4 / 67108864
+    h4 = h4 - c * 67108864
+    h0 = h0 + c * 5
+    c = h0 / 67108864
+    h0 = h0 - c * 67108864
+    h1 = h1 + c
+    g0 = h0 + 5
+    c = g0 / 67108864
+    g0 = g0 - c * 67108864
+    g1 = h1 + c
+    c = g1 / 67108864
+    g1 = g1 - c * 67108864
+    g2 = h2 + c
+    c = g2 / 67108864
+    g2 = g2 - c * 67108864
+    g3 = h3 + c
+    c = g3 / 67108864
+    g3 = g3 - c * 67108864
+    g4 = h4 + c - 67108864
+    when g4 >= 0 {
+        h0 = g0
+        h1 = g1
+        h2 = g2
+        h3 = g3
+        h4 = g4
+    }
+    w0 = h0 + cs_mod(h1, 64) * 67108864
+    w1 = h1 / 64 + cs_mod(h2, 4096) * 1048576
+    w2 = h2 / 4096 + cs_mod(h3, 262144) * 16384
+    w3 = h3 / 262144 + cs_mod(h4, 16777216) * 256
+    f0 = w0 + cs_le32_get(otk32, 16)
+    c = f0 / 4294967296
+    f0 = f0 - c * 4294967296
+    f1 = w1 + cs_le32_get(otk32, 20) + c
+    c = f1 / 4294967296
+    f1 = f1 - c * 4294967296
+    f2 = w2 + cs_le32_get(otk32, 24) + c
+    c = f2 / 4294967296
+    f2 = f2 - c * 4294967296
+    f3 = cs_mask32(w3 + cs_le32_get(otk32, 28) + c)
+    cs_le32_put(tag16, 0, f0)
+    cs_le32_put(tag16, 4, f1)
+    cs_le32_put(tag16, 8, f2)
+    cs_le32_put(tag16, 12, f3)
+    -> 16
+}
+
+fn cs_aead_mac key32 nonce12 aad alen ct clen tag16 {
+    cs_chacha_block(key32, 0, nonce12, cs_aead_otk)
+    off = 0
+    when alen > 0 {
+        cs_cpy(cs_aead_msg, aad, alen)
+        off = alen
+    }
+    ap = cs_mod(16 - cs_mod(alen, 16), 16)
+    when ap > 0 {
+        cs_zero(cs_aead_msg + off, ap)
+        off = off + ap
+    }
+    when clen > 0 {
+        cs_cpy(cs_aead_msg + off, ct, clen)
+        off = off + clen
+    }
+    cp = cs_mod(16 - cs_mod(clen, 16), 16)
+    when cp > 0 {
+        cs_zero(cs_aead_msg + off, cp)
+        off = off + cp
+    }
+    cs_le32_put(cs_aead_msg, off, alen)
+    cs_le32_put(cs_aead_msg, off + 4, 0)
+    cs_le32_put(cs_aead_msg, off + 8, clen)
+    cs_le32_put(cs_aead_msg, off + 12, 0)
+    off = off + 16
+    -> cs_poly1305(cs_aead_otk, cs_aead_msg, off, tag16)
+}
+
+fn cs_aead_seal key32 nonce12 aad alen pt plen ct_and_tag {
+    cs_init()
+    cs_chacha_xor(key32, 1, nonce12, pt, ct_and_tag, plen)
+    cs_aead_mac(key32, nonce12, aad, alen, ct_and_tag, plen, ct_and_tag + plen)
+    -> plen + 16
+}
+
+fn cs_aead_unseal key32 nonce12 aad alen ct_and_tag clen pt {
+    cs_init()
+    cs_aead_mac(key32, nonce12, aad, alen, ct_and_tag, clen, cs_aead_tag)
+    when cs_ct_eq(cs_aead_tag, ct_and_tag + clen, 16) == 0 {
+        cs_zero(pt, clen)
+        -> 0
+    }
+    cs_chacha_xor(key32, 1, nonce12, ct_and_tag, pt, clen)
+    -> 1
+}
+
+# =========================================================================
+# 5. X25519 ECDH (RFC 7748, 16-limb signed integer Montgomery ladder)
+# =========================================================================
+fn cs_shr16 v {
+    when v >= 0 { -> v / 65536 }
+    -> 0 - ((0 - v + 65535) / 65536)
+}
+
+fn cs_fe_car o {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        v = peek64(o + i * 8)
+        c = cs_shr16(v)
+        poke64(o + i * 8, v - c * 65536)
+        when i == 15 {
+            poke64(o, peek64(o) + c * 38)
+        } otherwise {
+            poke64(o + (i + 1) * 8, peek64(o + (i + 1) * 8) + c)
+        }
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cs_fe_zero o {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(o + i * 8, 0)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cs_fe_cpy o a {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(o + i * 8, peek64(a + i * 8))
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cs_fe_sel p q b {
+    when b == 0 { -> 0 }
+    i = 0
+    loop {
+        when i >= 16 { break }
+        t = peek64(p + i * 8)
+        poke64(p + i * 8, peek64(q + i * 8))
+        poke64(q + i * 8, t)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cs_fe_add o a b {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(o + i * 8, peek64(a + i * 8) + peek64(b + i * 8))
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cs_fe_sub o a b {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(o + i * 8, peek64(a + i * 8) - peek64(b + i * 8))
+        i = i + 1
+    }
+    -> 0
+}
+
+fn cs_fe_mul o a b {
+    i = 0
+    loop {
+        when i >= 32 { break }
+        poke64(cs_x_ft + i * 8, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 16 { break }
+        ai = peek64(a + i * 8)
+        j = 0
+        loop {
+            when j >= 16 { break }
+            off = (i + j) * 8
+            poke64(cs_x_ft + off, peek64(cs_x_ft + off) + ai * peek64(b + j * 8))
+            j = j + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(o + i * 8, peek64(cs_x_ft + i * 8) + 38 * peek64(cs_x_ft + (i + 16) * 8))
+        i = i + 1
+    }
+    cs_fe_car(o)
+    cs_fe_car(o)
+    -> 0
+}
+
+fn cs_fe_inv o inp {
+    cs_fe_cpy(cs_x_inv, inp)
+    a = 253
+    loop {
+        when a < 0 { break }
+        cs_fe_mul(cs_x_inv, cs_x_inv, cs_x_inv)
+        when a != 2 && a != 4 {
+            cs_fe_mul(cs_x_inv, cs_x_inv, inp)
+        }
+        a = a - 1
+    }
+    cs_fe_cpy(o, cs_x_inv)
+    -> 0
+}
+
+fn cs_fe_unpack o src32 {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        v = peek(src32 + i * 2) + peek(src32 + i * 2 + 1) * 256
+        poke64(o + i * 8, v)
+        i = i + 1
+    }
+    poke64(o + 15 * 8, cs_mod(peek64(o + 15 * 8), 32768))
+    -> 0
+}
+
+fn cs_fe_pack out32 n {
+    cs_fe_cpy(cs_x_pk, n)
+    cs_fe_car(cs_x_pk)
+    cs_fe_car(cs_x_pk)
+    cs_fe_car(cs_x_pk)
+    j = 0
+    loop {
+        when j >= 2 { break }
+        v0 = peek64(cs_x_pk) - 65517
+        br = 0
+        when v0 < 0 {
+            v0 = v0 + 65536
+            br = 1
+        }
+        poke64(cs_x_pm, v0)
+        i = 1
+        loop {
+            when i >= 15 { break }
+            vi = peek64(cs_x_pk + i * 8) - 65535 - br
+            br = 0
+            when vi < 0 {
+                vi = vi + 65536
+                br = 1
+            }
+            poke64(cs_x_pm + i * 8, vi)
+            i = i + 1
+        }
+        v15 = peek64(cs_x_pk + 15 * 8) - 32767 - br
+        when v15 >= 0 {
+            poke64(cs_x_pm + 15 * 8, v15)
+            cs_fe_cpy(cs_x_pk, cs_x_pm)
+        }
+        j = j + 1
+    }
+    i = 0
+    loop {
+        when i >= 16 { break }
+        v = peek64(cs_x_pk + i * 8)
+        poke(out32 + i * 2, cs_mod(v, 256))
+        poke(out32 + i * 2 + 1, v / 256)
+        i = i + 1
+    }
+    -> 32
+}
+
+fn cs_x25519 out32 scalar32 u32 {
+    cs_init()
+    cs_cpy(cs_x_z, scalar32, 32)
+    poke(cs_x_z, (peek(cs_x_z) / 8) * 8)
+    z31 = cs_mod(peek(cs_x_z + 31), 128)
+    when z31 < 64 { z31 = z31 + 64 }
+    poke(cs_x_z + 31, z31)
+    cs_fe_unpack(cs_x_x, u32)
+    cs_fe_zero(cs_x_a)
+    cs_fe_cpy(cs_x_b, cs_x_x)
+    cs_fe_zero(cs_x_c)
+    cs_fe_zero(cs_x_d)
+    poke64(cs_x_a, 1)
+    poke64(cs_x_d, 1)
+    i = 254
+    loop {
+        when i < 0 { break }
+        by = peek(cs_x_z + i / 8)
+        sh = peek64(cs_p2 + cs_mod(i, 8) * 8)
+        r = cs_mod(by / sh, 2)
+        cs_fe_sel(cs_x_a, cs_x_b, r)
+        cs_fe_sel(cs_x_c, cs_x_d, r)
+        cs_fe_add(cs_x_e, cs_x_a, cs_x_c)
+        cs_fe_sub(cs_x_a, cs_x_a, cs_x_c)
+        cs_fe_add(cs_x_c, cs_x_b, cs_x_d)
+        cs_fe_sub(cs_x_b, cs_x_b, cs_x_d)
+        cs_fe_mul(cs_x_d, cs_x_e, cs_x_e)
+        cs_fe_mul(cs_x_f, cs_x_a, cs_x_a)
+        cs_fe_mul(cs_x_a, cs_x_c, cs_x_a)
+        cs_fe_mul(cs_x_c, cs_x_b, cs_x_e)
+        cs_fe_add(cs_x_e, cs_x_a, cs_x_c)
+        cs_fe_sub(cs_x_a, cs_x_a, cs_x_c)
+        cs_fe_mul(cs_x_b, cs_x_a, cs_x_a)
+        cs_fe_sub(cs_x_c, cs_x_d, cs_x_f)
+        cs_fe_mul(cs_x_a, cs_x_c, cs_x_121665)
+        cs_fe_add(cs_x_a, cs_x_a, cs_x_d)
+        cs_fe_mul(cs_x_c, cs_x_c, cs_x_a)
+        cs_fe_mul(cs_x_a, cs_x_d, cs_x_f)
+        cs_fe_mul(cs_x_d, cs_x_b, cs_x_x)
+        cs_fe_mul(cs_x_b, cs_x_e, cs_x_e)
+        cs_fe_sel(cs_x_a, cs_x_b, r)
+        cs_fe_sel(cs_x_c, cs_x_d, r)
+        i = i - 1
+    }
+    cs_fe_inv(cs_x_c, cs_x_c)
+    cs_fe_mul(cs_x_a, cs_x_a, cs_x_c)
+    -> cs_fe_pack(out32, cs_x_a)
+}
+
+# =========================================================================
+# 6. TLS 1.3 Key Schedule & Record Framing (RFC 8446)
+# =========================================================================
+fn cs_set_lbl_derived {
+    poke(cs_tls_lbl + 0, 100)
+    poke(cs_tls_lbl + 1, 101)
+    poke(cs_tls_lbl + 2, 114)
+    poke(cs_tls_lbl + 3, 105)
+    poke(cs_tls_lbl + 4, 118)
+    poke(cs_tls_lbl + 5, 101)
+    poke(cs_tls_lbl + 6, 100)
+    -> 7
+}
+
+fn cs_set_lbl_chs {
+    # "c hs traffic"
+    poke(cs_tls_lbl + 0, 99)
+    poke(cs_tls_lbl + 1, 32)
+    poke(cs_tls_lbl + 2, 104)
+    poke(cs_tls_lbl + 3, 115)
+    poke(cs_tls_lbl + 4, 32)
+    poke(cs_tls_lbl + 5, 116)
+    poke(cs_tls_lbl + 6, 114)
+    poke(cs_tls_lbl + 7, 97)
+    poke(cs_tls_lbl + 8, 102)
+    poke(cs_tls_lbl + 9, 102)
+    poke(cs_tls_lbl + 10, 105)
+    poke(cs_tls_lbl + 11, 99)
+    -> 12
+}
+
+fn cs_set_lbl_shs {
+    # "s hs traffic"
+    poke(cs_tls_lbl + 0, 115)
+    poke(cs_tls_lbl + 1, 32)
+    poke(cs_tls_lbl + 2, 104)
+    poke(cs_tls_lbl + 3, 115)
+    poke(cs_tls_lbl + 4, 32)
+    poke(cs_tls_lbl + 5, 116)
+    poke(cs_tls_lbl + 6, 114)
+    poke(cs_tls_lbl + 7, 97)
+    poke(cs_tls_lbl + 8, 102)
+    poke(cs_tls_lbl + 9, 102)
+    poke(cs_tls_lbl + 10, 105)
+    poke(cs_tls_lbl + 11, 99)
+    -> 12
+}
+
+fn cs_set_lbl_key {
+    poke(cs_tls_lbl + 0, 107)
+    poke(cs_tls_lbl + 1, 101)
+    poke(cs_tls_lbl + 2, 121)
+    -> 3
+}
+
+fn cs_set_lbl_iv {
+    poke(cs_tls_lbl + 0, 105)
+    poke(cs_tls_lbl + 1, 118)
+    -> 2
+}
+
+fn cs_set_lbl_upd {
+    # "traffic upd"
+    poke(cs_tls_lbl + 0, 116)
+    poke(cs_tls_lbl + 1, 114)
+    poke(cs_tls_lbl + 2, 97)
+    poke(cs_tls_lbl + 3, 102)
+    poke(cs_tls_lbl + 4, 102)
+    poke(cs_tls_lbl + 5, 105)
+    poke(cs_tls_lbl + 6, 99)
+    poke(cs_tls_lbl + 7, 32)
+    poke(cs_tls_lbl + 8, 117)
+    poke(cs_tls_lbl + 9, 112)
+    poke(cs_tls_lbl + 10, 100)
+    -> 11
+}
+
+fn cs_tls13_derive shared32 transcript32 c_key32 c_iv12 s_key32 s_iv12 {
+    cs_init()
+    cs_zero(cs_tls_z32, 32)
+    cs_sha256(cs_tls_z32, 0, cs_tls_eh)
+    cs_hkdf_extract(cs_tls_z32, 32, cs_tls_z32, 32, cs_tls_es)
+    ll = cs_set_lbl_derived()
+    cs_tls13_label_ex(cs_tls_es, cs_tls_lbl, ll, cs_tls_eh, 32, cs_tls_der, 32)
+    cs_hkdf_extract(cs_tls_der, 32, shared32, 32, cs_tls_hs)
+    ll = cs_set_lbl_chs()
+    cs_tls13_label_ex(cs_tls_hs, cs_tls_lbl, ll, transcript32, 32, cs_tls_chs, 32)
+    ll = cs_set_lbl_shs()
+    cs_tls13_label_ex(cs_tls_hs, cs_tls_lbl, ll, transcript32, 32, cs_tls_shs, 32)
+    ll = cs_set_lbl_key()
+    cs_tls13_label_ex(cs_tls_chs, cs_tls_lbl, ll, cs_tls_z32, 0, c_key32, 32)
+    cs_tls13_label_ex(cs_tls_shs, cs_tls_lbl, ll, cs_tls_z32, 0, s_key32, 32)
+    ll = cs_set_lbl_iv()
+    cs_tls13_label_ex(cs_tls_chs, cs_tls_lbl, ll, cs_tls_z32, 0, c_iv12, 12)
+    cs_tls13_label_ex(cs_tls_shs, cs_tls_lbl, ll, cs_tls_z32, 0, s_iv12, 12)
+    -> 1
+}
+
+fn cs_tls13_rekey_sec sec32 key32 iv12 {
+    ll = cs_set_lbl_upd()
+    cs_tls13_label_ex(sec32, cs_tls_lbl, ll, cs_tls_z32, 0, cs_tls_der, 32)
+    cs_cpy(sec32, cs_tls_der, 32)
+    ll = cs_set_lbl_key()
+    cs_tls13_label_ex(sec32, cs_tls_lbl, ll, cs_tls_z32, 0, key32, 32)
+    ll = cs_set_lbl_iv()
+    cs_tls13_label_ex(sec32, cs_tls_lbl, ll, cs_tls_z32, 0, iv12, 12)
+    -> 1
+}
+
+fn cs_tls13_nonce iv12 seq out12 {
+    cs_cpy(out12, iv12, 12)
+    v = seq
+    i = 11
+    loop {
+        when i < 4 { break }
+        b = cs_mod(v, 256)
+        poke(out12 + i, cs_xor8(peek(out12 + i), b))
+        v = v / 256
+        i = i - 1
+    }
+    -> 12
+}
+
+fn cs_tls13_seal key32 iv12 seq ctype pt plen rec_out {
+    # RFC 8446 s5.2 TLSCiphertext: 0x17 0x03 0x03 len_hi len_lo || AEAD(pt || ctype)
+    inlen = plen + 1
+    ctlen = inlen + 16
+    poke(rec_out + 0, 23)
+    poke(rec_out + 1, 3)
+    poke(rec_out + 2, 3)
+    poke(rec_out + 3, ctlen / 256)
+    poke(rec_out + 4, cs_mod(ctlen, 256))
+    when plen > 0 { cs_cpy(cs_tls_inner, pt, plen) }
+    poke(cs_tls_inner + plen, ctype)
+    cs_tls13_nonce(iv12, seq, cs_tls_nonce)
+    cs_aead_seal(key32, cs_tls_nonce, rec_out, 5, cs_tls_inner, inlen, rec_out + 5)
+    -> 5 + ctlen
+}
+
+fn cs_tls13_unseal key32 iv12 seq rec_in rlen pt_out {
+    ? rlen < 22 -> 0 - 1
+    ? peek(rec_in) != 23 -> 0 - 1
+    ? peek(rec_in + 1) != 3 -> 0 - 1
+    ? peek(rec_in + 2) != 3 -> 0 - 1
+    body = peek(rec_in + 3) * 256 + peek(rec_in + 4)
+    ? body + 5 != rlen -> 0 - 1
+    ? body < 17 -> 0 - 1
+    inlen = body - 16
+    cs_tls13_nonce(iv12, seq, cs_tls_nonce)
+    ok = cs_aead_unseal(key32, cs_tls_nonce, rec_in, 5, rec_in + 5, inlen, cs_tls_inner)
+    ? ok != 1 -> 0 - 1
+    # Strip trailing zero padding and content type byte
+    end = inlen - 1
+    loop {
+        when end < 0 { break }
+        when peek(cs_tls_inner + end) != 0 { break }
+        end = end - 1
+    }
+    ? end < 0 -> 0 - 1
+    when end > 0 { cs_cpy(pt_out, cs_tls_inner, end) }
+    -> end
+}

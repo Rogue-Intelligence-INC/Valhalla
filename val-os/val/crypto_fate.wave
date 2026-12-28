@@ -1,0 +1,505 @@
+# val/crypto_fate.wave - Fate Dual-Track Crypto Protocol Adapter & RFC Self-Test.
+# Track 1 (CRYPTO_STD_TLS13 = 1): Industry-standard X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + TLS 1.3 records.
+# Track 2 (CRYPTO_CUSTOM_SLOT = 2): Pluggable custom-cipher slot reserved for future val-crypt / yaksha-cipher,
+#   backed today by live authenticated channel provider VAL-CUSTOM-AEAD-V1.
+# FateBus 0x2F03800+904..+936 (Stage 8B ends at +900):
+#   +904 providers  +908 rfc_mask  +912 rfc_ok  +916 active_track
+#   +920 std_sessions  +924 custom_sessions  +928 tamper_rej  +932 live_peer_ok  +936 inv
+
+use val/crypto_std
+use val/fate_domain
+
+# Session table: 4 slots x 256 bytes each:
+#   +0   track (1=std, 2=custom)
+#   +4   tx_seq
+#   +8   rx_seq
+#   +12  rekeys
+#   +16  c_key (32)
+#   +48  c_iv  (12)
+#   +64  s_key (32)
+#   +96  s_iv  (12)
+#   +112 c_sec (32)
+#   +144 s_sec (32)
+buf cf_sess 1024
+buf cf_prov 64
+buf cf_tmp_a 160
+buf cf_tmp_b 160
+buf cf_tmp_c 160
+buf cf_tmp_d 160
+buf cf_tmp_e 160
+buf cf_tmp_f 160
+buf cf_custom_mac 32
+buf cf_custom_blk 32
+buf cf_custom_in 320
+buf cf_peer_priv 32
+buf cf_peer_pub 32
+buf cf_peer_spub 32
+buf cf_peer_base 32
+buf cf_peer_tr 80
+buf cf_peer_th 32
+buf cf_peer_rx 160
+buf cf_peer_tx 160
+buf cf_peer_pt 64
+buf cf_str_a 160
+buf cf_str_b 160
+
+cf_inited = 0
+cf_providers = 0
+cf_active_track = 1
+cf_rfc_mask = 0
+cf_rfc_ok = 0
+cf_std_sessions = 0
+cf_custom_sessions = 0
+cf_tamper_rej = 0
+cf_live_peer_ok = 0
+cf_reconn_ok = 0
+cf_rekey_lim = 64
+cf_chunk_sz = 1024
+cf_total_rekeys = 0
+cf_next_sid = 0
+
+fn cf_hex_val c {
+    when c >= 48 && c <= 57 { -> c - 48 }
+    when c >= 97 && c <= 102 { -> c - 87 }
+    when c >= 65 && c <= 70 { -> c - 55 }
+    -> 0
+}
+
+fn cf_from_hex dst s nbytes {
+    i = 0
+    loop {
+        when i >= nbytes { break }
+        hi = cf_hex_val(s[i * 2])
+        lo = cf_hex_val(s[i * 2 + 1])
+        poke(dst + i, hi * 16 + lo)
+        i = i + 1
+    }
+    -> nbytes
+}
+
+fn cf_from_str dst s n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, s[i])
+        i = i + 1
+    }
+    -> n
+}
+
+fn cf_slot sid -> cf_sess + sid * 256
+
+fn crypto_register_provider track_id caps chunk_sz {
+    ? track_id < 1 || track_id > 4 -> 0
+    base = cf_prov + (track_id - 1) * 16
+    was = peek32(base)
+    poke32(base, 1)
+    poke32(base + 4, caps)
+    poke32(base + 8, chunk_sz)
+    poke32(base + 12, track_id)
+    when was == 0 { cf_providers = cf_providers + 1 }
+    -> 1
+}
+
+fn crypto_init {
+    cs_init()
+    when cf_inited == 1 { -> 0 }
+    cs_zero(cf_prov, 64)
+    cs_zero(cf_sess, 1024)
+    cf_providers = 0
+    # Track 1: Industry-Standard TLS 1.3 (X25519 + HKDF-SHA256 + ChaCha20-Poly1305)
+    crypto_register_provider(1, 31, 1024)
+    # Track 2: Pluggable Custom-Cipher Slot (reserved for val-crypt / yaksha-cipher)
+    crypto_register_provider(2, 15, 512)
+    cf_active_track = 1
+    cf_rekey_lim = 64
+    cf_chunk_sz = 1024
+    cf_inited = 1
+    -> 1
+}
+
+fn crypto_select_track track_id is_external {
+    crypto_init()
+    # External/standard peers always enforce Track 1 (TLS 1.3 industry standard)
+    when is_external == 1 {
+        cf_active_track = 1
+        -> cf_active_track
+    }
+    when track_id == 2 && peek32(cf_prov + 16) == 1 {
+        cf_active_track = 2
+        -> cf_active_track
+    }
+    cf_active_track = 1
+    -> cf_active_track
+}
+
+fn crypto_fate_tune q_hint {
+    crypto_init()
+    when q_hint >= 3 {
+        cf_rekey_lim = 64
+        cf_chunk_sz = 1024
+    } otherwise {
+        when q_hint == 2 {
+            cf_rekey_lim = 32
+            cf_chunk_sz = 512
+        } otherwise {
+            cf_rekey_lim = 16
+            cf_chunk_sz = 256
+        }
+    }
+    -> cf_chunk_sz
+}
+
+fn crypto_open track_id peer_pub32 priv32 transcript32 {
+    crypto_init()
+    sid = cf_next_sid
+    cf_next_sid = cf_next_sid + 1
+    when cf_next_sid >= 4 { cf_next_sid = 0 }
+    st = cf_slot(sid)
+    cs_zero(st, 256)
+    when track_id != 2 { track_id = 1 }
+    poke32(st, track_id)
+    poke32(st + 4, 0)
+    poke32(st + 8, 0)
+    poke32(st + 12, 0)
+    # Derive shared secret via X25519 and traffic keys via TLS 1.3 HKDF-SHA256
+    cs_x25519(cf_tmp_a, priv32, peer_pub32)
+    cs_tls13_derive(cf_tmp_a, transcript32, st + 16, st + 48, st + 64, st + 96)
+    cs_cpy(st + 112, cs_tls_chs, 32)
+    cs_cpy(st + 144, cs_tls_shs, 32)
+    when track_id == 1 {
+        cf_std_sessions = cf_std_sessions + 1
+    } otherwise {
+        cf_custom_sessions = cf_custom_sessions + 1
+    }
+    -> sid
+}
+
+fn crypto_rekey sid {
+    ? sid < 0 || sid >= 4 -> 0
+    st = cf_slot(sid)
+    cs_tls13_rekey_sec(st + 112, st + 16, st + 48)
+    cs_tls13_rekey_sec(st + 144, st + 64, st + 96)
+    poke32(st + 4, 0)
+    poke32(st + 8, 0)
+    poke32(st + 12, peek32(st + 12) + 1)
+    cf_total_rekeys = cf_total_rekeys + 1
+    -> 1
+}
+
+# Track 2 (pluggable custom slot): VAL-CUSTOM-AEAD-V1
+# Wire format: "VC01"(4) || u16(plen) || u16(seq) || ct(plen) || HMAC-SHA256[0..15](hdr||ct)
+fn cf_custom_stream key32 iv12 seq src dst n {
+    pos = 0
+    blk = 0
+    loop {
+        when pos >= n { break }
+        cs_cpy(cf_custom_in, key32, 32)
+        cs_cpy(cf_custom_in + 32, iv12, 12)
+        cs_be32_put(cf_custom_in, 44, seq)
+        cs_be32_put(cf_custom_in, 48, blk)
+        cs_sha256(cf_custom_in, 52, cf_custom_blk)
+        take = n - pos
+        when take > 32 { take = 32 }
+        i = 0
+        loop {
+            when i >= take { break }
+            poke(dst + pos + i, cs_xor8(peek(src + pos + i), peek(cf_custom_blk + i)))
+            i = i + 1
+        }
+        pos = pos + take
+        blk = blk + 1
+    }
+    -> n
+}
+
+fn cf_custom_seal key32 iv12 seq pt plen out {
+    poke(out + 0, 86)
+    poke(out + 1, 67)
+    poke(out + 2, 48)
+    poke(out + 3, 49)
+    poke(out + 4, plen / 256)
+    poke(out + 5, cs_mod(plen, 256))
+    poke(out + 6, seq / 256)
+    poke(out + 7, cs_mod(seq, 256))
+    cf_custom_stream(key32, iv12, seq, pt, out + 8, plen)
+    cs_hmac_sha256(key32, 32, out, 8 + plen, cf_custom_mac)
+    cs_cpy(out + 8 + plen, cf_custom_mac, 16)
+    -> 24 + plen
+}
+
+fn cf_custom_unseal key32 iv12 seq rec rlen out {
+    ? rlen < 24 -> 0 - 1
+    ? peek(rec) != 86 || peek(rec + 1) != 67 || peek(rec + 2) != 48 || peek(rec + 3) != 49 -> 0 - 1
+    plen = peek(rec + 4) * 256 + peek(rec + 5)
+    ? plen + 24 != rlen -> 0 - 1
+    rseq = peek(rec + 6) * 256 + peek(rec + 7)
+    ? rseq != cs_mod(seq, 65536) -> 0 - 1
+    cs_hmac_sha256(key32, 32, rec, 8 + plen, cf_custom_mac)
+    when cs_ct_eq(cf_custom_mac, rec + 8 + plen, 16) == 0 {
+        cs_zero(out, plen)
+        -> 0 - 1
+    }
+    cf_custom_stream(key32, iv12, seq, rec + 8, out, plen)
+    -> plen
+}
+
+fn crypto_seal sid pt plen out {
+    ? sid < 0 || sid >= 4 -> 0 - 1
+    st = cf_slot(sid)
+    tr = peek32(st)
+    seq = peek32(st + 4)
+    rc = 0 - 1
+    when tr == 1 {
+        rc = cs_tls13_seal(st + 16, st + 48, seq, 23, pt, plen, out)
+    } otherwise {
+        rc = cf_custom_seal(st + 16, st + 48, seq, pt, plen, out)
+    }
+    when rc > 0 { poke32(st + 4, seq + 1) }
+    -> rc
+}
+
+fn crypto_unseal sid rec rlen out {
+    ? sid < 0 || sid >= 4 -> 0 - 1
+    st = cf_slot(sid)
+    tr = peek32(st)
+    seq = peek32(st + 8)
+    rc = 0 - 1
+    when tr == 1 {
+        rc = cs_tls13_unseal(st + 16, st + 48, seq, rec, rlen, out)
+    } otherwise {
+        rc = cf_custom_unseal(st + 16, st + 48, seq, rec, rlen, out)
+    }
+    when rc < 0 {
+        cf_tamper_rej = cf_tamper_rej + 1
+        -> 0 - 1
+    }
+    poke32(st + 8, seq + 1)
+    -> rc
+}
+
+fn crypto_unseal_peer sid rec rlen out {
+    ? sid < 0 || sid >= 4 -> 0 - 1
+    st = cf_slot(sid)
+    tr = peek32(st)
+    seq = peek32(st + 8)
+    rc = 0 - 1
+    when tr == 1 {
+        rc = cs_tls13_unseal(st + 64, st + 96, seq, rec, rlen, out)
+    } otherwise {
+        rc = cf_custom_unseal(st + 64, st + 96, seq, rec, rlen, out)
+    }
+    when rc < 0 {
+        cf_tamper_rej = cf_tamper_rej + 1
+        -> 0 - 1
+    }
+    poke32(st + 8, seq + 1)
+    -> rc
+}
+
+# =========================================================================
+# Official RFC / FIPS Self-Test Suite (5 vectors -> mask 31/31)
+# =========================================================================
+fn crypto_rfc_selftest {
+    crypto_init()
+    mask = 0
+    # Bit 0 (1): FIPS 180-4 SHA-256("abc")
+    cf_from_str(cf_str_a, "abc", 3)
+    cs_sha256(cf_str_a, 3, cf_tmp_a)
+    cf_from_hex(cf_tmp_b, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", 32)
+    when cs_ct_eq(cf_tmp_a, cf_tmp_b, 32) == 1 { mask = mask + 1 }
+
+    # Bit 1 (2): RFC 4231 HMAC-SHA256 Test Case 1 & Test Case 2
+    i = 0
+    loop {
+        when i >= 20 { break }
+        poke(cf_tmp_c + i, 11)
+        i = i + 1
+    }
+    cf_from_str(cf_str_a, "Hi There", 8)
+    cs_hmac_sha256(cf_tmp_c, 20, cf_str_a, 8, cf_tmp_a)
+    cf_from_hex(cf_tmp_b, "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7", 32)
+    ok_h1 = cs_ct_eq(cf_tmp_a, cf_tmp_b, 32)
+    cf_from_str(cf_str_a, "Jefe", 4)
+    cf_from_str(cf_str_b, "what do ya want for nothing?", 28)
+    cs_hmac_sha256(cf_str_a, 4, cf_str_b, 28, cf_tmp_a)
+    cf_from_hex(cf_tmp_b, "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", 32)
+    ok_h2 = cs_ct_eq(cf_tmp_a, cf_tmp_b, 32)
+    when ok_h1 == 1 && ok_h2 == 1 { mask = mask + 2 }
+
+    # Bit 2 (4): RFC 5869 HKDF-SHA256 Test Case 1 (PRK + 42-byte OKM)
+    i = 0
+    loop {
+        when i >= 22 { break }
+        poke(cf_tmp_c + i, 11)
+        i = i + 1
+    }
+    cf_from_hex(cf_tmp_d, "000102030405060708090a0b0c", 13)
+    cf_from_hex(cf_tmp_e, "f0f1f2f3f4f5f6f7f8f9", 10)
+    cs_hkdf_extract(cf_tmp_d, 13, cf_tmp_c, 22, cf_tmp_a)
+    cf_from_hex(cf_tmp_b, "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5", 32)
+    ok_prk = cs_ct_eq(cf_tmp_a, cf_tmp_b, 32)
+    cs_hkdf_expand(cf_tmp_a, cf_tmp_e, 10, cf_tmp_f, 42)
+    cf_from_hex(cf_tmp_b, "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865", 42)
+    ok_okm = cs_ct_eq(cf_tmp_f, cf_tmp_b, 42)
+    when ok_prk == 1 && ok_okm == 1 { mask = mask + 4 }
+
+    # Bit 3 (8): RFC 8439 s2.8.2 ChaCha20-Poly1305 AEAD (full 114-byte CT + 16-byte tag + tamper reject)
+    cf_from_hex(cf_tmp_c, "808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", 32)
+    cf_from_hex(cf_tmp_d, "070000004041424344454647", 12)
+    cf_from_hex(cf_tmp_e, "50515253c0c1c2c3c4c5c6c7", 12)
+    cf_from_str(cf_str_a, "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.", 114)
+    cs_aead_seal(cf_tmp_c, cf_tmp_d, cf_tmp_e, 12, cf_str_a, 114, cf_tmp_f)
+    cf_from_hex(cf_tmp_b, "1ae10b594f09e26a7e902ecbd0600691", 16)
+    ok_tag = cs_ct_eq(cf_tmp_f + 114, cf_tmp_b, 16)
+    cs_sha256(cf_tmp_f, 130, cf_tmp_a)
+    cf_from_hex(cf_tmp_b, "4e54427e462f3beb69677d39865c5da8d57f603a85f7bf71368dce8ec9b9933c", 32)
+    ok_ct = cs_ct_eq(cf_tmp_a, cf_tmp_b, 32)
+    ok_dec = cs_aead_unseal(cf_tmp_c, cf_tmp_d, cf_tmp_e, 12, cf_tmp_f, 114, cf_tmp_a)
+    ok_pt = cs_ct_eq(cf_tmp_a, cf_str_a, 114)
+    poke(cf_tmp_f + 10, cs_xor8(peek(cf_tmp_f + 10), 1))
+    ok_bad = cs_aead_unseal(cf_tmp_c, cf_tmp_d, cf_tmp_e, 12, cf_tmp_f, 114, cf_tmp_a)
+    when ok_bad == 0 { cf_tamper_rej = cf_tamper_rej + 1 }
+    when ok_tag == 1 && ok_ct == 1 && ok_dec == 1 && ok_pt == 1 && ok_bad == 0 { mask = mask + 8 }
+
+    # Bit 4 (16): RFC 7748 s6.1 X25519 ECDH (basepoint pubkey + Alice*Bob shared secret)
+    cf_from_hex(cf_tmp_c, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", 32)
+    cs_zero(cf_tmp_d, 32)
+    poke(cf_tmp_d, 9)
+    cs_x25519(cf_tmp_a, cf_tmp_c, cf_tmp_d)
+    cf_from_hex(cf_tmp_b, "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a", 32)
+    ok_pub = cs_ct_eq(cf_tmp_a, cf_tmp_b, 32)
+    cf_from_hex(cf_tmp_e, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", 32)
+    cs_x25519(cf_tmp_a, cf_tmp_c, cf_tmp_e)
+    cf_from_hex(cf_tmp_b, "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742", 32)
+    ok_ss = cs_ct_eq(cf_tmp_a, cf_tmp_b, 32)
+    when ok_pub == 1 && ok_ss == 1 { mask = mask + 16 }
+
+    cf_rfc_mask = mask
+    cf_rfc_ok = 0
+    when mask == 31 { cf_rfc_ok = 1 }
+    -> mask
+}
+
+# =========================================================================
+# Live Standard-Peer Encrypted TCP Interop (10.0.2.2:5579) + Sequential Reconnect
+# =========================================================================
+fn cf_tcp_recv_exact slot dst need {
+    got = 0
+    tries = 0
+    loop {
+        when got >= need || tries >= 8 { break }
+        rc = syscall.hw(58, slot, 2000)
+        when rc <= 0 {
+            tries = 8
+        } otherwise {
+            syscall.hw(63, slot, 0)
+            i = 0
+            loop {
+                when i >= rc || got >= 160 { break }
+                poke(dst + got, peek(262144 + i))
+                got = got + 1
+                i = i + 1
+            }
+        }
+        tries = tries + 1
+    }
+    -> got
+}
+
+fn crypto_live_peer_once round {
+    crypto_init()
+    slot = syscall.hw(56, 167772674, 5579)
+    ? slot < 0 -> 0
+    # Ephemeral client private key (distinct per round)
+    cf_from_hex(cf_peer_priv, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", 32)
+    poke(cf_peer_priv + 16, cs_mod(peek(cf_peer_priv + 16) + round * 17, 256))
+    cs_zero(cf_peer_base, 32)
+    poke(cf_peer_base, 9)
+    cs_x25519(cf_peer_pub, cf_peer_priv, cf_peer_base)
+    # Send ClientHello: "VT13" || c_pub(32) = 36 bytes
+    poke(262144 + 0, 86)
+    poke(262144 + 1, 84)
+    poke(262144 + 2, 49)
+    poke(262144 + 3, 51)
+    cs_cpy(262144 + 4, cf_peer_pub, 32)
+    s1 = syscall.hw(57, slot, 36)
+    when s1 != 36 {
+        syscall.hw(59, slot, 0)
+        -> 0
+    }
+    # Receive ServerHello: "VS13" || s_pub(32) = 36 bytes
+    r1 = cf_tcp_recv_exact(slot, cf_peer_rx, 36)
+    when r1 < 36 || peek(cf_peer_rx) != 86 || peek(cf_peer_rx + 1) != 83 || peek(cf_peer_rx + 2) != 49 || peek(cf_peer_rx + 3) != 51 {
+        syscall.hw(59, slot, 0)
+        -> 0
+    }
+    cs_cpy(cf_peer_spub, cf_peer_rx + 4, 32)
+    # Transcript = SHA256("VT13" || c_pub || s_pub)
+    poke(cf_peer_tr + 0, 86)
+    poke(cf_peer_tr + 1, 84)
+    poke(cf_peer_tr + 2, 49)
+    poke(cf_peer_tr + 3, 51)
+    cs_cpy(cf_peer_tr + 4, cf_peer_pub, 32)
+    cs_cpy(cf_peer_tr + 36, cf_peer_spub, 32)
+    cs_sha256(cf_peer_tr, 68, cf_peer_th)
+    sid = crypto_open(1, cf_peer_spub, cf_peer_priv, cf_peer_th)
+    # Seal TLS 1.3 record: "VAL-OS-TLS13-LIVE-PING" (22 bytes -> 44-byte TLSCiphertext)
+    cf_from_str(cf_str_a, "VAL-OS-TLS13-LIVE-PING", 22)
+    rlen = crypto_seal(sid, cf_str_a, 22, cf_peer_tx)
+    cs_cpy(262144, cf_peer_tx, rlen)
+    s2 = syscall.hw(57, slot, rlen)
+    when s2 != rlen {
+        syscall.hw(59, slot, 0)
+        -> 0
+    }
+    # Receive host TLS 1.3 reply record ("HOST-TLS13-PONG-OK", 18 B -> 40 B TLSCiphertext)
+    r2 = cf_tcp_recv_exact(slot, cf_peer_rx, 40)
+    syscall.hw(59, slot, 0)
+    ? r2 != 40 -> 0
+    plen = crypto_unseal_peer(sid, cf_peer_rx, 40, cf_peer_pt)
+    ? plen != 18 -> 0
+    cf_from_str(cf_str_b, "HOST-TLS13-PONG-OK", 18)
+    ? cs_ct_eq(cf_peer_pt, cf_str_b, 18) != 1 -> 0
+    -> 1
+}
+
+fn crypto_live_peer_test {
+    cf_live_peer_ok = 0
+    cf_reconn_ok = 0
+    ok1 = crypto_live_peer_once(0)
+    when ok1 == 1 {
+        cf_live_peer_ok = 1
+        ok2 = crypto_live_peer_once(1)
+        when ok2 == 1 { cf_reconn_ok = 1 }
+    }
+    -> cf_live_peer_ok
+}
+
+# Publish telemetry to FateBus 0x2F03800+904..+936
+fn crypto_publish inv {
+    fd_init()
+    fd_w32(0x2F03800 + 904, cf_providers)
+    fd_w32(0x2F03800 + 908, cf_rfc_mask)
+    fd_w32(0x2F03800 + 912, cf_rfc_ok)
+    fd_w32(0x2F03800 + 916, cf_active_track)
+    fd_w32(0x2F03800 + 920, cf_std_sessions)
+    fd_w32(0x2F03800 + 924, cf_custom_sessions)
+    fd_w32(0x2F03800 + 928, cf_tamper_rej)
+    fd_w32(0x2F03800 + 932, cf_live_peer_ok)
+    fd_w32(0x2F03800 + 936, inv)
+    -> 1
+}
+
+fn crypto_providers -> cf_providers
+fn crypto_rfc_mask -> cf_rfc_mask
+fn crypto_rfc_ok -> cf_rfc_ok
+fn crypto_active_track -> cf_active_track
+fn crypto_std_sessions -> cf_std_sessions
+fn crypto_custom_sessions -> cf_custom_sessions
+fn crypto_tamper_rej -> cf_tamper_rej
+fn crypto_live_peer_ok -> cf_live_peer_ok
+fn crypto_reconn_ok -> cf_reconn_ok
+fn crypto_chunk_sz -> cf_chunk_sz
+fn crypto_rekey_lim -> cf_rekey_lim
+fn crypto_rekeys -> cf_total_rekeys
