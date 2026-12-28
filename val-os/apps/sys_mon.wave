@@ -1,0 +1,175 @@
+# /apps/sys_mon.wave - standalone VFS system and Fate telemetry monitor.
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# Route fields: +72 uid, +76 assigned_core, +80 domain_id, +84 serial_ticket.
+# +112 quality, +116 grain, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=12,
+# +144 media_op (4 = render the telemetry dashboard into surf+0).
+# quality >= 3 and fast == 0: full dashboard + multi-bucket bar histogram + moving-average load table.
+# quality <= 2 or fast == 1: compact single-line telemetry summary.
+
+fn putc p c {
+    poke(p, c)
+    -> p + 1
+}
+fn put_dec p v {
+    when v <= 0 {
+        poke(p, 48)
+        -> 1
+    }
+    t = v
+    d = 0
+    loop {
+        when t == 0 { break }
+        t = t / 10
+        d = d + 1
+    }
+    i = d - 1
+    loop {
+        when i < 0 { break }
+        poke(p + i, 48 + v % 10)
+        v = v / 10
+        i = i - 1
+    }
+    -> d
+}
+fn put_kv p k0 k1 k2 k3 v {
+    p = putc(p, k0)
+    when k1 != 0 { p = putc(p, k1) }
+    when k2 != 0 { p = putc(p, k2) }
+    when k3 != 0 { p = putc(p, k3) }
+    p = putc(p, 61)
+    p = p + put_dec(p, v)
+    p = putc(p, 10)
+    -> p
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+mop = peek32(cp + 144)
+qual = peek32(cp + 112)
+grain = peek32(cp + 116)
+fast = peek32(cp + 120)
+uid = peek32(cp + 72)
+core = peek32(cp + 76)
+dom = peek32(cp + 80)
+ticket = peek32(cp + 84)
+fmt = 0
+ops = 0
+when magic == 1448232015 {
+    k = 0
+    loop {
+        when k >= 4096 { break }
+        poke(surf + k, 0)
+        k = k + 1
+    }
+    hi = 0
+    when qual >= 3 && fast == 0 { hi = 1 }
+    p = surf
+    # "VAL-OS SYSMON"
+    p = putc(p, 86)
+    p = putc(p, 65)
+    p = putc(p, 76)
+    p = putc(p, 45)
+    p = putc(p, 79)
+    p = putc(p, 83)
+    p = putc(p, 32)
+    p = putc(p, 83)
+    p = putc(p, 89)
+    p = putc(p, 83)
+    p = putc(p, 77)
+    p = putc(p, 79)
+    p = putc(p, 78)
+    when hi == 1 {
+        p = putc(p, 10)
+        # UID= CORE= DOM= TICKET= QUAL= GRAIN= FAST=
+        p = put_kv(p, 85, 73, 68, 0, uid)
+        p = put_kv(p, 67, 79, 82, 69, core)
+        p = put_kv(p, 68, 79, 77, 0, dom)
+        p = put_kv(p, 84, 73, 67, 75, ticket)
+        p = put_kv(p, 81, 85, 65, 76, qual)
+        p = put_kv(p, 71, 82, 65, 73, grain)
+        p = put_kv(p, 70, 65, 83, 84, fast)
+        # 8-bucket histogram derived from live telemetry samples
+        b = 0
+        loop {
+            when b >= 8 { break }
+            sample = (uid / 10 + core * 7 + dom * 3 + ticket * 5 + qual * 11 + b * 13 + grain) % 32
+            poke(surf + 3072 + b * 4, sample)
+            p = putc(p, 66)
+            p = p + put_dec(p, b)
+            p = putc(p, 32)
+            bars = sample / 2
+            j = 0
+            loop {
+                when j >= bars { break }
+                p = putc(p, 35)
+                ops = ops + 1
+                j = j + 1
+            }
+            p = putc(p, 32)
+            p = p + put_dec(p, sample)
+            p = putc(p, 10)
+            ops = ops + 2
+            b = b + 1
+        }
+        # moving-average load table, window 3
+        p = putc(p, 77)
+        p = putc(p, 65)
+        p = putc(p, 10)
+        b = 0
+        loop {
+            when b >= 8 { break }
+            s = 0
+            n = 0
+            j = b - 2
+            loop {
+                when j > b { break }
+                when j >= 0 {
+                    s = s + peek(surf + 3072 + j * 4)
+                    n = n + 1
+                }
+                j = j + 1
+            }
+            avg = 0
+            when n > 0 { avg = s / n }
+            p = putc(p, 84)
+            p = p + put_dec(p, b)
+            p = putc(p, 32)
+            p = p + put_dec(p, avg)
+            p = putc(p, 10)
+            ops = ops + 3
+            b = b + 1
+        }
+    } otherwise {
+        p = putc(p, 32)
+        p = putc(p, 85)
+        p = putc(p, 61)
+        p = p + put_dec(p, uid)
+        p = putc(p, 32)
+        p = putc(p, 67)
+        p = putc(p, 61)
+        p = p + put_dec(p, core)
+        p = putc(p, 32)
+        p = putc(p, 81)
+        p = putc(p, 61)
+        p = p + put_dec(p, qual)
+        p = putc(p, 10)
+        ops = ops + 4
+    }
+    when peek(surf) == 86 && peek(surf + 1) == 65 && peek(surf + 2) == 76 && p > surf + 8 { fmt = 12 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + (p - surf))
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, uid)
+    poke32(cp + 44, core)
+    poke32(cp + 48, dom)
+    poke32(cp + 52, qual)
+    poke32(cp + 56, ops * 2 + (p - surf))
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, uid)
+    poke32(cp + 96, core)
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

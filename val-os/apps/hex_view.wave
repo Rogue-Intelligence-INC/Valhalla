@@ -1,0 +1,174 @@
+# /apps/hex_view.wave - standalone VFS canonical hex + ASCII dump renderer and byte-signature scanner.
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +116 grain, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=11,
+# +136 src_off, +140 src_len, +144 media_op (4 = self-generate 128 bytes "VAL!" + incrementing bytes on page 2).
+# Output: classic "00000000: 56 41 4C 21 ... |VAL!...|" lines at surf+0.
+# Trailer after the rendered lines: +0 magic hits (u32) at surf+2048, rolling checksum at surf+2052.
+# quality >= 3 and fast == 0: full dump, hex + ASCII sidebar + rolling checksum + magic scan.
+# quality <= 2 or fast == 1: hex-only pass over the first 2 lines, no ASCII sidebar, no checksum.
+
+fn hexdig v {
+    when v < 10 { -> 48 + v }
+    -> 65 + v - 10
+}
+fn put_hex8 p v {
+    i = 0
+    loop {
+        when i >= 8 { break }
+        sh = (7 - i) * 4
+        d = v
+        k = 0
+        loop {
+            when k >= sh { break }
+            d = d / 16
+            k = k + 1
+        }
+        poke(p + i, hexdig(d % 16))
+        i = i + 1
+    }
+    -> 8
+}
+fn put_hex2 p v {
+    poke(p, hexdig((v / 16) % 16))
+    poke(p + 1, hexdig(v % 16))
+    -> 2
+}
+fn wr32 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+    poke(a + 2, (v / 65536) % 256)
+    poke(a + 3, (v / 16777216) % 256)
+}
+# "VAL!" or PK 03 04
+fn is_magic a {
+    when peek(a) == 86 && peek(a + 1) == 65 && peek(a + 2) == 76 && peek(a + 3) == 33 { -> 1 }
+    when peek(a) == 80 && peek(a + 1) == 75 && peek(a + 2) == 3 && peek(a + 3) == 4 { -> 1 }
+    -> 0
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+src_off = peek32(cp + 136)
+src_len = peek32(cp + 140)
+mop = peek32(cp + 144)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+fmt = 0
+ops = 0
+when magic == 1448232015 {
+    src = surf + src_off
+    when src_off < 4096 { src = surf + 8192 }
+    when mop == 4 {
+        src = surf + 8192
+        k = 0
+        loop {
+            when k >= 4096 { break }
+            poke(src + k, 0)
+            k = k + 1
+        }
+        poke(src, 86)
+        poke(src + 1, 65)
+        poke(src + 2, 76)
+        poke(src + 3, 33)
+        k = 4
+        loop {
+            when k >= 128 { break }
+            poke(src + k, (k * 7 + 3) % 256)
+            k = k + 1
+        }
+        src_len = 128
+    }
+    when src_len > 2048 { src_len = 2048 }
+    when src_len < 0 { src_len = 0 }
+    hi = 0
+    when qual >= 3 && fast == 0 { hi = 1 }
+    scan = src_len
+    when hi == 0 && scan > 32 { scan = 32 }
+    k = 0
+    loop {
+        when k >= 2048 { break }
+        poke(surf + k, 0)
+        k = k + 1
+    }
+    p = surf
+    off = 0
+    sum = 0
+    hits = 0
+    loop {
+        when off >= scan { break }
+        p = p + put_hex8(p, off)
+        poke(p, 58)
+        poke(p + 1, 32)
+        p = p + 2
+        j = 0
+        loop {
+            when j >= 16 { break }
+            when off + j < scan {
+                b = peek(src + off + j)
+                put_hex2(p + j * 3, b)
+                poke(p + j * 3 + 2, 32)
+                when hi == 1 {
+                    sum = (sum + b * (j + 1)) % 65521
+                    ops = ops + 1
+                }
+            } otherwise {
+                poke(p + j * 3, 32)
+                poke(p + j * 3 + 1, 32)
+                poke(p + j * 3 + 2, 32)
+            }
+            ops = ops + 1
+            j = j + 1
+        }
+        p = p + 48
+        when hi == 1 {
+            poke(p, 124)
+            p = p + 1
+            j = 0
+            loop {
+                when j >= 16 { break }
+                ch = 32
+                when off + j < scan {
+                    ch = peek(src + off + j)
+                    when ch < 32 || ch > 126 { ch = 46 }
+                }
+                poke(p + j, ch)
+                ops = ops + 1
+                j = j + 1
+            }
+            poke(p + 16, 124)
+            p = p + 17
+        }
+        poke(p, 10)
+        p = p + 1
+        off = off + 16
+    }
+    when hi == 1 {
+        i = 0
+        loop {
+            when i + 4 > scan { break }
+            when is_magic(src + i) == 1 { hits = hits + 1 }
+            ops = ops + 1
+            i = i + 1
+        }
+    }
+    wr32(surf + 2048, hits)
+    wr32(surf + 2052, sum)
+    wr32(surf + 2056, scan)
+    when scan > 0 && peek(surf) == 48 { fmt = 11 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + scan)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, hits)
+    poke32(cp + 44, sum)
+    poke32(cp + 48, scan)
+    poke32(cp + 52, p - surf)
+    poke32(cp + 56, ops * 2 + scan)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

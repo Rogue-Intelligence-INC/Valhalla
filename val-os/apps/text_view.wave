@@ -1,0 +1,266 @@
+# /apps/text_view.wave - standalone VFS UTF-8 text viewer / line indexer / substring search.
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +116 grain, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=9,
+# +136 src_off, +140 src_len, +144 media_op (4 = self-generate 4-line sample with "FATE" twice on page 2).
+# Output at surf+0: +0 LINE_CNT (u32), +4 MATCH_CNT (u32), +8 WORD_CNT (u32), +12 BYTE_CNT (u32),
+# formatted report from surf+16, match (line, column) pairs at surf+2048, line-offset index at surf+3072.
+# quality >= 3 and fast == 0: full scan, all lines indexed, words counted, all matches with column offsets.
+# quality <= 2 or fast == 1: head-window scan (first 64 bytes), skips word/column pass.
+
+fn wr32 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+    poke(a + 2, (v / 65536) % 256)
+    poke(a + 3, (v / 16777216) % 256)
+}
+fn put_dec p v {
+    when v <= 0 {
+        poke(p, 48)
+        -> 1
+    }
+    t = v
+    d = 0
+    loop {
+        when t == 0 { break }
+        t = t / 10
+        d = d + 1
+    }
+    i = d - 1
+    loop {
+        when i < 0 { break }
+        poke(p + i, 48 + v % 10)
+        v = v / 10
+        i = i - 1
+    }
+    -> d
+}
+fn is_ws c -> c == 32 || c == 9 || c == 10 || c == 13
+# "FATE"
+fn is_pat a -> peek(a) == 70 && peek(a + 1) == 65 && peek(a + 2) == 84 && peek(a + 3) == 69
+fn putc p c {
+    poke(p, c)
+    -> p + 1
+}
+
+# 4-line sample, "FATE" appears twice.
+fn gen_text dst {
+    k = 0
+    loop {
+        when k >= 4096 { break }
+        poke(dst + k, 0)
+        k = k + 1
+    }
+    p = dst
+    p = putc(p, 86)
+    p = putc(p, 65)
+    p = putc(p, 76)
+    p = putc(p, 45)
+    p = putc(p, 79)
+    p = putc(p, 83)
+    p = putc(p, 32)
+    p = putc(p, 70)
+    p = putc(p, 65)
+    p = putc(p, 84)
+    p = putc(p, 69)
+    p = putc(p, 32)
+    p = putc(p, 109)
+    p = putc(p, 111)
+    p = putc(p, 110)
+    p = putc(p, 105)
+    p = putc(p, 116)
+    p = putc(p, 111)
+    p = putc(p, 114)
+    p = putc(p, 10)
+    p = putc(p, 115)
+    p = putc(p, 101)
+    p = putc(p, 99)
+    p = putc(p, 111)
+    p = putc(p, 110)
+    p = putc(p, 100)
+    p = putc(p, 32)
+    p = putc(p, 108)
+    p = putc(p, 105)
+    p = putc(p, 110)
+    p = putc(p, 101)
+    p = putc(p, 32)
+    p = putc(p, 111)
+    p = putc(p, 102)
+    p = putc(p, 32)
+    p = putc(p, 116)
+    p = putc(p, 101)
+    p = putc(p, 120)
+    p = putc(p, 116)
+    p = putc(p, 10)
+    p = putc(p, 116)
+    p = putc(p, 104)
+    p = putc(p, 105)
+    p = putc(p, 114)
+    p = putc(p, 100)
+    p = putc(p, 32)
+    p = putc(p, 70)
+    p = putc(p, 65)
+    p = putc(p, 84)
+    p = putc(p, 69)
+    p = putc(p, 32)
+    p = putc(p, 99)
+    p = putc(p, 104)
+    p = putc(p, 101)
+    p = putc(p, 99)
+    p = putc(p, 107)
+    p = putc(p, 32)
+    p = putc(p, 108)
+    p = putc(p, 105)
+    p = putc(p, 110)
+    p = putc(p, 101)
+    p = putc(p, 10)
+    p = putc(p, 101)
+    p = putc(p, 110)
+    p = putc(p, 100)
+    p = putc(p, 32)
+    p = putc(p, 111)
+    p = putc(p, 102)
+    p = putc(p, 32)
+    p = putc(p, 115)
+    p = putc(p, 97)
+    p = putc(p, 109)
+    p = putc(p, 112)
+    p = putc(p, 108)
+    p = putc(p, 101)
+    p = putc(p, 10)
+    -> p - dst
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+src_off = peek32(cp + 136)
+src_len = peek32(cp + 140)
+mop = peek32(cp + 144)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+fmt = 0
+ops = 0
+lines = 0
+words = 0
+matches = 0
+when magic == 1448232015 {
+    src = surf + src_off
+    when src_off < 4096 { src = surf + 8192 }
+    when mop == 4 {
+        src = surf + 8192
+        src_len = gen_text(src)
+    }
+    when src_len > 4096 { src_len = 4096 }
+    when src_len < 0 { src_len = 0 }
+    hi = 0
+    when qual >= 3 && fast == 0 { hi = 1 }
+    scan = src_len
+    when hi == 0 && scan > 64 { scan = 64 }
+    idx = surf + 3072
+    col = 0
+    inword = 0
+    lastnl = 1
+    i = 0
+    loop {
+        when i >= scan { break }
+        c = peek(src + i)
+        when col == 0 && lines < 200 { wr32(idx + lines * 4, i) }
+        when c == 10 {
+            lines = lines + 1
+            col = 0
+            lastnl = 1
+        } otherwise {
+            col = col + 1
+            lastnl = 0
+            when c >= 128 && c < 192 && col > 0 { col = col - 1 }
+        }
+        when hi == 1 {
+            when is_ws(c) == 1 { inword = 0 } otherwise {
+                when inword == 0 { words = words + 1 }
+                inword = 1
+            }
+            ops = ops + 1
+        }
+        when i + 4 <= scan && is_pat(src + i) == 1 {
+            matches = matches + 1
+            when hi == 1 && matches <= 16 {
+                wr32(surf + 2048 + (matches - 1) * 8, lines)
+                mc = col - 1
+                when mc < 0 { mc = 0 }
+                wr32(surf + 2048 + (matches - 1) * 8 + 4, mc)
+            }
+        }
+        ops = ops + 1
+        i = i + 1
+    }
+    when scan > 0 && lastnl == 0 { lines = lines + 1 }
+    k = 0
+    loop {
+        when k >= 2048 { break }
+        poke(surf + k, 0)
+        k = k + 1
+    }
+    wr32(surf, lines)
+    wr32(surf + 4, matches)
+    wr32(surf + 8, words)
+    wr32(surf + 12, scan)
+    # "LINE_CNT=" lines " WORD_CNT=" words " MATCH_CNT=" matches newline
+    p = surf + 16
+    p = putc(p, 76)
+    p = putc(p, 73)
+    p = putc(p, 78)
+    p = putc(p, 69)
+    p = putc(p, 95)
+    p = putc(p, 67)
+    p = putc(p, 78)
+    p = putc(p, 84)
+    p = putc(p, 61)
+    p = p + put_dec(p, lines)
+    p = putc(p, 32)
+    p = putc(p, 87)
+    p = putc(p, 79)
+    p = putc(p, 82)
+    p = putc(p, 68)
+    p = putc(p, 95)
+    p = putc(p, 67)
+    p = putc(p, 78)
+    p = putc(p, 84)
+    p = putc(p, 61)
+    p = p + put_dec(p, words)
+    p = putc(p, 32)
+    p = putc(p, 77)
+    p = putc(p, 65)
+    p = putc(p, 84)
+    p = putc(p, 67)
+    p = putc(p, 72)
+    p = putc(p, 95)
+    p = putc(p, 67)
+    p = putc(p, 78)
+    p = putc(p, 84)
+    p = putc(p, 61)
+    p = p + put_dec(p, matches)
+    p = putc(p, 10)
+    k = 0
+    loop {
+        when k >= scan || p + k >= surf + 2000 { break }
+        poke(p + k, peek(src + k))
+        ops = ops + 1
+        k = k + 1
+    }
+    when scan > 0 { fmt = 9 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + scan)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, lines)
+    poke32(cp + 44, matches)
+    poke32(cp + 48, words)
+    poke32(cp + 52, scan)
+    poke32(cp + 56, ops * 2 + scan)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

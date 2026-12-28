@@ -1,0 +1,516 @@
+# /apps/zip_tool.wave - standalone VFS PKZIP packer / unpacker module.
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +116 grain, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=8,
+# +136 src_off, +140 src_len, +144 media_op (4 = self-generate 256-byte payload on page 1,
+# pack a real PKZIP archive on page 2 at surf+8192, unpack it into surf+0 and verify).
+# quality >= 3 and fast == 0: LZ77 + fixed-Huffman DEFLATE (method 8) + full IEEE CRC32 verify.
+# quality <= 2 or fast == 1: Stored (method 0), CRC32 verification pass skipped.
+# Archive layout: LFH(30) + "payload.txt"(11) + data, CDH(46) + name(11), EOCD(22).
+
+fn p2 n {
+    r = 1
+    i = 0
+    loop {
+        when i >= n { break }
+        r = r * 2
+        i = i + 1
+    }
+    -> r
+}
+fn rd16 a -> peek(a) + peek(a + 1) * 256
+fn rd32 a -> peek(a) + peek(a + 1) * 256 + peek(a + 2) * 65536 + peek(a + 3) * 16777216
+fn wr16 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+}
+fn wr32 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+    poke(a + 2, (v / 65536) % 256)
+    poke(a + 3, (v / 16777216) % 256)
+}
+fn bxor a b {
+    r = 0
+    p = 1
+    i = 0
+    loop {
+        when i >= 32 { break }
+        when ((a / p) % 2) != ((b / p) % 2) { r = r + p }
+        p = p * 2
+        i = i + 1
+    }
+    -> r
+}
+fn crc32 a n {
+    c = 4294967295
+    k = 0
+    loop {
+        when k >= n { break }
+        c = bxor(c, peek(a + k))
+        j = 0
+        loop {
+            when j >= 8 { break }
+            when c % 2 == 1 { c = bxor(c / 2, 3988292384) } otherwise { c = c / 2 }
+            j = j + 1
+        }
+        k = k + 1
+    }
+    -> bxor(c, 4294967295)
+}
+fn zero a n {
+    k = 0
+    loop {
+        when k >= n { break }
+        poke(a + k, 0)
+        k = k + 1
+    }
+    -> 0
+}
+# "payload.txt"
+fn put_name a {
+    poke(a, 112)
+    poke(a + 1, 97)
+    poke(a + 2, 121)
+    poke(a + 3, 108)
+    poke(a + 4, 111)
+    poke(a + 5, 97)
+    poke(a + 6, 100)
+    poke(a + 7, 46)
+    poke(a + 8, 116)
+    poke(a + 9, 120)
+    poke(a + 10, 116)
+    -> 11
+}
+
+# ---- bit reader (LSB first) over deflate data at zs ----
+fn gbit {
+    when gb < 0 || gb >= zlen { bad = 1 }
+    v = 0
+    when bad == 0 { v = (peek(zs + gb) / p2(gbit_n)) % 2 }
+    gbit_n = gbit_n + 1
+    when gbit_n == 8 {
+        gbit_n = 0
+        gb = gb + 1
+    }
+    -> v
+}
+fn gbits n {
+    v = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        v = v + gbit() * p2(i)
+        i = i + 1
+    }
+    -> v
+}
+fn galign {
+    when gbit_n != 0 {
+        gbit_n = 0
+        gb = gb + 1
+    }
+    -> 0
+}
+fn fsym {
+    c = 0
+    i = 0
+    loop {
+        when i >= 7 { break }
+        c = c * 2 + gbit()
+        i = i + 1
+    }
+    when c <= 23 { -> c + 256 }
+    c = c * 2 + gbit()
+    when c >= 48 && c <= 191 { -> c - 48 }
+    when c >= 192 && c <= 199 { -> c - 192 + 280 }
+    c = c * 2 + gbit()
+    when c >= 400 && c <= 511 { -> c - 400 + 144 }
+    bad = 1
+    -> 0
+}
+fn lbase s {
+    when s <= 264 { -> s - 254 }
+    when s <= 268 { -> 11 + (s - 265) * 2 }
+    when s <= 272 { -> 19 + (s - 269) * 4 }
+    when s <= 276 { -> 35 + (s - 273) * 8 }
+    when s <= 280 { -> 67 + (s - 277) * 16 }
+    when s <= 284 { -> 131 + (s - 281) * 32 }
+    -> 258
+}
+fn lextra s {
+    when s <= 264 || s >= 285 { -> 0 }
+    -> (s - 265) / 4 + 1
+}
+fn dbase s {
+    when s <= 3 { -> s + 1 }
+    e = (s - 4) / 2
+    -> 1 + p2(e + 1) + (s % 2) * p2(e)
+}
+fn dextra s {
+    when s <= 3 { -> 0 }
+    -> (s - 2) / 2
+}
+fn put_out v {
+    when outn >= 4096 { bad = 1 }
+    when bad == 0 { poke(dsto + outn, v % 256) }
+    outn = outn + 1
+    ops = ops + 1
+    -> 0
+}
+fn inflate {
+    fin = 0
+    loop {
+        when fin == 1 || bad == 1 { break }
+        bf = gbit()
+        bt = gbits(2)
+        when bt == 0 {
+            galign()
+            when gb + 4 > zlen { bad = 1 }
+            ln = 0
+            when bad == 0 { ln = peek(zs + gb) + peek(zs + gb + 1) * 256 }
+            gb = gb + 4
+            k = 0
+            loop {
+                when k >= ln || bad == 1 { break }
+                when gb >= zlen { bad = 1 }
+                when bad == 0 { put_out(peek(zs + gb)) }
+                gb = gb + 1
+                k = k + 1
+            }
+        }
+        when bt == 1 {
+            loop {
+                when bad == 1 { break }
+                s = fsym()
+                when s == 256 || bad == 1 { break }
+                when s < 256 { put_out(s) }
+                when s > 256 {
+                    when s > 285 { bad = 1 }
+                    ln = lbase(s) + gbits(lextra(s))
+                    dc = 0
+                    i = 0
+                    loop {
+                        when i >= 5 { break }
+                        dc = dc * 2 + gbit()
+                        i = i + 1
+                    }
+                    when dc > 29 { bad = 1 }
+                    dist = dbase(dc) + gbits(dextra(dc))
+                    when dist > outn || dist <= 0 { bad = 1 }
+                    k = 0
+                    loop {
+                        when k >= ln || bad == 1 { break }
+                        put_out(peek(dsto + outn - dist))
+                        k = k + 1
+                    }
+                }
+            }
+        }
+        when bt >= 2 { bad = 1 }
+        when bf == 1 { fin = 1 }
+    }
+    -> 0
+}
+
+# ---- bit writer (LSB first) ----
+fn wbit v {
+    wacc = wacc + (v % 2) * p2(wn)
+    wn = wn + 1
+    when wn == 8 {
+        poke(wp, wacc)
+        wp = wp + 1
+        wacc = 0
+        wn = 0
+    }
+    -> 0
+}
+fn wbits v n {
+    i = 0
+    loop {
+        when i >= n { break }
+        wbit((v / p2(i)) % 2)
+        i = i + 1
+    }
+    -> 0
+}
+fn whuff code n {
+    i = n - 1
+    loop {
+        when i < 0 { break }
+        wbit((code / p2(i)) % 2)
+        i = i - 1
+    }
+    -> 0
+}
+fn wsym s {
+    when s <= 143 { whuff(48 + s, 8) }
+    when s >= 144 && s <= 255 { whuff(400 + s - 144, 9) }
+    when s >= 256 && s <= 279 { whuff(s - 256, 7) }
+    when s >= 280 { whuff(192 + s - 280, 8) }
+    ops = ops + 1
+    -> 0
+}
+fn emit_len ln {
+    s = 285
+    ex = 0
+    base = 258
+    when ln < 258 {
+        when ln <= 10 { s = 254 + ln }
+        otherwise {
+            s = 265
+            loop {
+                when s >= 284 { break }
+                nx = lbase(s + 1)
+                when nx > ln { break }
+                s = s + 1
+            }
+            ex = lextra(s)
+            base = lbase(s)
+        }
+    }
+    wsym(s)
+    when ex > 0 { wbits(ln - base, ex) }
+    -> 0
+}
+fn emit_dist d {
+    s = 0
+    loop {
+        when s >= 29 { break }
+        when dbase(s + 1) > d { break }
+        s = s + 1
+    }
+    whuff(s, 5)
+    ex = dextra(s)
+    when ex > 0 { wbits(d - dbase(s), ex) }
+    -> 0
+}
+# Greedy LZ77 over payload at pay (plen bytes), overlap-safe matching.
+fn deflate_fixed pay plen {
+    wbit(1)
+    wbits(1, 2)
+    pos = 0
+    loop {
+        when pos >= plen { break }
+        best = 0
+        bdist = 0
+        maxl = plen - pos
+        when maxl > 258 { maxl = 258 }
+        cand = pos - 32768
+        when cand < 0 { cand = 0 }
+        loop {
+            when cand >= pos || best >= maxl { break }
+            l = 0
+            loop {
+                when l >= maxl { break }
+                when peek(pay + cand + (l % (pos - cand))) != peek(pay + pos + l) { break }
+                l = l + 1
+            }
+            ops = ops + 1 + l
+            when l > best {
+                best = l
+                bdist = pos - cand
+            }
+            cand = cand + 1
+        }
+        when best >= 3 {
+            emit_len(best)
+            emit_dist(bdist)
+            pos = pos + best
+        } otherwise {
+            wsym(peek(pay + pos))
+            pos = pos + 1
+        }
+    }
+    wsym(256)
+    when wn != 0 {
+        poke(wp, wacc)
+        wp = wp + 1
+        wacc = 0
+        wn = 0
+    }
+    -> 0
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+mop = peek32(cp + 144)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+pay = surf + 4096
+arc = surf + 8192
+plen = 256
+fmt = 0
+ops = 0
+bad = 0
+gb = 0
+gbit_n = 0
+outn = 0
+zs = 0
+zlen = 0
+dsto = surf
+wacc = 0
+wn = 0
+wp = 0
+when magic == 1448232015 {
+    when mop == 4 {
+        zero(arc, 4096)
+        k = 0
+        loop {
+            when k >= plen { break }
+            v = 65 + k % 8
+            when k % 32 >= 24 { v = 48 + k % 10 }
+            when k % 64 == 63 { v = 10 }
+            poke(pay + k, v)
+            k = k + 1
+        }
+    }
+    hi = 0
+    when qual >= 3 && fast == 0 { hi = 1 }
+    crc = crc32(pay, plen)
+    ops = ops + plen
+    # local file header
+    poke(arc, 80)
+    poke(arc + 1, 75)
+    poke(arc + 2, 3)
+    poke(arc + 3, 4)
+    wr16(arc + 4, 20)
+    wr16(arc + 6, 0)
+    method = 0
+    when hi == 1 { method = 8 }
+    wr16(arc + 8, method)
+    wr16(arc + 10, 0)
+    wr16(arc + 12, 0)
+    wr32(arc + 14, crc)
+    wr16(arc + 26, 11)
+    wr16(arc + 28, 0)
+    put_name(arc + 30)
+    dstart = arc + 41
+    when hi == 1 {
+        wp = dstart
+        wacc = 0
+        wn = 0
+        deflate_fixed(pay, plen)
+        csize = wp - dstart
+    } otherwise {
+        k = 0
+        loop {
+            when k >= plen { break }
+            poke(dstart + k, peek(pay + k))
+            ops = ops + 1
+            k = k + 1
+        }
+        csize = plen
+    }
+    wr32(arc + 18, csize)
+    wr32(arc + 22, plen)
+    # central directory header
+    cd = dstart + csize
+    poke(cd, 80)
+    poke(cd + 1, 75)
+    poke(cd + 2, 1)
+    poke(cd + 3, 2)
+    wr16(cd + 4, 20)
+    wr16(cd + 6, 20)
+    wr16(cd + 8, 0)
+    wr16(cd + 10, method)
+    wr16(cd + 12, 0)
+    wr16(cd + 14, 0)
+    wr32(cd + 16, crc)
+    wr32(cd + 20, csize)
+    wr32(cd + 24, plen)
+    wr16(cd + 28, 11)
+    wr16(cd + 30, 0)
+    wr16(cd + 32, 0)
+    wr16(cd + 34, 0)
+    wr16(cd + 36, 0)
+    wr32(cd + 38, 0)
+    wr32(cd + 42, 0)
+    put_name(cd + 46)
+    # end of central directory
+    eo = cd + 57
+    poke(eo, 80)
+    poke(eo + 1, 75)
+    poke(eo + 2, 5)
+    poke(eo + 3, 6)
+    wr16(eo + 4, 0)
+    wr16(eo + 6, 0)
+    wr16(eo + 8, 1)
+    wr16(eo + 10, 1)
+    wr32(eo + 12, 57)
+    wr32(eo + 16, cd - arc)
+    wr16(eo + 20, 0)
+
+    # ---- unpack ----
+    zero(surf, 4096)
+    ok = 0
+    when peek(arc) == 80 && peek(arc + 1) == 75 && peek(arc + 2) == 3 && peek(arc + 3) == 4 {
+        rm = rd16(arc + 8)
+        rc = rd32(arc + 14)
+        rcs = rd32(arc + 18)
+        rus = rd32(arc + 22)
+        nl = rd16(arc + 26)
+        xl = rd16(arc + 28)
+        ds = arc + 30 + nl + xl
+        cdh = ds + rcs
+        eoc = cdh + 46 + rd16(cdh + 28)
+        when peek(cdh) == 80 && peek(cdh + 1) == 75 && peek(cdh + 2) == 1 && peek(cdh + 3) == 2 && rd32(cdh + 42) == 0 && rd16(cdh + 10) == rm {
+            when peek(eoc) == 80 && peek(eoc + 1) == 75 && peek(eoc + 2) == 5 && peek(eoc + 3) == 6 && rd16(eoc + 10) == 1 && rd32(eoc + 16) == cdh - arc {
+                when rus <= 4096 && rcs <= 4000 {
+                    when rm == 0 {
+                        k = 0
+                        loop {
+                            when k >= rus { break }
+                            poke(surf + k, peek(ds + k))
+                            ops = ops + 1
+                            k = k + 1
+                        }
+                        outn = rus
+                        ok = 1
+                    }
+                    when rm == 8 {
+                        zs = ds
+                        zlen = rcs
+                        gb = 0
+                        gbit_n = 0
+                        outn = 0
+                        dsto = surf
+                        bad = 0
+                        inflate()
+                        when bad == 0 && outn == rus { ok = 1 }
+                    }
+                    when ok == 1 && hi == 1 {
+                        got = crc32(surf, outn)
+                        ops = ops + outn * 2
+                        when got != rc { ok = 0 }
+                    }
+                    when ok == 1 && mop == 4 {
+                        k = 0
+                        loop {
+                            when k >= plen { break }
+                            when peek(surf + k) != peek(pay + k) { ok = 0 }
+                            k = k + 1
+                        }
+                        when outn != plen { ok = 0 }
+                    }
+                }
+            }
+        }
+    }
+    when ok == 1 { fmt = 8 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + plen)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, 0)
+    poke32(cp + 44, 0)
+    poke32(cp + 48, csize)
+    poke32(cp + 52, outn)
+    poke32(cp + 56, ops * 2 + plen)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

@@ -2636,6 +2636,70 @@ fn alg_bench {
         when fail == 0 { fail = 15 }
     }
 
+    poke32(app_pkg_desc(0), 0)
+    poke32(app_pkg_desc(1), 0)
+    sh16 = surf_create_dynamic(64, 48, 2, 0, 0)
+    a16 = surf_px_addr(sh16, 0)
+    img_go(sh16, "/apps/zip_tool.mf", 4)
+    f16 = app_last_mfmt
+    ohi16 = app_last_mops
+    ro16 = app_last_ro
+    q16_0 = fg_mod_hint_quality(1000)
+    q16_1 = fg_mod_bidir_feedback(1000, ohi16, 22000, 8)
+    img_go(sh16, "/apps/zip_tool.mf", 4)
+    flo16 = app_last_mfmt
+    olo16 = app_last_mops
+    q16_2 = fg_mod_bidir_feedback(1000, olo16, 6000, 8)
+    z16 = peek(a16) * 256 + peek(a16 + 255)
+    ro16 = ro16 * app_last_ro
+    img_go(sh16, "/apps/text_view.mf", 4)
+    f16t = app_last_mfmt * 1000000 + peek32(a16) * 1000 + peek32(a16 + 4)
+    ro16 = ro16 * app_last_ro
+    img_go(sh16, "/apps/hex_view.mf", 4)
+    f16h = app_last_mfmt * 1000000 + peek(a16) * 1000 + peek(a16 + 8)
+    ro16 = ro16 * app_last_ro
+    img_go(sh16, "/apps/sys_mon.mf", 4)
+    f16s = app_last_mfmt * 1000000 + peek(a16) * 1000 + peek(a16 + 1)
+    ro16 = ro16 * app_last_ro
+    surf_free(sh16)
+    us16 = fg_domain_pages_used(1000) + surf_space_pages_total()
+    cl16 = app_bg_clean()
+    out "  [16] vfs_util_suite zip="
+    out f16
+    out "/"
+    out flo16
+    out " q="
+    out q16_0
+    out "->"
+    out q16_1
+    out "->"
+    out q16_2
+    out " ops="
+    out ohi16
+    out "/"
+    out olo16
+    out " text="
+    out f16t
+    out " hex="
+    out f16h
+    out " mon="
+    out f16s
+    out " ro="
+    out ro16
+    out " used="
+    out us16
+    out " clean="
+    out cl16
+    out "\n"
+    ok16 = 1
+    when f16 != 8 || flo16 != 8 || ohi16 <= 0 || olo16 <= 0 || olo16 >= ohi16 || z16 != 16650 { ok16 = 0 }
+    when q16_0 != 3 || q16_1 != 2 || q16_2 != 3 || f16t != 9004002 || f16h != 11048058 { ok16 = 0 }
+    when f16s != 12086065 || ro16 != 1 || us16 != 0 || cl16 != 1 { ok16 = 0 }
+    when ok16 == 1 { out " PASS\n" } otherwise {
+        out " FAIL\n"
+        when fail == 0 { fail = 16 }
+    }
+
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"
