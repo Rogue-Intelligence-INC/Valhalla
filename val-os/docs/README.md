@@ -1,8 +1,10 @@
 # Val-OS 技术文档套件
 
-当前 A 测发布版本：**Val-OS v0.1.0-alpha.1**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.2**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
 
-> 代码基线：`Valhalla/val-os` 提交 `ad33770`（未知硬件自适应端到端闭环基准 `[32]`，新增 `fr_deregister`），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`。
+> 代码基线：Val-OS v0.1.0-alpha.2（在 `ad33770` 的 `[32]` 未知硬件自适应端到端闭环之上，新增 `val/fate_bidir.wave` 全局双向 Fate 优化与 `[33] fate_bidir_driver_opt`），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`（Wave v0.1.0-alpha.1）。
+>
+> v0.1.0-alpha.2 的第 3 层动态代码热特化槽位协议已预留，**默认关闭**；正常启动与运行不会触发代码动态重写。
 >
 > 本套件中的地址、ABI 偏移、模块名、函数名与基准描述均对照上述提交的源码整理。`[32]` 已在 `ad33770` 合入并通过 QEMU 全量验证，实测结果见 [`BENCHMARK_AND_VERIFICATION.md`](BENCHMARK_AND_VERIFICATION.md) §6.4。
 
@@ -18,7 +20,7 @@
 | [`MODULE_INVENTORY.md`](MODULE_INVENTORY.md) | `bare/` 与 `val/` 下全部 `.wave` 模块清单，按分层分组，列出职责、物理窗口或依赖，以及模块规格与登记 id |
 | [`DRIVER_AND_ADAPTATION_GUIDE.md`](DRIVER_AND_ADAPTATION_GUIDE.md) | Fate 自动识别、`driver.wave` 类匹配与通用兜底、`adapt.wave` 未知 PCI 设备驱动生成与端内编译、`fate_registry.wave` 被动发现、USB / 磁盘 / GPU / 网络驱动、统一 DMA 池与串行化 FIFO |
 | [`SECURITY_AND_CRYPTO_SPEC.md`](SECURITY_AND_CRYPTO_SPEC.md) | 五阶段 W^X Wave Collapse、Cert-Block、地址空间与域边界、账号与能力、双轨加密（Track 1 TLS 1.3、Track 2 自定义密码槽）、VPKG v1 签名与热更新 |
-| [`BENCHMARK_AND_VERIFICATION.md`](BENCHMARK_AND_VERIFICATION.md) | `RENDBENCH`、`APPBENCH`、`IMEBENCH`、`MODBENCH`、`ALGBENCH [1]`–`[32]` 的验证目标、通过条件与已保存的实测记录，含 `[32]` 未知硬件自适应端到端闭环的实测结果 |
+| [`BENCHMARK_AND_VERIFICATION.md`](BENCHMARK_AND_VERIFICATION.md) | `RENDBENCH`、`APPBENCH`、`IMEBENCH`、`MODBENCH`、`ALGBENCH [1]`–`[33]` 的验证目标、通过条件与已保存的实测记录，含 `[32]` 未知硬件自适应端到端闭环的实测结果 |
 
 ---
 

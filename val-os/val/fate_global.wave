@@ -13,6 +13,7 @@
 
 use val/fate_app
 use val/fate_registry
+use val/fate_bidir
 use val/fate_domain
 use val/gpu_equiv
 use val/llm_iface
@@ -303,6 +304,7 @@ fn fg_step reason {
     fa_self_optimize()
     fr_discover_and_enroll()
     fr_fate_loop_tick(fb_r64(gb + 16) + 1)
+    fbd_step()
     net_fate_adapt_tick()
     fr_harvest_all()
     disp_gov_sync()

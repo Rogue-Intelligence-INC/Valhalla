@@ -569,3 +569,123 @@ fn wc_ensure_resident cur_ep {
     }
     -> 0
 }
+# ── Layer 3 Wave Dynamic Code Hot-Specialization Slot Protocol (v0.1.0-alpha.2) ──
+# Control block at unused 0x2F0F200..0x2F0F2FF inside Wave Collapse page (magic 0x4C334853 "L3HS"):
+#   +0:magic +4:requests +8:staged +12:swaps +16:rollbacks
+#   +20:active_mod +24:active_sig +28:staging_slot +32:last_bin_hash +36:last_gen
+fn wc_l3_base -> 0x2F0F200
+
+fn wc_l3_ensure_init {
+    wc_ensure_init()
+    lb = wc_l3_base()
+    ? fb_r32(lb) == 0x4C334853 -> 1
+    i = 0
+    loop {
+        when i >= 64 { break }
+        fb_w64(lb + i, 0)
+        i = i + 8
+    }
+    fb_w32(lb + 28, 0xFFFFFFFF)
+    fb_w32(lb, 0x4C334853)
+    -> 1
+}
+
+fn wc_l3_begin mod_id skel_id profile_sig {
+    wc_l3_ensure_init()
+    ? fb_r32(wc_l3_base() + 40) == 0 -> 0 - 2
+    ? skel_id < 1 || skel_id > 5 -> 0 - 1
+    slot = wc_pick_staging()
+    ? slot < 0 -> 0 - 1
+    lb = wc_l3_base()
+    fb_w32(lb + 4, fb_r32(lb + 4) + 1)
+    fb_w32(lb + 20, mod_id)
+    fb_w32(lb + 24, profile_sig)
+    fb_w32(lb + 28, slot)
+    -> slot
+}
+
+# Bind /wavec.wave compiled binary hash + specialized constants into staging slot,
+# emit verified x86-64 fast-path under RW+NX, and run W^X verifier (RW+NX -> RX).
+fn wc_l3_stage_compiled slot skel_id bin_hash spec_k spec_b {
+    wc_l3_ensure_init()
+    ? fb_r32(wc_l3_base() + 40) == 0 -> 0
+    ? slot < 0 || slot > 1 -> 0
+    ? spec_k < 1 || spec_k > 64 -> 0
+    ? spec_b < 1 || spec_b > 512 -> 0
+    sd = wc_slot_desc(slot)
+    ? fb_r32(sd + 32) != 0 -> 0
+
+    wb = wc_base()
+    when fb_r32(wb + 12) == slot {
+        fb_w32(wb + 12, 0xFFFFFFFF)
+        fb_w64(wb + 24, 0)
+    }
+    fb_w64(sd + 24, 0)
+    fb_w32(sd + 40, 0)
+    fb_w32(sd + 36, 1)
+    fb_w32(sd + 0, 1)
+    fb_w32(sd + 4, skel_id)
+    fb_w64(sd + 48, fb_r64(vg_incumbent() + 40))
+    fb_w64(sd + 56, 0x8000000000000003)
+    fb_w32(sd + 64, spec_k)
+    fb_w32(sd + 68, 1)
+    fb_w32(sd + 72, 32)
+    fb_w32(sd + 76, 1)
+    fb_w32(sd + 88, bin_hash)
+
+    ca = fb_r64(sd + 8)
+    wc_w8(ca + 0, 0x48)
+    wc_w8(ca + 1, 0x69)
+    wc_w8(ca + 2, 0xC7)
+    wc_emit_u32(ca + 3, spec_k)
+    wc_w8(ca + 7, 0x48)
+    wc_w8(ca + 8, 0x05)
+    wc_emit_u32(ca + 9, spec_b)
+    wc_w8(ca + 13, 0xC3)
+    fb_w32(sd + 16, 14)
+
+    ? wc_verify_and_flip_rx(slot) != 1 -> 0
+    lb = wc_l3_base()
+    fb_w32(lb + 8, fb_r32(lb + 8) + 1)
+    fb_w32(lb + 32, bin_hash)
+    -> 1
+}
+
+fn wc_l3_swap slot apic_id {
+    wc_l3_ensure_init()
+    ? fb_r32(wc_l3_base() + 40) == 0 -> 0
+    ng = wc_publish(slot, apic_id)
+    ? ng <= 0 -> 0
+    lb = wc_l3_base()
+    fb_w32(lb + 12, fb_r32(lb + 12) + 1)
+    fb_w32(lb + 36, ng)
+    fb_w32(lb + 28, 0xFFFFFFFF)
+    -> ng
+}
+
+fn wc_l3_rollback {
+    wc_l3_ensure_init()
+    ok = wc_rollback()
+    ? ok != 1 -> 0
+    lb = wc_l3_base()
+    fb_w32(lb + 16, fb_r32(lb + 16) + 1)
+    -> 1
+}
+
+fn wc_l3_status off {
+    wc_l3_ensure_init()
+    -> fb_r32(wc_l3_base() + off)
+}
+
+fn wc_l3_enabled {
+    wc_l3_ensure_init()
+    -> fb_r32(wc_l3_base() + 40)
+}
+
+fn wc_l3_set_enabled en {
+    wc_l3_ensure_init()
+    v = 0
+    when en != 0 { v = 1 }
+    fb_w32(wc_l3_base() + 40, v)
+    -> v
+}

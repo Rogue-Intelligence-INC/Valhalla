@@ -1,0 +1,460 @@
+# Val-OS Global Software <-> Hardware Bidirectional Fate Optimization Bridge (v0.1.0-alpha.2).
+# Lives in zero-overlap FateBus physical window 0x2F5C000..0x2F5CFFF (4 KiB):
+#   0x2F5C000..0x2F5C07F  Header & Live Bidirectional Decisions (magic 0x46424431 "FBD1")
+#   0x2F5C100..0x2F5C2FF  8 Downward Software Intent Slots (64 B each)
+#                         0=VFS 1=RENDER 2=NET 3=APP 4=INF_VEIN(reserved) 5..7=DYNAMIC
+#   0x2F5C300..0x2F5C4FF  8 Upward Hardware Telemetry Slots (64 B each)
+#                         0=HW_DMA 1=ADAPT_DRV 2=BLK 3=NET 4=GPU 5..7=DYNAMIC
+#
+# Layer 1: Dynamic hardware/Space parameters (hw_batch, hw_poll_mode, hw_coalesce_us, hw_qdepth, d_eff)
+# Layer 2: Lock-free opgroup variant selection (drv_opgroup_var downward, sw_opgroup_var upward)
+# Layer 3: Profile stability detector feeding Wave Collapse + FateRegistry hot-specialization slots
+
+use bare/layout
+use val/fate_bus
+use val/space
+use val/fate_registry
+
+fn fbd_base -> 0x2F5C000
+fn fbd_intent_slot idx -> 0x2F5C100 + idx * 64
+fn fbd_hw_slot idx -> 0x2F5C300 + idx * 64
+
+fn fbd_ensure_init {
+    fb_ensure_init()
+    sp_ensure_init()
+    bb = fbd_base()
+    ? fb_r32(bb) == 0x46424431 -> 1
+
+    i = 0
+    loop {
+        when i >= 1280 { break }
+        fb_w64(bb + i, 0)
+        i = i + 8
+    }
+    fb_w32(bb + 4, 2)
+    fb_w32(bb + 24, 0)
+    fb_w32(bb + 28, 4)
+    fb_w32(bb + 32, 2)
+    fb_w32(bb + 36, 40)
+    fb_w32(bb + 40, 8)
+    fb_w32(bb + 44, 0)
+    fb_w32(bb + 48, 0)
+    fb_w32(bb + 52, 2)
+    fb_w32(bb + 56, 4)
+    fb_w32(bb + 60, 0)
+    fb_w32(bb + 64, 1000)
+    fb_w32(bb + 68, 0)
+    fb_w32(bb + 72, 0)
+    fb_w32(bb + 76, 0)
+    fb_w32(bb + 80, 0)
+    fb_w32(bb + 84, 0)
+    fb_w32(bb, 0x46424431)
+    -> 1
+}
+
+fn fbd_publish_intent slot mod_id intent_kind burst_size frame_pressure serial_demand weight {
+    fbd_ensure_init()
+    ? slot < 0 || slot >= 8 -> 0
+    bb = fbd_base()
+    s = fbd_intent_slot(slot)
+    fb_w32(s + 0, 1)
+    fb_w32(s + 4, mod_id)
+    fb_w32(s + 8, intent_kind)
+    fb_w32(s + 12, burst_size)
+    fb_w32(s + 16, frame_pressure)
+    fb_w32(s + 20, serial_demand)
+    w = weight
+    when w < 1 { w = 1 }
+    when w > 100 { w = 100 }
+    fb_w32(s + 24, w)
+    fb_w32(s + 28, fb_r32(bb + 8))
+    -> 1
+}
+
+fn fbd_clear_intent slot {
+    fbd_ensure_init()
+    ? slot < 0 || slot >= 8 -> 0
+    s = fbd_intent_slot(slot)
+    fb_w32(s + 0, 0)
+    fb_w32(s + 8, 0)
+    fb_w32(s + 12, 0)
+    fb_w32(s + 16, 0)
+    fb_w32(s + 20, 0)
+    -> 1
+}
+
+fn fbd_report_hw slot dev_id avg_ticks tail_ticks queue_wm err_rate throughput_ops {
+    fbd_ensure_init()
+    ? slot < 0 || slot >= 8 -> 0
+    bb = fbd_base()
+    s = fbd_hw_slot(slot)
+    fb_w32(s + 0, 1)
+    fb_w32(s + 4, dev_id)
+    fb_w32(s + 8, avg_ticks)
+    fb_w32(s + 12, tail_ticks)
+    fb_w32(s + 16, queue_wm)
+    fb_w32(s + 20, err_rate)
+    fb_w32(s + 24, throughput_ops)
+    fb_w32(s + 28, fb_r32(bb + 8))
+    -> 1
+}
+
+fn fbd_clear_hw slot {
+    fbd_ensure_init()
+    ? slot < 0 || slot >= 8 -> 0
+    s = fbd_hw_slot(slot)
+    fb_w32(s + 0, 0)
+    fb_w32(s + 8, 0)
+    fb_w32(s + 12, 0)
+    fb_w32(s + 16, 0)
+    fb_w32(s + 20, 0)
+    fb_w32(s + 24, 0)
+    -> 1
+}
+
+fn fbd_step {
+    fbd_ensure_init()
+    bb = fbd_base()
+
+    lat_w = 0
+    thr_w = 0
+    tot_w = 0
+    burst_sum = 0
+    max_fp = 0
+    max_ser = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        s = fbd_intent_slot(i)
+        when fb_r32(s + 0) != 0 {
+            ik = fb_r32(s + 8)
+            bs = fb_r32(s + 12)
+            fp = fb_r32(s + 16)
+            sd = fb_r32(s + 20)
+            w = fb_r32(s + 24)
+            when w < 1 { w = 1 }
+            tot_w = tot_w + w
+            burst_sum = burst_sum + bs * w
+            when ik == 1 { lat_w = lat_w + w }
+            when ik == 2 { thr_w = thr_w + w }
+            when fp > max_fp { max_fp = fp }
+            when sd > max_ser { max_ser = sd }
+        }
+        i = i + 1
+    }
+    avg_burst = 4
+    when tot_w > 0 { avg_burst = burst_sum / tot_w }
+
+    max_wm = 0
+    max_err = 0
+    max_tail = 0
+    i = 0
+    loop {
+        when i >= 8 { break }
+        s = fbd_hw_slot(i)
+        when fb_r32(s + 0) != 0 {
+            tt = fb_r32(s + 12)
+            wm = fb_r32(s + 16)
+            er = fb_r32(s + 20)
+            when wm > max_wm { max_wm = wm }
+            when er > max_err { max_err = er }
+            when tt > max_tail { max_tail = tt }
+        }
+        i = i + 1
+    }
+
+    regime = 0
+    when max_err >= 200 || max_wm >= 850 {
+        regime = 3
+    } otherwise {
+        when lat_w > thr_w || max_fp >= 600 || (tot_w > 0 && avg_burst <= 2) {
+            regime = 1
+        } otherwise {
+            when thr_w > lat_w || avg_burst >= 8 {
+                regime = 2
+            }
+        }
+    }
+
+    n_batch = 4
+    n_poll = 2
+    n_coal = 40
+    n_qdep = 8
+    n_drv = 0
+    sp_i = 500
+    sp_e = 500
+    sp_r = 500
+
+    when regime == 1 {
+        n_batch = 1
+        n_poll = 1
+        n_coal = 0
+        n_qdep = 4
+        n_drv = 0
+        sp_i = 820
+        sp_e = 320
+        sp_r = 260
+    }
+    when regime == 2 {
+        n_batch = 8
+        n_poll = 0
+        n_coal = 20
+        n_qdep = 16
+        n_drv = 1
+        sp_i = 340
+        sp_e = 840
+        sp_r = 420
+    }
+    when regime == 3 {
+        n_batch = 1
+        n_poll = 2
+        n_coal = 80
+        n_qdep = 2
+        n_drv = 2
+        sp_i = 280
+        sp_e = 260
+        sp_r = 900
+    }
+    when max_ser > 0 && regime != 3 {
+        n_qdep = 4
+        when n_batch > 4 { n_batch = 4 }
+    }
+
+    down_chg = 0
+    when n_batch != fb_r32(bb + 28) || n_poll != fb_r32(bb + 32) || n_drv != fb_r32(bb + 44) || n_qdep != fb_r32(bb + 40) {
+        down_chg = 1
+    }
+    fb_w32(bb + 24, regime)
+    fb_w32(bb + 28, n_batch)
+    fb_w32(bb + 32, n_poll)
+    fb_w32(bb + 36, n_coal)
+    fb_w32(bb + 40, n_qdep)
+    fb_w32(bb + 44, n_drv)
+    when down_chg != 0 {
+        fb_w32(bb + 16, fb_r32(bb + 16) + 1)
+    }
+
+    sp_solve_four_elements(0, sp_i, sp_e, sp_r)
+    deff = fb_r32(sp_desc(0) + 80)
+    when deff < 1000 { deff = 1000 }
+    fb_w32(bb + 64, deff)
+
+    n_sw = 0
+    n_tier = 2
+    n_merge = 4
+    n_route = 0
+    when max_err >= 200 || max_wm >= 850 {
+        n_sw = 2
+        n_tier = 1
+        n_merge = 1
+        n_route = 0
+    } otherwise {
+        when regime == 2 && max_wm < 700 {
+            n_sw = 1
+            n_tier = 2
+            n_merge = 16
+            n_route = 1
+        } otherwise {
+            when regime == 1 && max_wm < 600 {
+                n_sw = 0
+                n_tier = 3
+                n_merge = 1
+                n_route = 0
+            }
+        }
+    }
+
+    up_chg = 0
+    when n_sw != fb_r32(bb + 48) || n_tier != fb_r32(bb + 52) || n_merge != fb_r32(bb + 56) || n_route != fb_r32(bb + 60) {
+        up_chg = 1
+    }
+    fb_w32(bb + 48, n_sw)
+    fb_w32(bb + 52, n_tier)
+    fb_w32(bb + 56, n_merge)
+    fb_w32(bb + 60, n_route)
+    when up_chg != 0 {
+        fb_w32(bb + 20, fb_r32(bb + 20) + 1)
+    }
+
+    sig = (regime << 8) | (n_drv << 4) | n_sw
+    prev_sig = fb_r32(bb + 72)
+    st_ep = fb_r32(bb + 68)
+    when sig == prev_sig && regime != 3 && regime != 0 {
+        st_ep = st_ep + 1
+    } otherwise {
+        st_ep = 1
+        fb_w32(bb + 72, sig)
+        fb_w32(bb + 80, 0)
+    }
+    fb_w32(bb + 68, st_ep)
+    when fb_r32(bb + 84) != 0 && st_ep >= 3 && regime != 3 && regime != 0 {
+        when fb_r32(bb + 80) == 0 {
+            fb_w32(bb + 80, 1)
+            fb_w32(bb + 76, fb_r32(bb + 76) + 1)
+        }
+    }
+
+    ep = fb_r64(bb + 8) + 1
+    fb_w64(bb + 8, ep)
+    -> regime
+}
+
+fn fbd_regime {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 24)
+}
+fn fbd_hw_batch {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 28)
+}
+fn fbd_hw_poll_mode {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 32)
+}
+fn fbd_hw_coalesce_us {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 36)
+}
+fn fbd_hw_queue_depth {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 40)
+}
+fn fbd_drv_variant {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 44)
+}
+fn fbd_sw_variant {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 48)
+}
+fn fbd_sw_render_tier {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 52)
+}
+fn fbd_sw_io_merge {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 56)
+}
+fn fbd_sw_compute_route {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 60)
+}
+fn fbd_down_switches {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 16)
+}
+fn fbd_up_switches {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 20)
+}
+fn fbd_l3_stable {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 68)
+}
+fn fbd_l3_sig {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 72)
+}
+fn fbd_l3_ready {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 80)
+}
+
+fn fbd_reset_dynamic {
+    fbd_ensure_init()
+    i = 0
+    loop {
+        when i >= 8 { break }
+        fbd_clear_intent(i)
+        fbd_clear_hw(i)
+        i = i + 1
+    }
+    fbd_step()
+    -> 1
+}
+
+fn fbd_l3_enabled {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 84)
+}
+
+fn fbd_l3_set_enabled en {
+    fbd_ensure_init()
+    v = 0
+    when en != 0 { v = 1 }
+    fb_w32(fbd_base() + 84, v)
+    when v == 0 { fb_w32(fbd_base() + 80, 0) }
+    -> v
+}
+
+# ── Layer 3 Module-Scoped Hot-Specialization Tracking (FateBus 0x2F5C500..0x2F5C8BF, 30 x 32 B) ──
+fn fr_l3_slot idx -> 0x2F5C500 + idx * 32
+
+fn fr_l3_enabled {
+    fbd_ensure_init()
+    -> fb_r32(fbd_base() + 84)
+}
+
+fn fr_l3_set_enabled en {
+    -> fbd_l3_set_enabled(en)
+}
+
+fn fr_l3_request mod_id profile_sig stable_epochs {
+    fbd_ensure_init()
+    ? fb_r32(fbd_base() + 84) == 0 -> 0
+    idx = fr_find(mod_id)
+    ? idx < 0 || stable_epochs < 3 -> 0
+    s = fr_l3_slot(idx)
+    fb_w32(s + 0, 1)
+    fb_w32(s + 4, profile_sig)
+    fb_w32(s + 8, stable_epochs)
+    reqs = fb_r32(s + 20) + 1
+    fb_w32(s + 20, reqs)
+    -> reqs
+}
+
+fn fr_l3_stage mod_id slot {
+    fbd_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    s = fr_l3_slot(idx)
+    fb_w32(s + 0, 2)
+    fb_w32(s + 16, slot)
+    -> 1
+}
+
+fn fr_l3_activate mod_id gen slot {
+    fbd_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    s = fr_l3_slot(idx)
+    fb_w32(s + 0, 3)
+    fb_w32(s + 12, gen)
+    fb_w32(s + 16, slot)
+    fb_w32(s + 24, fb_r32(s + 24) + 1)
+    -> gen
+}
+
+fn fr_l3_rollback_note mod_id {
+    fbd_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    s = fr_l3_slot(idx)
+    fb_w32(s + 0, 4)
+    fb_w32(s + 28, fb_r32(s + 28) + 1)
+    -> fb_r32(s + 28)
+}
+
+fn fr_l3_state_of mod_id {
+    fbd_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_l3_slot(idx) + 0)
+}
+
+fn fr_l3_gen_of mod_id {
+    fbd_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    -> fb_r32(fr_l3_slot(idx) + 12)
+}

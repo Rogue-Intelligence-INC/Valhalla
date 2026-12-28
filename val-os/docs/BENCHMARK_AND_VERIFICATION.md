@@ -45,7 +45,7 @@ algbench
 flowchart LR
     B["build.ps1"] --> C["check.ps1 模块化回归"]
     C --> Q["QEMU 启动并登录"]
-    Q --> R["rendbench"] --> A["appbench"] --> I["imebench"] --> M["modbench"] --> G["algbench [1]..[32]"]
+    Q --> R["rendbench"] --> A["appbench"] --> I["imebench"] --> M["modbench"] --> G["algbench [1]..[33]"]
     G --> E{"EXCEPTIONS=0 且 LEFTOVER_PROCS=0 且无 EXC"}
     E -- 是 --> P["验收通过"]
     E -- 否 --> F["定位失败项"]
@@ -121,7 +121,7 @@ RENDBENCH hash_ultra=1269139899 hash_noblur=1504786897 hash_fast=351077632 hash_
 
 ---
 
-## 6. ALGBENCH `[1]`–`[32]`
+## 6. ALGBENCH `[1]`–`[33]`
 
 ### 6.1 `[1]`–`[26]`
 
@@ -217,6 +217,42 @@ RENDBENCH hash_ultra=1269139899 hash_noblur=1504786897 hash_fast=351077632 hash_
 
 `ad33770` 全量验证：`build.ps1` 零报错，产物 `out/val.wave` 为 3,668,982 B，`out/valkern.bin` 为 588,272 B，`out/valos.img` 为 41,016,320 B；`RENDBENCH`（`pixels_full=7200`、`hash_ultra=1269139899`，与基线一致）、`APPBENCH`、`IMEBENCH`、`MODBENCH`、`ALGBENCH [1]`–`[32]` 全部 PASS，`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`。
 
+
+### 6.5 `[33] fate_bidir_driver_opt`（Val-OS v0.1.0-alpha.2）
+
+验证目标：功能级多变体自适应驱动合成、全局软件 ↔ 硬件双向 Fate 优化相对静态基线的同场对照，以及默认关闭的第 3 层热特化槽位协议。
+
+1. **功能级多变体驱动合成**：定位真实 QEMU `edu`（`1234:11e8`），`ad_gen_func_drv_v2` 按 `fbd_drv_variant()`、`fbd_hw_batch()`、`fbd_hw_poll_mode()` 生成驱动源码，端内 `/wavec.wave` 编译并在 Ring-3 运行，校验 24 B `FDRV` 回执（`fact=120`、变体操作数 3、`struct` 大小 20）。
+2. **静态基线 vs Fate 双向自适应**：在低延迟小突发、高吞吐流式、注入故障与背压及恢复三种阶段下，分别测量固定参数静态路径与自适应路径的耗时和尾延迟，并统计下行 / 上行切换次数。
+3. **第 3 层槽位协议**：确认 `fbd` / `wc` / `fr` 三处第 3 层开关默认关闭且稳定轮次后仍空闲；临时显式打开，`ad_gen_l3_spec_v2` 生成特化源码，端内编译运行，经 `wc_l3_*` 入槽、切换、执行与回滚，`fr_l3_*` 跟踪状态；结束时恢复默认关闭并清理临时文件与登记。
+
+实测结果（Val-OS v0.1.0-alpha.2 全量 5 组基准复跑）：
+
+```text
+[33] fate_bidir_driver_opt edu= 1 fdrv= 1 fact= 120 st_t= 97 ad_t= 28 gain%= 71 tail= 2 -> 2 dsw= 3 usw= 3 l3_off= 1 l3_g= 4 l3_v= 89 rb= 1 inv= 0 ro= 1 used= 0 clean= 1 PASS
+```
+
+| 字段 | 实测 | 含义 |
+|---|---|---|
+| `edu` | 1 | 找到真实的 QEMU `edu` 设备 |
+| `fdrv` / `fact` | 1 / 120 | 功能级多变体驱动端内编译、Ring-3 运行并写出正确 `FDRV` 回执 |
+| `st_t` / `ad_t` | 97 / 28 | 静态基线路径与 Fate 双向自适应路径的总耗时（tick） |
+| `gain%` | 71 | 自适应路径相对静态基线的耗时降幅 |
+| `tail` | 2 → 2 | 静态路径与自适应路径的尾延迟，自适应路径未变差 |
+| `dsw` / `usw` | 3 / 3 | 下行（软件 → 硬件）与上行（硬件 → 软件）各发生 3 次切换 |
+| `l3_off` | 1 | 第 3 层热特化默认关闭 |
+| `l3_g` / `l3_v` | 4 / 89 | 显式打开后热特化槽切换到的代际与执行结果 |
+| `rb` | 1 | 回滚到上一代成功 |
+| `inv` / `ro` / `used` / `clean` | 0 / 1 / 0 / 1 | 无失败项，桥页只读，资源释放，后台清理完成 |
+
+Val-OS v0.1.0-alpha.2 全量验证：`build.ps1` 零报错，产物 `out/val.wave` 为 3,744,288 B，`out/valkern.bin` 为 588,272 B，`out/valos.img` 为 41,120,256 B。QEMU 配置为 `-m 256M -vga std -smp 4`、AC97、`virtio-gpu-pci`、`qemu-xhci`、`edu`、e1000 用户网络，宿主 `wave_gpud.exe` 在 5577 监听供客户机经 `10.0.2.2:5577` 访问，宿主更新服务在 5580 监听。结果：`RENDBENCH PASS`（`hash_ultra=1269139899`，与基线一致）、`APPBENCH PASS`、`IMEBENCH PASS`、`MODBENCH PASS`、`ALGBENCH PASS`，`[1]`–`[33]` 全部 PASS，其中 `[28]`、`[31]`、`[32]`、`[33]` 均为 PASS；串口无异常输出，结束后 `LEFTOVER_PROCS=0`。
+
+```text
+[31] fate_wavec_selfhost src= 302 wr= 0 cc= 0 out= 1410 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS
+[32] fate_unknown_hw_closed_loop unk= 1 scan= 1 src= 1019 cc= 0 run= 0 live= 1 fr_b= 415 -> 479 heal= 4 dereg= 1 mode= 1 mmu= 1 sp= 1 dom= 1 inv= 0 ro= 1 used= 0 clean= 1 PASS
+[33] fate_bidir_driver_opt edu= 1 fdrv= 1 fact= 120 st_t= 97 ad_t= 28 gain%= 71 tail= 2 -> 2 dsw= 3 usw= 3 l3_off= 1 l3_g= 4 l3_v= 89 rb= 1 inv= 0 ro= 1 used= 0 clean= 1 PASS
+```
+
 ---
 
 ## 7. 结束汇总
@@ -232,7 +268,7 @@ G3 SERIAL i=1 e=3 r=2 gen=125 vscore=1513 res=1250 inv=0
 ALGBENCH PASS
 ```
 
-该记录产生于 `[27]`–`[31]` 加入之前，因此只覆盖到 `[26]`。当前代码的 `algbench` 会继续执行到 `[32]`。
+该记录产生于 `[27]`–`[31]` 加入之前，因此只覆盖到 `[26]`。当前代码的 `algbench` 会继续执行到 `[33]`。
 
 ---
 

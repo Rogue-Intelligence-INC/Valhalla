@@ -180,10 +180,27 @@ flowchart TD
     K --> L["fg_publish_global_policy(deff, alive)：P-DoubleBuf 四步发布"]
     L --> M["fa_self_optimize：Fate-2 自优化"]
     M --> N["fr_discover_and_enroll + fr_fate_loop_tick"]
-    N --> O["net_fate_adapt_tick / fr_harvest_all / disp_gov_sync / lf_step(3)"]
+    N --> FB["fbd_step：全局软件 ↔ 硬件双向优化（v0.1.0-alpha.2）"]
+    FB --> O["net_fate_adapt_tick / fr_harvest_all / disp_gov_sync / lf_step(3)"]
     O --> P["空闲时 sp_offload_idle(2) / sp_ensure_resident(1)"]
     P --> Q["fg_sync_cert"]
 ```
+
+### 4.3 全局双向 Fate 优化桥 `val/fate_bidir.wave`（Val-OS v0.1.0-alpha.2）
+
+`fg_step` 在 `fr_fate_loop_tick` 之后调用 `fbd_step()`，把上层软件意图与底层硬件实测放进同一个闭环：
+
+- **向下（软件意图 → 硬件与驱动形态）**：VFS、渲染、网络、应用运行时通过 `fbd_publish_intent(slot, ...)` 写入下行意图槽（`0=VFS 1=RENDER 2=NET 3=APP 4=INF_VEIN` 预留 `5..7=DYNAMIC`），包括延迟敏感 / 吞吐优先、突发大小、帧压力与强有序需求。`fbd_step` 据此选择第 1 层参数（`hw_batch`、`hw_poll_mode`、`hw_coalesce_us`、`hw_qdepth`、Space 密度）和第 2 层驱动 `opgroup` 变体（`fbd_drv_variant`）。`val/hw.wave` 的 `hw_bidir_sync()` 同步这些参数，并回写 DMA 队列水位、顺序错误与操作计数。
+- **向上（硬件实测 → 软件与全局调度）**：`fbd_report_hw(slot, ...)` 写入上行遥测槽（`0=HW_DMA 1=ADAPT_DRV 2=BLK 3=NET 4=GPU 5..7=DYNAMIC`），包括平均 / 尾延迟、队列水位、错误率与吞吐。`fbd_step` 据此调整软件侧 `opgroup` 变体（`fbd_sw_variant`）、渲染档位（`fbd_sw_render_tier`）、I/O 合并粒度（`fbd_sw_io_merge`）与计算路由（`fbd_sw_compute_route`）；`val/alg_group.wave` 新增 G5 `ALG_BIDIR_HW` 组投影硬件批量、轮询模式与驱动变体。`inf-vein` 只保留接入槽位，不在此实现其自身能力。
+- **第 3 层：动态代码热特化槽位协议（默认关闭）**：`fbd_step` 只统计画像稳定轮次（`fbd_l3_stable` / `fbd_l3_sig`）。热特化开关 `fbd_l3_enabled`、`wc_l3_enabled`、`fr_l3_enabled` 默认均为 0，关闭时 `fbd_l3_ready()` 为 0，`wc_l3_begin` 与 `fr_l3_request` 不接受请求，不会现场重写代码。显式打开后，协议依次为：`fr_l3_request` 登记 → `ad_gen_l3_spec_v2` 生成特化源码并由端内 `/wavec.wave` 编译 → `wc_l3_begin` / `wc_l3_stage_compiled` 放入 Wave Collapse 槽并做 W^X 校验 → `wc_l3_swap` 经 P-DoubleBuf 原子切换 → `wc_l3_rollback` 回滚到上一代，`fr_l3_rollback_note` 记录回滚。
+
+| 物理范围 | 内容 | 所有者 |
+|---|---|---|
+| `0x2F5C000..0x2F5C07F` | 双向桥头部与实时决策（魔数 `0x46424431` “FBD1”）：第 1 层参数、驱动 / 软件变体、上下行切换计数、第 3 层稳定度与开关（`+84`，默认 0） | `val/fate_bidir.wave`（`fbd_base`） |
+| `0x2F5C100..0x2F5C2FF` | 8 个下行软件意图槽，各 64 B | `val/fate_bidir.wave`（`fbd_intent_slot`） |
+| `0x2F5C300..0x2F5C4FF` | 8 个上行硬件遥测槽，各 64 B | `val/fate_bidir.wave`（`fbd_hw_slot`） |
+| `0x2F5C500..0x2F5C8BF` | 第 3 层按模块热特化跟踪，30 × 32 B | `val/fate_bidir.wave`（`fr_l3_slot`） |
+| `0x2F0F200..0x2F0F2FF` | Wave Collapse 内的第 3 层控制块（魔数 `0x4C334853` “L3HS”，开关 `+40`，默认 0） | `val/collapse.wave`（`wc_l3_base`） |
 
 ### 4.2 P-DoubleBuf 四步发布协议
 
@@ -321,6 +338,7 @@ flowchart LR
 | `0x2F50000..0x2F547FF` | Space 根（“SPAC”）、32 个逻辑空间描述符（`+0x100` 起，各 128 B）、256 个 extent（`+0x2000` 起，各 32 B）、卸载元数据 `0x2F54000..0x2F547FF` | `val/space.wave` |
 | `0x2F54800..0x2F557FF` | FateRegistry：头 `0x2F54800..0x2F5487F`（魔数 `0x46524547` “FREG”），30 个模块描述符 `0x2F54880 + idx*128` | `val/fate_registry.wave` |
 | `0x2F55800..0x2F55FFF` | 发现事件历史环（“FEVT”，32 B 头 + 24 × 80 B 记录） | `val/fate_registry.wave` |
+| `0x2F5C000..0x2F5CFFF` | 全局双向 Fate 优化桥（“FBD1”）：头部与决策、8 个下行意图槽、8 个上行遥测槽、第 3 层模块跟踪（默认关闭），见 §4.3 | `val/fate_bidir.wave` |
 | `0x2F56000..0x2F5BFFF` | Virtio-Serial RX / TX virtqueue | `val/gpu_transport.wave` |
 | `0x2F5FF00..0x2F5FF3F` | vring 元数据 | `val/gpu_transport.wave` |
 | `0x2F60000..0x2FFFFFF` | Space 物理块后备池（640 KiB = 160 × 4 KiB） | `val/space.wave` |

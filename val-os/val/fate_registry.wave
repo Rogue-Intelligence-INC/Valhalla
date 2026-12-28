@@ -204,6 +204,7 @@ fn fr_deregister mod_id {
         poke64(last_o + j, 0)
         j = j + 8
     }
+    when fb_r32(0x2F5C000) == 0x46424431 { fb_w64(0x2F5C500 + idx * 32, 0) }
     fb_w32(rb + 8, cnt - 1)
     -> 1
 }

@@ -933,3 +933,31 @@ fn dma_bind_net_queues {
     when w != 0 { fq_register_quiet(32, 7, w, 20480) }
     -> dma_owner_queues(16) + dma_owner_queues(32)
 }
+
+# ── Layer 1 Bidirectional Hardware Queue/DMA Parameter Sync (v0.1.0-alpha.2) ──
+hw_dyn_batch = 4
+hw_dyn_poll = 2
+hw_dyn_coal_us = 40
+hw_dyn_qdepth = 8
+
+fn hw_bidir_sync {
+    when fb_r32(0x2F5C000) == 0x46424431 {
+        hw_dyn_batch = fb_r32(0x2F5C000 + 28)
+        hw_dyn_poll = fb_r32(0x2F5C000 + 32)
+        hw_dyn_coal_us = fb_r32(0x2F5C000 + 36)
+        hw_dyn_qdepth = fb_r32(0x2F5C000 + 40)
+        wm = (dma_depth * 1000) / 16
+        when wm > 1000 { wm = 1000 }
+        fb_w32(0x2F5C300 + 0, 1)
+        fb_w32(0x2F5C300 + 4, 1)
+        fb_w32(0x2F5C300 + 16, wm)
+        fb_w32(0x2F5C300 + 20, sf_order_err * 250)
+        fb_w32(0x2F5C300 + 24, dma_q_ops)
+    }
+    -> hw_dyn_batch
+}
+
+fn hw_cur_batch -> hw_dyn_batch
+fn hw_cur_poll -> hw_dyn_poll
+fn hw_cur_coal_us -> hw_dyn_coal_us
+fn hw_cur_qdepth -> hw_dyn_qdepth

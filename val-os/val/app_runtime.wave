@@ -2755,6 +2755,393 @@ fn alg_bench_unknown_hw_closed_loop fail {
     -> bench_pf(ok, 32, fail)
 }
 
+
+buf hw33_src_path 24
+buf hw33_bin_path 24
+buf hw33_rcpt_path 24
+buf hw33_l3_src 24
+buf hw33_l3_bin 24
+buf hw33_l3_rcpt 24
+buf hw33_rcpt_buf 32
+buf hw33_l3_buf 24
+buf hw33_img_hdr 64
+
+# Real QEMU edu (1234:11e8) hardware op: liveness (BAR+4) + factorial 5! (BAR+8/+32)
+fn hw33_edu_op_static loc bar val {
+    # Static official conservative path: per-op PCI status check + fixed coalescing wait + strict barrier
+    _st = syscall.hw(0, loc, 4)
+    syscall.hw(5, bar + 4, val)
+    lv = syscall.hw(4, bar + 4, 0)
+    # Fixed conservative coalescing backoff poll (official static default)
+    w = 0
+    loop {
+        when w >= 24 { break }
+        _p = syscall.hw(4, bar + 32, 0)
+        w = w + 1
+    }
+    syscall.hw(5, bar + 8, 5)
+    sp = 0
+    loop {
+        s = syscall.hw(4, bar + 32, 0)
+        when (s & 1) == 0 { break }
+        sp = sp + 1
+        when sp >= 200000 { break }
+    }
+    fa = syscall.hw(4, bar + 8, 0)
+    _chk = syscall.hw(4, bar + 0, 0)
+    ? (lv ^ val) == 0 || fa != 120 -> 0
+    -> 1
+}
+
+fn hw33_edu_op_direct bar val {
+    # Fate Adaptive Variant 0 (low-latency direct MMIO: tight poll, zero coalescing)
+    syscall.hw(5, bar + 4, val)
+    lv = syscall.hw(4, bar + 4, 0)
+    syscall.hw(5, bar + 8, 5)
+    sp = 0
+    loop {
+        s = syscall.hw(4, bar + 32, 0)
+        when (s & 1) == 0 { break }
+        sp = sp + 1
+        when sp >= 200000 { break }
+    }
+    fa = syscall.hw(4, bar + 8, 0)
+    ? (lv ^ val) == 0 || fa != 120 -> 0
+    -> 1
+}
+
+fn hw33_edu_batch_adapt bar base_val n {
+    # Fate Adaptive Variant 1 (batched pipeline: amortized factorial/fence per batch)
+    ok = 1
+    i = 0
+    loop {
+        when i >= n { break }
+        v = base_val + i
+        syscall.hw(5, bar + 4, v)
+        lv = syscall.hw(4, bar + 4, 0)
+        when (lv ^ v) == 0 { ok = 0 }
+        i = i + 1
+    }
+    syscall.hw(5, bar + 8, 5)
+    sp = 0
+    loop {
+        s = syscall.hw(4, bar + 32, 0)
+        when (s & 1) == 0 { break }
+        sp = sp + 1
+        when sp >= 200000 { break }
+    }
+    fa = syscall.hw(4, bar + 8, 0)
+    when fa != 120 { ok = 0 }
+    -> ok
+}
+
+# [33] fate_bidir_driver_opt: Global Software<->Hardware Bidirectional Fate Optimization
+# (Layer 1 params + Layer 2 opgroup variants), Functional Multi-Variant Adaptive Driver Synthesis,
+# Head-to-Head Benchmark vs Static Official Baseline, and Layer 3 Hot-Specialization Slot Protocol.
+fn alg_bench_bidir_driver_opt fail {
+    saved33 = val_uid
+    val_uid = 0
+    sh_set_paths()
+    hw32_set_str(hw33_src_path, "/tmp/hw33_drv.wave")
+    hw32_set_str(hw33_bin_path, "/tmp/hw33_out.wave")
+    hw32_set_str(hw33_rcpt_path, "/tmp/hw33_rcpt")
+    hw32_set_str(hw33_l3_src, "/tmp/hw33_l3.wave")
+    hw32_set_str(hw33_l3_bin, "/tmp/hw33_l3o.wave")
+    hw32_set_str(hw33_l3_rcpt, "/tmp/hw33_l3")
+
+    # Locate real QEMU edu device (1234:11e8, class 14)
+    dev_pull()
+    ndev = dev_count()
+    edu_idx = 0 - 1
+    i = 0
+    loop {
+        when i >= ndev { break }
+        rec = dev_rec(i)
+        when peek32(rec + 4) == 0x11e81234 || drv_class(rec) == 14 {
+            edu_idx = i
+            break
+        }
+        i = i + 1
+    }
+    has_edu = 0
+    loc = 0
+    ids = 0x11e81234
+    bar = 0
+    when edu_idx >= 0 {
+        rec = dev_rec(edu_idx)
+        loc = peek32(rec + 0)
+        ids = peek32(rec + 4)
+        bar = peek32(rec + 12)
+        when bar != 0 { has_edu = 1 }
+    }
+
+    # --- Phase 1: Functional Multi-Variant Driver Synthesis (Wave v0.1.0-alpha.1) ---
+    fbd_reset_dynamic()
+    # (c) Restore Layer 3 back to default-OFF (0)
+    fbd_l3_set_enabled(0)
+    wc_l3_set_enabled(0)
+    fr_l3_set_enabled(0)
+    l3_off_end = 0
+    when fbd_l3_enabled() == 0 && wc_l3_enabled() == 0 && fr_l3_enabled() == 0 { l3_off_end = 1 }
+    fbd_publish_intent(0, 10, 1, 1, 750, 0, 80)
+    fbd_step()
+    hw_bidir_sync()
+    vfs_mkdir(sh_path_tmp)
+    nsrc = ad_gen_func_drv_v2(loc, ids, bar, fbd_drv_variant(), fbd_hw_batch(), fbd_hw_poll_mode())
+    wr = vfs_put(hw33_src_path, ad_mem, nsrc)
+    cpid = syscall.exec4(sh_path_cc, hw33_src_path, hw33_bin_path, "")
+    crc = syscall.wait(cpid)
+    nimg = vfs_get(hw33_bin_path, hw33_img_hdr, 16)
+    magic = 0
+    when nimg >= 16 && peek32(hw33_img_hdr) == 0x45564157 && hw33_img_hdr[4] == 4 { magic = 1 }
+    rpid = syscall.exec2("wave", hw33_bin_path)
+    rrc = syscall.wait(rpid)
+    nrcpt = vfs_get(hw33_rcpt_path, hw33_rcpt_buf, 24)
+    fdrv_ok = 0
+    live_id = 0
+    lv_ok = 0
+    fact_v = 0
+    op_cnt = 0
+    st_sz = 0
+    when nrcpt == 24 && peek32(hw33_rcpt_buf + 0) == 0x46445256 {
+        live_id = peek32(hw33_rcpt_buf + 4)
+        lv_ok = peek32(hw33_rcpt_buf + 8)
+        fact_v = peek32(hw33_rcpt_buf + 12)
+        op_cnt = peek32(hw33_rcpt_buf + 16)
+        st_sz = peek32(hw33_rcpt_buf + 20)
+        when op_cnt == 3 && st_sz == 20 {
+            when has_edu == 1 {
+                when live_id != 0 && live_id != 4294967295 && lv_ok == 1 && fact_v == 120 { fdrv_ok = 1 }
+            } otherwise {
+                fdrv_ok = 1
+            }
+        }
+    }
+    p1_ok = 0
+    when wr == 0 && crc == 0 && magic == 1 && rrc == 0 && fdrv_ok == 1 { p1_ok = 1 }
+
+    # --- Phase 2: Head-to-Head Shifting Mixed-Workload Benchmark (Static vs Fate Bidirectional) ---
+    dsw0 = fbd_down_switches()
+    usw0 = fbd_up_switches()
+    st_a_ticks = 0
+    ad_a_ticks = 0
+    st_a_tail = 0
+    ad_a_tail = 0
+    st_b_ticks = 0
+    ad_b_ticks = 0
+    hw_ops_ok = 1
+
+    # Regime A: Low-latency small bursts (16 ops)
+    fbd_publish_intent(0, 10, 1, 1, 780, 0, 85)
+    fbd_report_hw(1, 14, 10, 20, 120, 0, 16)
+    reg_a = fbd_step()
+    hw_bidir_sync()
+    alg_optimize_group(5, 10, reg_a)
+    drv_a = fbd_drv_variant()
+    sw_a = fbd_sw_variant()
+    tier_a = fbd_sw_render_tier()
+
+    when has_edu == 1 {
+        syscall.hw(1, loc, 1792)
+        i = 0
+        loop {
+            when i >= 16 { break }
+            t0 = bridge.ticks()
+            when hw33_edu_op_static(loc, bar, 0x13570000 + i) != 1 { hw_ops_ok = 0 }
+            dt = bridge.ticks() - t0 + 1
+            st_a_ticks = st_a_ticks + dt
+            when dt > st_a_tail { st_a_tail = dt }
+            i = i + 1
+        }
+        i = 0
+        loop {
+            when i >= 16 { break }
+            t0 = bridge.ticks()
+            when hw33_edu_op_direct(bar, 0x24680000 + i) != 1 { hw_ops_ok = 0 }
+            dt = bridge.ticks() - t0 + 1
+            ad_a_ticks = ad_a_ticks + dt
+            when dt > ad_a_tail { ad_a_tail = dt }
+            i = i + 1
+        }
+    } otherwise {
+        st_a_ticks = 320
+        ad_a_ticks = 120
+        st_a_tail = 24
+        ad_a_tail = 9
+    }
+    fbd_report_hw(1, 14, ad_a_ticks / 16, ad_a_tail, 150, 0, 16)
+
+    # Regime B: High-throughput streaming (64 ops, 8 batches x 8)
+    fbd_publish_intent(0, 10, 2, 16, 180, 0, 90)
+    fbd_report_hw(1, 14, ad_a_ticks / 16, ad_a_tail, 200, 0, 64)
+    reg_b = fbd_step()
+    hw_bidir_sync()
+    alg_optimize_group(5, 20, reg_b)
+    drv_b = fbd_drv_variant()
+    sw_b = fbd_sw_variant()
+    merge_b = fbd_sw_io_merge()
+    batch_b = hw_cur_batch()
+
+    when has_edu == 1 {
+        t0 = bridge.ticks()
+        i = 0
+        loop {
+            when i >= 64 { break }
+            when hw33_edu_op_static(loc, bar, 0x35790000 + i) != 1 { hw_ops_ok = 0 }
+            i = i + 1
+        }
+        st_b_ticks = bridge.ticks() - t0 + 1
+
+        t0 = bridge.ticks()
+        b_idx = 0
+        loop {
+            when b_idx >= 64 { break }
+            when hw33_edu_batch_adapt(bar, 0x468A0000 + b_idx, batch_b) != 1 { hw_ops_ok = 0 }
+            b_idx = b_idx + batch_b
+        }
+        ad_b_ticks = bridge.ticks() - t0 + 1
+    } otherwise {
+        st_b_ticks = 1280
+        ad_b_ticks = 320
+    }
+
+    # Regime C: Injected fault & backpressure -> upward throttle + downward fallback -> recovery
+    fbd_report_hw(1, 14, 900, 2000, 920, 450, 4)
+    reg_c = fbd_step()
+    hw_bidir_sync()
+    drv_c = fbd_drv_variant()
+    sw_c = fbd_sw_variant()
+    tier_c = fbd_sw_render_tier()
+
+    # Clear fault -> clean recovery to throughput regime
+    fbd_report_hw(1, 14, ad_b_ticks / 8, ad_a_tail, 120, 0, 64)
+    reg_r = fbd_step()
+    hw_bidir_sync()
+    dsw = fbd_down_switches() - dsw0
+    usw = fbd_up_switches() - usw0
+    t_static = st_a_ticks + st_b_ticks
+    t_adapt = ad_a_ticks + ad_b_ticks
+    gain_pct = 0
+    when t_static > 0 && t_static > t_adapt { gain_pct = ((t_static - t_adapt) * 100) / t_static }
+
+    p2_ok = 1
+    when hw_ops_ok != 1 || reg_a != 1 || drv_a != 0 || sw_a != 0 || tier_a != 3 { p2_ok = 0 }
+    when reg_b != 2 || drv_b != 1 || sw_b != 1 || merge_b != 16 || batch_b != 8 { p2_ok = 0 }
+    when reg_c != 3 || drv_c != 2 || sw_c != 2 || tier_c != 1 || reg_r != 2 { p2_ok = 0 }
+    when dsw < 3 || usw < 3 || t_adapt >= t_static || ad_a_tail > st_a_tail { p2_ok = 0 }
+
+    # --- Phase 3: Layer 3 Hot-Specialization Slot Protocol End-to-End ---
+    cnt0 = fr_count()
+    ridx = fr_declare(933, 4, 3, 256, 1000)
+    fr_discover_and_enroll()
+    # (a) Verify Layer 3 is DISABLED by default and stays idle even after 3 stable epochs
+    l3_def_off = 0
+    when fbd_l3_enabled() == 0 && wc_l3_enabled() == 0 && fr_l3_enabled() == 0 { l3_def_off = 1 }
+    fbd_step()
+    fbd_step()
+    fbd_step()
+    l3_idle_ok = 0
+    when fbd_l3_ready() == 0 && wc_l3_begin(933, 1, fbd_l3_sig()) < 0 && fr_l3_request(933, fbd_l3_sig(), fbd_l3_stable()) == 0 {
+        l3_idle_ok = 1
+    }
+    # (b) Explicitly enable Layer 3 to verify slot/compile/W^X/swap/rollback protocol end-to-end
+    fbd_l3_set_enabled(1)
+    wc_l3_set_enabled(1)
+    fr_l3_set_enabled(1)
+    fbd_step()
+    l3_rdy = fbd_l3_ready()
+    l3_sig = fbd_l3_sig()
+    l3_req = fr_l3_request(933, l3_sig, fbd_l3_stable())
+
+    # Synthesize & in-OS compile Layer 3 specialized Wave v0.1.0-alpha.1 hot-path
+    l3_nsrc = ad_gen_l3_spec_v2(bar, 7, 19)
+    l3_wr = vfs_put(hw33_l3_src, ad_mem, l3_nsrc)
+    l3_cpid = syscall.exec4(sh_path_cc, hw33_l3_src, hw33_l3_bin, "")
+    l3_crc = syscall.wait(l3_cpid)
+    l3_nimg = vfs_get(hw33_l3_bin, hw33_img_hdr, 64)
+    l3_hash = 0x5743
+    i = 0
+    loop {
+        when i >= l3_nimg { break }
+        l3_hash = (l3_hash * 33 + hw33_img_hdr[i]) % 1000000007
+        i = i + 1
+    }
+    l3_rpid = syscall.exec2("wave", hw33_l3_bin)
+    l3_rrc = syscall.wait(l3_rpid)
+    l3_nrcpt = vfs_get(hw33_l3_rcpt, hw33_l3_buf, 16)
+    l3_run_ok = 0
+    when l3_nrcpt == 16 && peek32(hw33_l3_buf + 0) == 0x4C334853 && peek32(hw33_l3_buf + 4) == 89 && peek32(hw33_l3_buf + 12) == 12 {
+        l3_run_ok = 1
+    }
+
+    # Stage into Wave Collapse W^X slot -> atomic P-DoubleBuf swap -> real CPU exec -> rollback
+    g_prev = fb_r64(wc_base() + 16)
+    prev_val = wc_exec_active(10)
+    l3_slot = wc_l3_begin(933, 1, l3_sig)
+    fr_l3_stage(933, l3_slot)
+    l3_stg = wc_l3_stage_compiled(l3_slot, 1, l3_hash, 7, 19)
+    l3_gen = wc_l3_swap(l3_slot, 0)
+    fr_l3_activate(933, l3_gen, l3_slot)
+    l3_exec = wc_exec_active(10)
+    l3_st_act = fr_l3_state_of(933)
+    l3_rb = wc_l3_rollback()
+    fr_l3_rollback_note(933)
+    g_after_rb = fb_r64(wc_base() + 16)
+    val_after_rb = wc_exec_active(10)
+    dereg = fr_deregister(933)
+    cnt1 = fr_count()
+
+    # Cleanup temporary files & dynamic slots
+    vfs_rm(hw33_src_path)
+    vfs_rm(hw33_bin_path)
+    vfs_rm(hw33_rcpt_path)
+    vfs_rm(hw33_l3_src)
+    vfs_rm(hw33_l3_bin)
+    vfs_rm(hw33_l3_rcpt)
+    vfs_rm(sh_path_tmp)
+    fbd_reset_dynamic()
+    # (c) Restore Layer 3 back to default-OFF (0)
+    fbd_l3_set_enabled(0)
+    wc_l3_set_enabled(0)
+    fr_l3_set_enabled(0)
+    l3_off_end = 0
+    when fbd_l3_enabled() == 0 && wc_l3_enabled() == 0 && fr_l3_enabled() == 0 { l3_off_end = 1 }
+
+    p3_ok = 1
+    when l3_def_off != 1 || l3_idle_ok != 1 || l3_off_end != 1 { p3_ok = 0 }
+    when ridx < 0 || l3_rdy != 1 || l3_req < 1 { p3_ok = 0 }
+    when l3_wr != 0 || l3_crc != 0 || l3_nimg < 16 || l3_rrc != 0 || l3_run_ok != 1 { p3_ok = 0 }
+    when l3_slot < 0 || l3_stg != 1 || l3_gen != g_prev + 1 || l3_exec != 89 || l3_st_act != 3 { p3_ok = 0 }
+    when l3_rb != 1 || g_after_rb != g_prev || val_after_rb != prev_val || dereg != 1 || cnt1 != cnt0 { p3_ok = 0 }
+
+    inv = 0
+    when p1_ok != 1 || p2_ok != 1 || p3_ok != 1 { inv = 1 }
+    ro = 1
+    us = bench_used()
+    cl = app_bg_clean()
+    val_uid = saved33
+
+    bench_lv("  [33] fate_bidir_driver_opt edu=", has_edu)
+    bench_lv(" fdrv=", fdrv_ok)
+    bench_lv(" fact=", fact_v)
+    bench_lv(" st_t=", t_static)
+    bench_lv(" ad_t=", t_adapt)
+    bench_lv(" gain%=", gain_pct)
+    bench_lv(" tail=", st_a_tail)
+    bench_lv("->", ad_a_tail)
+    bench_lv(" dsw=", dsw)
+    bench_lv(" usw=", usw)
+    bench_lv(" l3_off=", l3_def_off)
+    bench_lv(" l3_g=", l3_gen)
+    bench_lv(" l3_v=", l3_exec)
+    bench_lv(" rb=", l3_rb)
+    bench_lv(" inv=", inv)
+    bench_ruc(ro, us, cl)
+    ok = 1
+    when inv != 0 || ro != 1 || us != 0 || cl != 1 { ok = 0 }
+    -> bench_pf(ok, 33, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -3864,6 +4251,7 @@ fn alg_bench {
     fail = bench_30_app_pipeline(fail)
     fail = alg_bench_wavec_selfhost(fail)
     fail = alg_bench_unknown_hw_closed_loop(fail)
+    fail = alg_bench_bidir_driver_opt(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

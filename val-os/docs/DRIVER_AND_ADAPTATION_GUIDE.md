@@ -237,6 +237,7 @@ sequenceDiagram
 | `[23] fate_serial_dyn_dma` | FIFO 入队 / 出队、顺序正确、15 个动态区域全部迁离旧槽、AC97 / disk / USB / kernel_native USB 均使用动态地址 |
 | `[27] fate_smp_net_dma` | SMP work-stealing 与 e1000 / wifi DMA 统一，nsvc 实时 DMA 发布 |
 | `[32] fate_unknown_hw_closed_loop` | 未知 PCI 发现、Wave v0.1.0-alpha.1 驱动自动生成、端内 `/wavec.wave` 编译运行、`fate_registry` 纳入 / 调优 / 自愈 / `fr_deregister` 注销与域隔离边界 |
+| `[33] fate_bidir_driver_opt` | 功能级多变体驱动合成、静态基线与 Fate 双向自适应路径的同场混合负载对照、第 3 层热特化槽位协议（默认关闭）与回滚 |
 
 实测值与通过标准见 [`BENCHMARK_AND_VERIFICATION.md`](BENCHMARK_AND_VERIFICATION.md)。
 
@@ -248,3 +249,17 @@ sequenceDiagram
 - 端内编译依赖卷上的 `/wavec.wave`，其 Wave v0.1.0-alpha.1 支持范围见 `wave-stage0/docs/WAVE_0_1_ALPHA_1_SPEC.md`（端内 `/wavec.wave` 已完整覆盖 `struct`、作用域 `fate { ... }` 与 `opgroup`）。
 - 未知设备的端到端闭环已由 `[32] fate_unknown_hw_closed_loop`（`ad33770`）实测通过：未知 PCI `edu` 发现 → 自动生成 1,019 B Wave v0.1.0-alpha.1 驱动 → 端内 `/wavec.wave` 编译并在 Ring-3 运行 → `fate_registry` 纳入、预算调优（390 → 454）、故障自愈与 `fr_deregister` 零残留注销 → `mmu_core`、`space.wave`、`fate_domain` / `rights` 隔离验证。实测行见 [`BENCHMARK_AND_VERIFICATION.md`](BENCHMARK_AND_VERIFICATION.md) §6.4。
 - `ad33770` 在 `val/fate_registry.wave` 新增 `fr_deregister(mod_id)`：找到登记项后，若其已纳入调度则链接计数减 1，把其后的描述符（128 B）与观测记录（256 B）依次前移，清零末尾槽位并把登记计数减 1；成功返回 1，未找到返回 0。
+
+## 11. 功能级多变体驱动与全局双向优化（Val-OS v0.1.0-alpha.2）
+
+### 11.1 功能级多变体驱动合成 `ad_gen_func_drv_v2`
+
+`ad_gen_func_drv_v2(loc, ids, bar, drv_var, batch_sz, poll_mode)` 针对未知 PCI 设备（QEMU `edu`，`1234:11e8`）生成 Wave v0.1.0-alpha.1 功能驱动源码：用 `struct EduDev` 描述设备位置、id、BAR、批量与模式，用 `const` 固化探测到的 `DEV_LOC` / `DEV_IDS` / `DEV_BAR`，并按 `fate_bidir` 当前决策写入 `DRV_VAR`、`DRV_BATCH`、`DRV_POLL`。生成的驱动内含多个等价实现变体（低延迟小批与高吞吐大批等），由端内 `/wavec.wave` 编译后在 Ring-3 运行，写出 24 B 回执：魔数 `FDRV`（`0x46445256`）、实时设备 id、存活标志、因子 `fact=120`、变体操作数 3 与 `struct` 大小 20。
+
+### 11.2 与静态基线的同场对照
+
+`[33] fate_bidir_driver_opt` 在同一设备、同一组突变混合负载下比较两条路径：固定默认参数的静态基线路径，与 Fate 双向闭环在线调整参数和变体的自适应路径。负载依次为低延迟小突发、高吞吐流式、注入故障与背压后的恢复。判定要求自适应路径总耗时小于静态路径、尾延迟不劣于静态路径，且下行与上行切换各不少于 3 次。
+
+### 11.3 第 3 层热特化槽位协议（默认关闭）
+
+`ad_gen_l3_spec_v2(bar, spec_k, spec_b)` 生成按当前设备与画像特化的热路径源码（`struct L3Spec`）。槽位协议由 `wc_l3_begin`、`wc_l3_stage_compiled`、`wc_l3_swap`、`wc_l3_rollback`、`wc_l3_status` 与 `fr_l3_request`、`fr_l3_stage`、`fr_l3_activate`、`fr_l3_rollback_note` 组成。三个开关 `fbd_l3_set_enabled`、`wc_l3_set_enabled`、`fr_l3_set_enabled` **默认关闭**；`[33]` 先确认默认关闭且连续稳定轮次后仍保持空闲，再临时显式打开以验证编译、W^X 入槽、原子切换与回滚，结束时恢复为关闭。
