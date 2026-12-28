@@ -220,7 +220,7 @@ fn vfs_disk_wr lba pos n src {
     -> done
 }
 
-fn vfs_base src dst {
+fn vfs_base_name src dst {
     last = 0
     i = 0
     loop {
@@ -1055,7 +1055,7 @@ fn vfs_add path dir {
     vfs_pu32(60, bridge.ticks())
     vfs_copy(vfs_old, vfs_path, 192)
     vfs_copy(vfs_path, vfs_ct + 128, 128)
-    vfs_base(vfs_path, vfs_name)
+    vfs_base_name(vfs_path, vfs_name)
     vfs_copy(vfs_name, vfs_ct + 64, 64)
     vfs_save_ct(i)
     vfs_save_super()
@@ -1097,7 +1097,7 @@ fn vfs_child_of path dir {
     -> 0
 }
 
-fn vfs_open path flags {
+fn vfs_srv_open path flags {
     i = vfs_find(path)
     when i < 0 {
         ? flags < 64 -> 0 - 1
@@ -1119,7 +1119,7 @@ fn vfs_open path flags {
     -> i
 }
 
-fn vfs_read node pos n {
+fn vfs_srv_read node pos n {
     vfs_route((abi_mbox_off() + 64), vfs_tmp)
     ? node < 0 -> 0 - 1
     vfs_load_ct(node)
@@ -1135,7 +1135,7 @@ fn vfs_read node pos n {
     -> vfs_disk_rd(lba, pos, left, abi_io_off())
 }
 
-fn vfs_write node pos n {
+fn vfs_srv_write node pos n {
     vfs_route((abi_mbox_off() + 64), vfs_tmp)
     ? node < 0 -> 0 - 1
     vfs_load_ct(node)
@@ -1388,7 +1388,7 @@ fn vfs_key cls idx {
     -> cls * 67108864 + (2000 - w) * 65536 + idx
 }
 
-fn vfs_list path {
+fn vfs_srv_list path {
     vfs_copy(path, vfs_tmp, 192)
     ? peek(vfs_tmp) == 0 -> 0 - 1
     cap = peek64((abi_mbox_off() + 24))
@@ -1515,7 +1515,7 @@ fn vfs_rename a b {
     ? vfs_find(vfs_path) >= 0 -> 0 - 1
     vfs_load_ct(i)
     vfs_copy(vfs_path, vfs_ct + 128, 128)
-    vfs_base(vfs_path, vfs_name)
+    vfs_base_name(vfs_path, vfs_name)
     vfs_copy(vfs_name, vfs_ct + 64, 64)
     vfs_save_ct(i)
     ? dir == 0 -> 0
@@ -1548,7 +1548,7 @@ fn vfs_rename a b {
                     }
                     vfs_load_ct(n)
                     vfs_copy(vfs_abs, vfs_ct + 128, 128)
-                    vfs_base(vfs_abs, vfs_name)
+                    vfs_base_name(vfs_abs, vfs_name)
                     vfs_copy(vfs_name, vfs_ct + 64, 64)
                     vfs_save_ct(n)
                 }
@@ -1569,7 +1569,7 @@ fn vfs_chdir path {
     -> 0
 }
 
-fn vfs_gc {
+fn vfs_srv_gc {
     n = 0
     i = 0
     loop {
@@ -1599,7 +1599,7 @@ fn vfs_gc {
     -> n
 }
 
-fn vfs_preserve path on {
+fn vfs_srv_preserve path on {
     i = vfs_find(path)
     ? i < 0 -> 0 - 1
     vfs_load_ct(i)
@@ -1614,7 +1614,7 @@ fn vfs_preserve path on {
     -> 0
 }
 
-fn vfs_organize {
+fn vfs_srv_organize {
     i = 0
     loop {
         ? i >= vfs_nodes -> 0
@@ -1710,9 +1710,9 @@ fn vfs_done rc {
 when vfs_boot() != 0 { vfs_done(0 - 1) }
 
 nr = peek64(abi_mbox_off())
-when nr == 2 { vfs_done(vfs_open((abi_mbox_off() + 64), peek64((abi_mbox_off() + 16)))) }
-when nr == 0 { vfs_done(vfs_read(peek64((abi_mbox_off() + 16)), peek64((abi_mbox_off() + 24)), peek64((abi_mbox_off() + 56)))) }
-when nr == 1 { vfs_done(vfs_write(peek64((abi_mbox_off() + 16)), peek64((abi_mbox_off() + 24)), peek64((abi_mbox_off() + 56)))) }
+when nr == 2 { vfs_done(vfs_srv_open((abi_mbox_off() + 64), peek64((abi_mbox_off() + 16)))) }
+when nr == 0 { vfs_done(vfs_srv_read(peek64((abi_mbox_off() + 16)), peek64((abi_mbox_off() + 24)), peek64((abi_mbox_off() + 56)))) }
+when nr == 1 { vfs_done(vfs_srv_write(peek64((abi_mbox_off() + 16)), peek64((abi_mbox_off() + 24)), peek64((abi_mbox_off() + 56)))) }
 when nr == 4 { vfs_done(vfs_stat((abi_mbox_off() + 64))) }
 when nr == 8 { vfs_done(0) }
 when nr == 79 {
@@ -1728,11 +1728,11 @@ when nr == 83 {
 }
 when nr == 84 { vfs_done(vfs_rmdir((abi_mbox_off() + 64))) }
 when nr == 87 { vfs_done(vfs_unlink((abi_mbox_off() + 64))) }
-when nr == 88 { vfs_done(vfs_organize()) }
-when nr == 90 { vfs_done(vfs_gc()) }
-when nr == 92 { vfs_done(vfs_preserve((abi_mbox_off() + 64), peek64((abi_mbox_off() + 16)))) }
+when nr == 88 { vfs_done(vfs_srv_organize()) }
+when nr == 90 { vfs_done(vfs_srv_gc()) }
+when nr == 92 { vfs_done(vfs_srv_preserve((abi_mbox_off() + 64), peek64((abi_mbox_off() + 16)))) }
 when nr == 97 { vfs_done(vfs_chmod((abi_mbox_off() + 64), peek64((abi_mbox_off() + 24)))) }
-when nr == 217 { vfs_done(vfs_list((abi_mbox_off() + 64))) }
+when nr == 217 { vfs_done(vfs_srv_list((abi_mbox_off() + 64))) }
 when nr == 98 { vfs_done(vfs_fsck()) }
 when nr == 101 { vfs_done(vfs_mount()) }
 when nr == 99 {

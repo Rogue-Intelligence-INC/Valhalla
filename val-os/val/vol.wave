@@ -99,7 +99,7 @@ fn vol_eq a b {
     -> 1
 }
 
-fn vol_base src dst {
+fn vol_base_name src dst {
     last = 0
     i = 0
     loop {
@@ -418,7 +418,7 @@ fn vol_add path dir {
     vol_pu32(32, 2)
     vol_norm(path, vol_path)
     vol_copy(vol_path, vol_ct + 128, 96)
-    vol_base(vol_path, vol_name)
+    vol_base_name(vol_path, vol_name)
     vol_copy(vol_name, vol_ct + 64, 64)
     vol_save_ct(i)
     vol_save_super()
@@ -752,7 +752,7 @@ fn vol_rename a b {
     ? vol_can_write() == 0 -> 0 - 1
     vol_norm(b, vol_path)
     vol_copy(vol_path, vol_ct + 128, 96)
-    vol_base(vol_path, vol_name)
+    vol_base_name(vol_path, vol_name)
     vol_copy(vol_name, vol_ct + 64, 64)
     vol_save_ct(i)
     -> 0

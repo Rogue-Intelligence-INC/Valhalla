@@ -244,7 +244,7 @@ fn llm_observe {
     -> drained
 }
 
-fn lc_audit level text {
+fn lc_audit_write level text {
     syslog_write_buf(level, 7, lc_mode, text)
     -> 0
 }
@@ -274,9 +274,9 @@ fn lc_cert_ok target_mod {
     -> 1
 }
 
-fn lc_denied reason target action {
+fn lc_note_denied reason target action {
     lc_denied = lc_denied + 1
-    lc_audit(2, lc_audit_line("DENIED", target, action))
+    lc_audit_write(2, lc_audit_line("DENIED", target, action))
     out "LLM invoke DENIED(safe) target="
     lc_out_buf(target)
     out " action="
@@ -289,7 +289,7 @@ fn lc_denied reason target action {
 
 fn lc_allowed_log target action {
     lc_allowed = lc_allowed + 1
-    lc_audit(1, lc_audit_line("ALLOW", target, action))
+    lc_audit_write(1, lc_audit_line("ALLOW", target, action))
     -> 0
 }
 
@@ -384,7 +384,7 @@ fn llm_invoke target action arg {
         path = arg
         when peek(arg) == 0 || peek(arg) != 47 { path = lc_path_default() }
         when lc_buf_starts(path, "/code/") != 1 {
-            when lc_mode == 0 { -> lc_denied("write outside /code", target, action) }
+            when lc_mode == 0 { -> lc_note_denied("write outside /code", target, action) }
         }
         when lc_buf_eq_str(action, "compile_run") != 1 {
             when lc_buf_has_str(arg, "|") == 1 {
@@ -424,14 +424,14 @@ fn llm_invoke target action arg {
     when lc_buf_eq_str(action, "desk_emit") == 1 { ops = 1 }
     when lc_buf_eq_str(action, "route") == 1 { ops = 1 }
     when ops == 1 {
-        when lc_mode == 0 { -> lc_denied("OPS action requires auto mode", target, action) }
+        when lc_mode == 0 { -> lc_note_denied("OPS action requires auto mode", target, action) }
         tmod = 3
         when lc_buf_eq_str(target, "voyager") == 1 { tmod = 0 }
         when lc_buf_eq_str(target, "desk") == 1 { tmod = 0 }
         when lc_buf_eq_str(target, "inf-vein") == 1 { tmod = 8 }
         when lc_cert_ok(tmod) != 1 {
             lc_denied = lc_denied + 1
-            lc_audit(2, lc_audit_line("DENIED-CERT", target, action))
+            lc_audit_write(2, lc_audit_line("DENIED-CERT", target, action))
             out "LLM invoke DENIED(cert) target="
             lc_out_buf(target)
             out " action="
@@ -475,7 +475,7 @@ fn llm_invoke target action arg {
         }
     }
 
-    lc_audit(2, lc_audit_line("UNKNOWN", target, action))
+    lc_audit_write(2, lc_audit_line("UNKNOWN", target, action))
     out "LLM invoke UNKNOWN target="
     lc_out_buf(target)
     out " action="

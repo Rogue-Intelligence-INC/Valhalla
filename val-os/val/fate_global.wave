@@ -227,7 +227,7 @@ buf nf_snap 128
 nf_prev_link = 0
 nf_seen = 0
 
-fn net_fate_adapt_tick {
+fn fg_net_fate_adapt_tick {
     rc = syscall.hw(62, 1, 0)
     when rc > 0 { syscall.hw(63, 0, 0) }
     when rc < 0 { -> 0 }
