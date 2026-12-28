@@ -69,6 +69,7 @@ fn audio_init {
             hw_outw(aud_nam + 44, 48000)
         }
     }
+    dma_bind_ac97()
     aud_publish()
     -> aud_present
 }
@@ -97,7 +98,9 @@ fn audio_submit_space sh bytes {
     samples = bytes / 2
     when samples > 65534 { samples = 65534 }
     aud_frames = bytes / 4
-    bd = 21188608
+    bd = dma_region(5)
+    aq_seq = fq_owner_submit(1)
+    aq_t0 = bridge.ticks()
     hw_w32(bd, pa)
     hw_w32(bd + 4, samples)
     hw_w32(bd + 8, pa)
@@ -115,6 +118,7 @@ fn audio_submit_space sh bytes {
     } otherwise {
         when hw_r32(bd) == pa && hw_r32(bd + 4) == samples { aud_dma_ok = 1 }
     }
+    fq_owner_complete(1, aq_seq, (bridge.ticks() - aq_t0) * 1000, 1 - aud_dma_ok)
     aud_publish()
     -> aud_present * 1000 + aud_dma_ok * 100 + aud_frames % 100
 }

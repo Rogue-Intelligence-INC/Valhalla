@@ -197,6 +197,7 @@ fn dma_alloc_pages n {
     ? a + need > dma_pool_end() -> 0
     dma_bump = a + need
     hw_zero(a, need)
+    dma_mark(8)
     -> a
 }
 
@@ -233,6 +234,7 @@ fn fq_create phys qsz {
     fq_used = u + (4 - u % 4) % 4
     fq_seen = 0
     hw_zero(phys, fq_used + 6 + 8 * qsz - phys)
+    fq_register(8, 1, phys, fq_used + 6 + 8 * qsz - phys)
     -> phys
 }
 
@@ -240,6 +242,7 @@ fn fq_create phys qsz {
 # flags and next are 16-bit fields; writing them as 32-bit would clobber next.
 fn fq_submit_pair out_phys out_len in_phys in_len {
     ? fq_desc == 0 -> 0
+    fq_gpu_seq = fq_owner_submit(8)
     dma_w64(fq_desc, 0, out_phys)
     dma_w32(fq_desc, 8, out_len)
     dma_w16(fq_desc, 12, 1)
@@ -254,6 +257,8 @@ fn fq_submit_pair out_phys out_len in_phys in_len {
     -> 1
 }
 
+fq_gpu_seq = 0
+
 fn fq_wait_used {
     ? fq_used == 0 -> 0
     t0 = bridge.ticks()
@@ -261,10 +266,331 @@ fn fq_wait_used {
     loop {
         when dma_r16(fq_used, 2) != fq_seen {
             fq_seen = dma_r16(fq_used, 2)
+            fq_owner_complete(8, fq_gpu_seq, (bridge.ticks() - t0) * 1000, 0)
             -> 1
         }
-        when spins >= 300000 || bridge.ticks() - t0 > 200 { -> 0 }
+        when spins >= 300000 || bridge.ticks() - t0 > 200 {
+            fq_owner_complete(8, fq_gpu_seq, 20000, 1)
+            -> 0
+        }
         spins = spins + 1
     }
     -> 0
+}
+
+# ---------------------------------------------------------------------------
+# Stage 7A: unified architecture-managed DMA + Fate queue layer.
+# The architecture owns every legacy device DMA window (disk AHCI/NVMe/aux,
+# AC97 PCM/BDL, xHCI rings/contexts) as named regions inside one managed span
+# 0x1400000..0x1600000, alongside the dynamic bump pool 0x1436000..0x1440000
+# used by VirtIO-GPU. Drivers ask the architecture for region bases and
+# register their queues here; no driver carries its own DMA address.
+# Every queue submit/complete crosses dma_q_enter/dma_q_leave, which feed
+# G3 SERIAL passively (overlap, wait-latency spikes, out-of-order completion).
+# FateBus 0x2F03800+800..828 (after layout_fate +756..796):
+#   +800 dma_used  +804 dma_cap  +808 q_count  +812 q_ops
+#   +816 ser_trips +820 ser_active +824 migrated_mask +828 inv
+# migrated_mask bits: 1 AC97, 2 disk, 4 USB, 8 VirtIO-GPU.
+# ---------------------------------------------------------------------------
+use val/alg_group
+use val/fate_bus
+
+fn dma_span_base -> 20971520
+fn dma_span_end -> 23068672
+fn dma_ser_ep -> 700
+
+# Named legacy regions (architecture-owned placement).
+fn dma_rg_base id {
+    ? id == 1 -> 20971520
+    ? id == 2 -> 21037056
+    ? id == 3 -> 21102592
+    ? id == 4 -> 21168128
+    ? id == 5 -> 21188608
+    ? id == 6 -> 21233664
+    ? id == 7 -> 21237760
+    ? id == 8 -> 21241856
+    ? id == 9 -> 21245952
+    ? id == 10 -> 21250048
+    ? id == 11 -> 21303296
+    ? id == 12 -> 21307392
+    ? id == 13 -> 21364736
+    ? id == 14 -> 21430272
+    ? id == 15 -> 21495808
+    -> 0
+}
+
+fn dma_rg_len id {
+    ? id == 1 -> 16384
+    ? id == 2 -> 20480
+    ? id == 3 -> 16384
+    ? id == 4 -> 20480
+    ? id == 5 -> 4096
+    ? id == 6 -> 4096
+    ? id == 7 -> 4096
+    ? id == 8 -> 4096
+    ? id == 9 -> 4096
+    ? id == 10 -> 4096
+    ? id == 11 -> 4096
+    ? id == 12 -> 4096
+    ? id == 13 -> 65536
+    ? id == 14 -> 4096
+    ? id == 15 -> 1572864
+    -> 0
+}
+
+fn dma_rg_owner id {
+    ? id >= 1 && id <= 3 -> 2
+    ? id == 4 || id == 5 -> 1
+    ? id >= 6 && id <= 15 -> 4
+    -> 0
+}
+
+buf dma_rg_claimed 64
+buf dma_qt 512
+dma_q_n = 0
+dma_q_ops = 0
+dma_migrated = 0
+dma_depth = 0
+dma_holds = 0
+dma_seq = 0
+dma_last_done = 0
+dma_arch_ready = 0
+
+fn dma_mark owner {
+    dma_migrated = hw_or(dma_migrated, owner)
+    -> dma_migrated
+}
+
+# Driver-facing region accessor: claims the architecture region for its owner.
+fn dma_region id {
+    b = dma_rg_base(id)
+    ? b == 0 -> 0
+    when peek32(dma_rg_claimed + id * 4) == 0 {
+        poke32(dma_rg_claimed + id * 4, 1)
+        dma_mark(dma_rg_owner(id))
+    }
+    -> b
+}
+
+fn dma_claimed_bytes {
+    n = 0
+    i = 1
+    loop {
+        when i > 15 { break }
+        when peek32(dma_rg_claimed + i * 4) == 1 { n = n + dma_rg_len(i) }
+        i = i + 1
+    }
+    -> n
+}
+
+fn dma_used_bytes {
+    d = 0
+    when dma_bump > dma_pool_base() { d = dma_bump - dma_pool_base() }
+    -> dma_claimed_bytes() + d
+}
+
+fn dma_cap_bytes -> dma_span_end() - dma_span_base()
+
+fn dma_in_span phys n {
+    ? phys < dma_span_base() || phys + n > dma_span_end() -> 0
+    -> 1
+}
+
+fn dma_overlap a0 a1 b0 b1 {
+    ? a0 < b1 && b0 < a1 -> 1
+    -> 0
+}
+
+# Zero-overlap invariant over named regions, the dynamic bump pool, and span bounds.
+fn dma_inv {
+    inv = 0
+    i = 1
+    loop {
+        when i > 15 { break }
+        b = dma_rg_base(i)
+        e = b + dma_rg_len(i)
+        when dma_in_span(b, dma_rg_len(i)) == 0 { inv = inv + 1 }
+        when dma_overlap(b, e, dma_pool_base(), dma_pool_end()) == 1 { inv = inv + 1 }
+        j = i + 1
+        loop {
+            when j > 15 { break }
+            when dma_overlap(b, e, dma_rg_base(j), dma_rg_base(j) + dma_rg_len(j)) == 1 { inv = inv + 1 }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    when dma_bump > dma_pool_end() { inv = inv + 1 }
+    when dma_pool_base() < dma_span_base() || dma_pool_end() > dma_span_end() { inv = inv + 1 }
+    -> inv
+}
+
+# Fate queue registry. kind: 1 split virtqueue, 2 descriptor list (BDL),
+# 3 AHCI command list + PRD, 4 NVMe SQ/CQ pair, 5 TRB ring.
+# record: +0 owner +4 kind +8 base +12 len +16 ops +20 done +24 last_seq
+fn fq_rec q -> dma_qt + q * 32
+
+fn fq_find owner kind base {
+    q = 0
+    loop {
+        ? q >= dma_q_n -> 0 - 1
+        when peek32(fq_rec(q)) == owner && peek32(fq_rec(q) + 4) == kind && peek32(fq_rec(q) + 8) == base { -> q }
+        q = q + 1
+    }
+    -> 0 - 1
+}
+
+fn fq_register owner kind base len {
+    q = fq_find(owner, kind, base)
+    ? q >= 0 -> q
+    ? dma_q_n >= 16 -> 0 - 1
+    q = dma_q_n
+    dma_q_n = dma_q_n + 1
+    r = fq_rec(q)
+    poke32(r, owner)
+    poke32(r + 4, kind)
+    poke32(r + 8, base)
+    poke32(r + 12, len)
+    poke32(r + 16, 0)
+    poke32(r + 20, 0)
+    poke32(r + 24, 0)
+    dma_mark(owner)
+    -> q
+}
+
+fn fq_count -> dma_q_n
+fn fq_ops -> dma_q_ops
+fn dma_migrated_mask -> dma_migrated
+
+fn dma_owner_queues owner {
+    n = 0
+    q = 0
+    loop {
+        when q >= dma_q_n { break }
+        when peek32(fq_rec(q)) == owner { n = n + 1 }
+        q = q + 1
+    }
+    -> n
+}
+
+# Bind legacy owners: claim their regions and register their queues.
+fn dma_bind_ac97 {
+    dma_region(4)
+    b = dma_region(5)
+    fq_register(1, 2, b, 4096)
+    -> 1
+}
+
+fn dma_bind_disk {
+    a = dma_region(1)
+    n = dma_region(2)
+    x = dma_region(3)
+    fq_register(2, 3, a, 16384)
+    fq_register(2, 4, n, 20480)
+    fq_register(2, 3, x, 16384)
+    -> 1
+}
+
+fn dma_bind_usb {
+    d = dma_region(6)
+    dma_region(7)
+    dma_region(8)
+    dma_region(9)
+    dma_region(10)
+    dma_region(11)
+    dma_region(12)
+    dma_region(13)
+    dma_region(14)
+    e = dma_region(15)
+    fq_register(4, 5, d, 4096)
+    fq_register(4, 5, e, 1572864)
+    -> 1
+}
+
+fn dma_publish {
+    fb_w32(0x2F03800 + 800, dma_used_bytes())
+    fb_w32(0x2F03800 + 804, dma_cap_bytes())
+    fb_w32(0x2F03800 + 808, dma_q_n)
+    fb_w32(0x2F03800 + 812, dma_q_ops)
+    fb_w32(0x2F03800 + 816, alg_ser_ep_trips(1, dma_ser_ep()))
+    fb_w32(0x2F03800 + 820, alg_ser_mode(1, dma_ser_ep()))
+    fb_w32(0x2F03800 + 824, dma_migrated)
+    fb_w32(0x2F03800 + 828, dma_inv())
+    -> 1
+}
+
+fn dma_fb off -> fb_r32(0x2F03800 + 800 + off)
+fn dma_ser_mode -> alg_ser_mode(1, dma_ser_ep())
+fn dma_ser_trips -> alg_ser_ep_trips(1, dma_ser_ep())
+fn dma_ser_holds -> dma_holds
+
+# Shared submit boundary. Returns a sequence ticket.
+# When G3 SERIAL has engaged (mode=1) and another operation is still in
+# flight on the shared boundary, the newcomer is held (counted) so the
+# endpoint drains in submission order.
+fn dma_q_enter owner {
+    dma_q_ops = dma_q_ops + 1
+    dma_seq = dma_seq + 1
+    when alg_ser_mode(1, dma_ser_ep()) == 1 && dma_depth > 0 { dma_holds = dma_holds + 1 }
+    alg_serial_enter(1, dma_ser_ep())
+    dma_depth = dma_depth + 1
+    -> dma_seq
+}
+
+# Shared completion boundary. order_err is raised passively when a ticket
+# completes ahead of an earlier outstanding ticket.
+fn dma_q_leave owner seq wait order_err {
+    oe = order_err
+    when dma_depth > 1 && seq < dma_seq && seq != 0 { oe = 1 }
+    when dma_depth > 0 { dma_depth = dma_depth - 1 }
+    w = wait
+    when w < 0 { w = 0 }
+    alg_serial_leave(1, dma_ser_ep(), w, oe)
+    dma_last_done = seq
+    dma_publish()
+    -> alg_ser_mode(1, dma_ser_ep())
+}
+
+fn dma_q_observe wait overlap order_err {
+    alg_serial_observe(1, dma_ser_ep(), wait, overlap, order_err)
+    dma_publish()
+    -> alg_ser_mode(1, dma_ser_ep())
+}
+
+# Queue-indexed submit/complete used by ring and descriptor-list drivers.
+fn fq_submit q {
+    ? q < 0 || q >= dma_q_n -> 0
+    poke32(fq_rec(q) + 16, peek32(fq_rec(q) + 16) + 1)
+    s = dma_q_enter(peek32(fq_rec(q)))
+    poke32(fq_rec(q) + 24, s)
+    -> s
+}
+
+fn fq_complete q seq wait order_err {
+    ? q < 0 || q >= dma_q_n -> 0
+    poke32(fq_rec(q) + 20, peek32(fq_rec(q) + 20) + 1)
+    -> dma_q_leave(peek32(fq_rec(q)), seq, wait, order_err)
+}
+
+fn fq_owner_submit owner {
+    q = 0
+    loop {
+        when q >= dma_q_n { break }
+        when peek32(fq_rec(q)) == owner {
+            -> fq_submit(q)
+        }
+        q = q + 1
+    }
+    -> dma_q_enter(owner)
+}
+
+fn fq_owner_complete owner seq wait order_err {
+    q = 0
+    loop {
+        when q >= dma_q_n { break }
+        when peek32(fq_rec(q)) == owner {
+            -> fq_complete(q, seq, wait, order_err)
+        }
+        q = q + 1
+    }
+    -> dma_q_leave(owner, seq, wait, order_err)
 }

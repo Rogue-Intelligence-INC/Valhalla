@@ -20,6 +20,7 @@ use val/gpu_equiv
 use val/llm_iface
 use val/gpu_hw
 use val/gpu_rtx
+use val/hw
 
 app_inited = 0
 app_next_id = 1
@@ -2544,6 +2545,70 @@ fn alg_bench {
     when fb_r32(lf_fb(0)) != abi_code() || fb_r32(lf_fb(4)) != abi_data() || fb_r32(lf_fb(8)) != abi_code_room() { ok21 = 0 }
     when us21 != 0 || cl21 != 1 { ok21 = 0 }
     fail = bench_pf(ok21, 21, fail)
+    # [22] fate_dma_queue: unified architecture DMA pool + Fate queue layer,
+    # passive G3 SERIAL detection at the shared DMA/queue boundary.
+    dma_bind_ac97()
+    dma_bind_disk()
+    dma_bind_usb()
+    dma_publish()
+    mask22 = dma_migrated_mask()
+    inv22 = dma_inv()
+    used22 = dma_used_bytes()
+    cap22 = dma_cap_bytes()
+    qn22 = fq_count()
+    ops22 = fq_ops()
+    audq22 = dma_owner_queues(1)
+    dskq22 = dma_owner_queues(2)
+    usbq22 = dma_owner_queues(4)
+    gpuq22 = dma_owner_queues(8)
+    lin22 = 0
+    when dma_lin(dma_region(5)) == dma_region(5) - abi_data() { lin22 = 1 }
+    k22p = 0
+    loop {
+        when k22p >= 12 || dma_ser_mode() == 0 { break }
+        dma_q_observe(0, 0, 0)
+        k22p = k22p + 1
+    }
+    m22_0 = dma_ser_mode()
+    s22a = dma_q_enter(2)
+    s22b = dma_q_enter(2)
+    dma_q_leave(2, s22b, 0, 0)
+    dma_q_leave(2, s22a, 0, 0)
+    m22_1 = dma_ser_mode()
+    trips22 = dma_ser_trips()
+    holds22 = dma_ser_holds()
+    k22 = 0
+    loop {
+        when k22 >= 12 || dma_ser_mode() == 0 { break }
+        dma_q_observe(0, 0, 0)
+        k22 = k22 + 1
+    }
+    m22_2 = dma_ser_mode()
+    dma_publish()
+    linv22 = lf_inv()
+    us22 = bench_used()
+    cl22 = app_bg_clean()
+    bench_lv("  [22] fate_dma_queue mask=", mask22)
+    bench_lv(" q=", qn22)
+    bench_lv(" ops=", ops22)
+    bench_lv(" used=", used22)
+    bench_lv(" cap=", cap22)
+    bench_lv(" ser=", m22_0)
+    bench_lv("->", m22_1)
+    bench_lv("->", m22_2)
+    bench_lv(" trips=", trips22)
+    bench_lv(" holds=", holds22)
+    bench_lv(" inv=", inv22)
+    bench_lv(" linv=", linv22)
+    bench_ruc(1, us22, cl22)
+    ok22 = 1
+    when mask22 != 15 || inv22 != 0 || linv22 != 0 || lin22 != 1 { ok22 = 0 }
+    when audq22 < 1 || dskq22 < 1 || usbq22 < 1 || gpuq22 < 1 || qn22 < 4 { ok22 = 0 }
+    when used22 <= 0 || used22 > cap22 || cap22 != 2097152 { ok22 = 0 }
+    when m22_0 != 0 || m22_1 != 1 || m22_2 != 0 || trips22 < 1 { ok22 = 0 }
+    when fb_r32(0x2F03800 + 824) != 15 || fb_r32(0x2F03800 + 828) != 0 || fb_r32(0x2F03800 + 808) != qn22 { ok22 = 0 }
+    when us22 != 0 || cl22 != 1 { ok22 = 0 }
+    fail = bench_pf(ok22, 22, fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

@@ -103,13 +103,13 @@ fn dsk_ahci_find {
                                 hw_wait_ms(port + 24, 32768, 0, 200)
                                 hw_w32(port + 24, hw_r32(port + 24) - hw_and(hw_r32(port + 24), 16))
                                 hw_wait_ms(port + 24, 16384, 0, 200)
-                                hw_w64(port, 0x1400000)
-                                hw_w64(port + 8, 0x1401000)
+                                hw_w64(port, dma_region(1))
+                                hw_w64(port + 8, (dma_region(1) + 4096))
                                 hw_w32(port + 24, hw_or(hw_r32(port + 24), 16))
                                 hw_w32(port + 24, hw_or(hw_r32(port + 24), 1))
                             } otherwise {
                                 when dsk_aux_kind() == 0 {
-                                    dsk_ahci_start(abar, p, 0x1420000)
+                                    dsk_ahci_start(abar, p, dma_region(3))
                                     dsk_set_aux_abar(abar)
                                     dsk_set_aux_port(p)
                                     dsk_set_aux_kind(2)
@@ -129,34 +129,44 @@ fn dsk_ahci_find {
 }
 
 fn dsk_ahci_rw lba {
+    dq_seq = fq_owner_submit(2)
+    dq_t0 = bridge.ticks()
     port = dsk_abar() + 256 + dsk_port() * 128
-    hw_zero(0x1400000, 1024)
-    hw_zero(0x1402000, 256)
-    hw_w32(0x1400000, 65541)
-    hw_w32(0x1400008, 0x1402000)
-    hw_w8(0x1402000, 39)
-    hw_w8(0x1402001, 128)
-    hw_w8(0x1402002, 37)
-    hw_w8(0x1402004, lba - (lba / 256) * 256)
-    hw_w8(0x1402005, (lba / 256) - (lba / 65536) * 256)
-    hw_w8(0x1402006, (lba / 65536) - (lba / 16777216) * 256)
-    hw_w8(0x1402007, 64)
-    hw_w8(0x1402008, lba / 16777216)
-    hw_w8(0x140200C, 1)
-    hw_w32(0x1402080, 0x1403000)
-    hw_w32(0x1402084, 0)
-    hw_w32(0x140208C, 511)
+    hw_zero(dma_region(1), 1024)
+    hw_zero((dma_region(1) + 8192), 256)
+    hw_w32(dma_region(1), 65541)
+    hw_w32((dma_region(1) + 8), (dma_region(1) + 8192))
+    hw_w8((dma_region(1) + 8192), 39)
+    hw_w8((dma_region(1) + 8193), 128)
+    hw_w8((dma_region(1) + 8194), 37)
+    hw_w8((dma_region(1) + 8196), lba - (lba / 256) * 256)
+    hw_w8((dma_region(1) + 8197), (lba / 256) - (lba / 65536) * 256)
+    hw_w8((dma_region(1) + 8198), (lba / 65536) - (lba / 16777216) * 256)
+    hw_w8((dma_region(1) + 8199), 64)
+    hw_w8((dma_region(1) + 8200), lba / 16777216)
+    hw_w8((dma_region(1) + 8204), 1)
+    hw_w32((dma_region(1) + 8320), (dma_region(1) + 12288))
+    hw_w32((dma_region(1) + 8324), 0)
+    hw_w32((dma_region(1) + 8332), 511)
     hw_w32(port + 16, 0xFFFFFFFF)
     hw_w32(port + 56, 1)
     start = bridge.ticks()
     loop {
         when hw_bit(hw_r32(port + 56), 0) == 0 {
-            hw_from(0x1403000, dsk_sec, 512)
+            hw_from((dma_region(1) + 12288), dsk_sec, 512)
+            fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 0)
             -> 0
         }
-        ? hw_bit(hw_r32(port + 16), 30) == 1 -> 0 - 1
-        ? bridge.ticks() >= start + 500 -> 0 - 1
+        when hw_bit(hw_r32(port + 16), 30) == 1 {
+        fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+            -> 0 - 1
+        }
+        when bridge.ticks() >= start + 500 {
+        fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+            -> 0 - 1
+        }
     }
+    fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
     -> 0 - 1
 }
 
@@ -189,7 +199,9 @@ dsk_set_wait_head(0)
 dsk_set_wait_phase(1)
 
 fn dsk_nvme_admin op nsid prp cdw10 cdw11 {
-    sq = 0x1410000 + dsk_asq_tail() * 64
+    dq_seq = fq_owner_submit(2)
+    dq_t0 = bridge.ticks()
+    sq = dma_region(2) + dsk_asq_tail() * 64
     hw_zero(sq, 64)
     hw_w8(sq, op)
     hw_w32(sq + 2, dsk_cid())
@@ -201,10 +213,14 @@ fn dsk_nvme_admin op nsid prp cdw10 cdw11 {
     dsk_set_asq_tail(dsk_asq_tail() + 1)
     when dsk_asq_tail() >= 16 { dsk_set_asq_tail(0) }
     hw_w32(dsk_nvme_db(0, 0), dsk_asq_tail())
-    ? dsk_nvme_wait(0x1411000, dsk_acq_head(), dsk_acq_phase()) != 0 -> 0 - 1
+    when dsk_nvme_wait((dma_region(2) + 4096), dsk_acq_head(), dsk_acq_phase()) != 0 {
+    fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+        -> 0 - 1
+    }
     dsk_set_acq_head(dsk_wait_head())
     dsk_set_acq_phase(dsk_wait_phase())
     hw_w32(dsk_nvme_db(0, 1), dsk_acq_head())
+    fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 0)
     -> 0
 }
 
@@ -235,25 +251,25 @@ fn dsk_nvme_find {
                 cc = hw_r32(dsk_nvme() + 20)
                 hw_w32(dsk_nvme() + 20, cc - hw_and(cc, 1))
                 hw_wait_ms(dsk_nvme() + 28, 1, 0, 500)
-                hw_zero(0x1410000, 1024)
-                hw_zero(0x1411000, 256)
+                hw_zero(dma_region(2), 1024)
+                hw_zero((dma_region(2) + 4096), 256)
                 hw_w32(dsk_nvme() + 36, 0x000F000F)
-                hw_w64(dsk_nvme() + 40, 0x1410000)
-                hw_w64(dsk_nvme() + 48, 0x1411000)
+                hw_w64(dsk_nvme() + 40, dma_region(2))
+                hw_w64(dsk_nvme() + 48, (dma_region(2) + 4096))
                 hw_w32(dsk_nvme() + 20, 0x00460001)
                 when hw_wait_ms(dsk_nvme() + 28, 1, 1, 500) == 0 {
                     dsk_set_asq_tail(0)
                     dsk_set_acq_head(0)
                     dsk_set_acq_phase(1)
-                    when dsk_nvme_admin(6, 0, 0x1414000, 1, 0) == 0 {
-                        when dsk_nvme_admin(6, 1, 0x1414000, 0, 0) == 0 {
-                            when dsk_nvme_admin(5, 0, 0x1413000, 0x000F0001, 1) == 0 {
-                                when dsk_nvme_admin(1, 0, 0x1412000, 0x000F0001, 0x00010001) == 0 {
+                    when dsk_nvme_admin(6, 0, (dma_region(2) + 16384), 1, 0) == 0 {
+                        when dsk_nvme_admin(6, 1, (dma_region(2) + 16384), 0, 0) == 0 {
+                            when dsk_nvme_admin(5, 0, (dma_region(2) + 12288), 0x000F0001, 1) == 0 {
+                                when dsk_nvme_admin(1, 0, (dma_region(2) + 8192), 0x000F0001, 0x00010001) == 0 {
                                     dsk_set_iosq_tail(0)
                                     dsk_set_iocq_head(0)
                                     dsk_set_iocq_phase(1)
-                                    hw_zero(0x1412000, 1024)
-                                    hw_zero(0x1413000, 256)
+                                    hw_zero((dma_region(2) + 8192), 1024)
+                                    hw_zero((dma_region(2) + 12288), 256)
                                     -> 0
                                 }
                             }
@@ -268,26 +284,33 @@ fn dsk_nvme_find {
 }
 
 fn dsk_nvme_rw lba {
-    sq = 0x1412000 + dsk_iosq_tail() * 64
+    dq_seq = fq_owner_submit(2)
+    dq_t0 = bridge.ticks()
+    sq = (dma_region(2) + 8192) + dsk_iosq_tail() * 64
     hw_zero(sq, 64)
     hw_w8(sq, 2)
     hw_w32(sq + 2, dsk_cid())
     dsk_set_cid(dsk_cid() + 1)
     hw_w32(sq + 4, 1)
-    hw_w64(sq + 24, 0x1414000)
+    hw_w64(sq + 24, (dma_region(2) + 16384))
     hw_w32(sq + 40, lba)
     dsk_set_iosq_tail(dsk_iosq_tail() + 1)
     when dsk_iosq_tail() >= 16 { dsk_set_iosq_tail(0) }
     hw_w32(dsk_nvme_db(1, 0), dsk_iosq_tail())
-    ? dsk_nvme_wait(0x1413000, dsk_iocq_head(), dsk_iocq_phase()) != 0 -> 0 - 1
+    when dsk_nvme_wait((dma_region(2) + 12288), dsk_iocq_head(), dsk_iocq_phase()) != 0 {
+    fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+        -> 0 - 1
+    }
     dsk_set_iocq_head(dsk_wait_head())
     dsk_set_iocq_phase(dsk_wait_phase())
     hw_w32(dsk_nvme_db(1, 1), dsk_iocq_head())
-    hw_from(0x1414000, dsk_sec, 512)
+    hw_from((dma_region(2) + 16384), dsk_sec, 512)
+    fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 0)
     -> 0
 }
 
 fn val_disk_init {
+    dma_bind_disk()
     ? hw_bare() == 0 -> 0
     dsk_set_scan(0)
     dsk_set_ahci(0)
@@ -403,34 +426,44 @@ fn dsk_ata_rd slave lba {
 }
 
 fn dsk_ahci_aux_rw lba {
+    dq_seq = fq_owner_submit(2)
+    dq_t0 = bridge.ticks()
     port = dsk_aux_abar() + 256 + dsk_aux_port() * 128
-    hw_zero(0x1420000, 1024)
-    hw_zero(0x1422000, 256)
-    hw_w32(0x1420000, 65541)
-    hw_w32(0x1420008, 0x1422000)
-    hw_w8(0x1422000, 39)
-    hw_w8(0x1422001, 128)
-    hw_w8(0x1422002, 37)
-    hw_w8(0x1422004, lba - (lba / 256) * 256)
-    hw_w8(0x1422005, (lba / 256) - (lba / 65536) * 256)
-    hw_w8(0x1422006, (lba / 65536) - (lba / 16777216) * 256)
-    hw_w8(0x1422007, 64)
-    hw_w8(0x1422008, lba / 16777216)
-    hw_w8(0x142200C, 1)
-    hw_w32(0x1422080, 0x1423000)
-    hw_w32(0x1422084, 0)
-    hw_w32(0x142208C, 511)
+    hw_zero(dma_region(3), 1024)
+    hw_zero((dma_region(3) + 8192), 256)
+    hw_w32(dma_region(3), 65541)
+    hw_w32((dma_region(3) + 8), (dma_region(3) + 8192))
+    hw_w8((dma_region(3) + 8192), 39)
+    hw_w8((dma_region(3) + 8193), 128)
+    hw_w8((dma_region(3) + 8194), 37)
+    hw_w8((dma_region(3) + 8196), lba - (lba / 256) * 256)
+    hw_w8((dma_region(3) + 8197), (lba / 256) - (lba / 65536) * 256)
+    hw_w8((dma_region(3) + 8198), (lba / 65536) - (lba / 16777216) * 256)
+    hw_w8((dma_region(3) + 8199), 64)
+    hw_w8((dma_region(3) + 8200), lba / 16777216)
+    hw_w8((dma_region(3) + 8204), 1)
+    hw_w32((dma_region(3) + 8320), (dma_region(3) + 12288))
+    hw_w32((dma_region(3) + 8324), 0)
+    hw_w32((dma_region(3) + 8332), 511)
     hw_w32(port + 16, 0xFFFFFFFF)
     hw_w32(port + 56, 1)
     start = bridge.ticks()
     loop {
         when hw_bit(hw_r32(port + 56), 0) == 0 {
-            hw_from(0x1423000, dsk_sec, 512)
+            hw_from((dma_region(3) + 12288), dsk_sec, 512)
+            fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 0)
             -> 0
         }
-        ? hw_bit(hw_r32(port + 16), 30) == 1 -> 0 - 1
-        ? bridge.ticks() >= start + 500 -> 0 - 1
+        when hw_bit(hw_r32(port + 16), 30) == 1 {
+        fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+            -> 0 - 1
+        }
+        when bridge.ticks() >= start + 500 {
+        fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+            -> 0 - 1
+        }
     }
+    fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
     -> 0 - 1
 }
 
@@ -486,32 +519,44 @@ fn dsk_ata_wr slave lba {
 }
 
 fn dsk_ahci_aux_wr lba {
+    dq_seq = fq_owner_submit(2)
+    dq_t0 = bridge.ticks()
     port = dsk_aux_abar() + 256 + dsk_aux_port() * 128
-    hw_zero(0x1420000, 1024)
-    hw_zero(0x1422000, 256)
-    hw_to(0x1423000, dsk_sec, 512)
-    hw_w32(0x1420000, 65605)
-    hw_w32(0x1420008, 0x1422000)
-    hw_w8(0x1422000, 39)
-    hw_w8(0x1422001, 128)
-    hw_w8(0x1422002, 53)
-    hw_w8(0x1422004, lba - (lba / 256) * 256)
-    hw_w8(0x1422005, (lba / 256) - (lba / 65536) * 256)
-    hw_w8(0x1422006, (lba / 65536) - (lba / 16777216) * 256)
-    hw_w8(0x1422007, 64)
-    hw_w8(0x1422008, lba / 16777216)
-    hw_w8(0x142200C, 1)
-    hw_w32(0x1422080, 0x1423000)
-    hw_w32(0x1422084, 0)
-    hw_w32(0x142208C, 511)
+    hw_zero(dma_region(3), 1024)
+    hw_zero((dma_region(3) + 8192), 256)
+    hw_to((dma_region(3) + 12288), dsk_sec, 512)
+    hw_w32(dma_region(3), 65605)
+    hw_w32((dma_region(3) + 8), (dma_region(3) + 8192))
+    hw_w8((dma_region(3) + 8192), 39)
+    hw_w8((dma_region(3) + 8193), 128)
+    hw_w8((dma_region(3) + 8194), 53)
+    hw_w8((dma_region(3) + 8196), lba - (lba / 256) * 256)
+    hw_w8((dma_region(3) + 8197), (lba / 256) - (lba / 65536) * 256)
+    hw_w8((dma_region(3) + 8198), (lba / 65536) - (lba / 16777216) * 256)
+    hw_w8((dma_region(3) + 8199), 64)
+    hw_w8((dma_region(3) + 8200), lba / 16777216)
+    hw_w8((dma_region(3) + 8204), 1)
+    hw_w32((dma_region(3) + 8320), (dma_region(3) + 12288))
+    hw_w32((dma_region(3) + 8324), 0)
+    hw_w32((dma_region(3) + 8332), 511)
     hw_w32(port + 16, 0xFFFFFFFF)
     hw_w32(port + 56, 1)
     start = bridge.ticks()
     loop {
-        ? hw_bit(hw_r32(port + 56), 0) == 0 -> 0
-        ? hw_bit(hw_r32(port + 16), 30) == 1 -> 0 - 1
-        ? bridge.ticks() >= start + 500 -> 0 - 1
+        when hw_bit(hw_r32(port + 56), 0) == 0 {
+        fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 0)
+            -> 0
+        }
+        when hw_bit(hw_r32(port + 16), 30) == 1 {
+        fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+            -> 0 - 1
+        }
+        when bridge.ticks() >= start + 500 {
+        fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
+            -> 0 - 1
+        }
     }
+    fq_owner_complete(2, dq_seq, (bridge.ticks() - dq_t0) * 1000, 1)
     -> 0 - 1
 }
 
@@ -544,7 +589,7 @@ fn dsk_ahci_second {
                         when hw_and(ssts, 15) == 3 {
                             when seen == 0 { seen = 1 }
                             otherwise {
-                                dsk_ahci_start(abar, p, 0x1420000)
+                                dsk_ahci_start(abar, p, dma_region(3))
                                 dsk_set_aux_abar(abar)
                                 dsk_set_aux_port(p)
                                 dsk_set_aux_kind(2)
