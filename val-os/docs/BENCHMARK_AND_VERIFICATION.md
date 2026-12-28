@@ -171,13 +171,13 @@ RENDBENCH hash_ultra=1269139899 hash_noblur=1504786897 hash_fast=351077632 hash_
 
 通过条件：源码写入成功（`wr=0`），编译返回 0（`cc=0`），产物大于 16 B，前 5 字节为 `W A V E` 且第 5 字节为 4（`magic=1`），运行返回 0（`run=0`），`inv=0`、`ro=1`、`used=0`、`clean=1`。结束后删除源码、产物与临时文件。
 
-记录结果：
+记录结果（Wave v2 全语法自举：含 `struct`、`const`、`opgroup`、作用域 `fate { ... }`、原生位运算与 `io.out`）：
 
 ```text
-8 14 6 8 8 [31] fate_wavec_selfhost src= 79 wr= 0 cc= 0 out= 511 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS
+8 4 2 8 14 6 8 8 [31] fate_wavec_selfhost src= 302 wr= 0 cc= 0 out= 1410 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS
 ```
 
-宿主机自举不动点：`B1 == B2`，两代镜像均为 70,179 B，SHA256 `4112e7f14479810920acc75eba45c96d2b8a91c142f14d395d02627699bfa41f`。
+宿主机自举不动点：`B1 == B2`，两代镜像均为 90,442 B，SHA256 `833b365e0aab5e49e6762f2137d7a57686ca43b18b624f660f0faaff50cbc68e`。
 
 ### 6.4 `[32] fate_unknown_hw_closed_loop`
 

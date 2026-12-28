@@ -365,14 +365,14 @@ flowchart LR
 
     SRC --> W0
     WC0 --> W0 --> B1 --> B2 --> FP
-    FP -- "是：70,179 B，SHA256 4112e7f1…bfa41f" --> IMG
+    FP -- "是：90,442 B，SHA256 833b365e…cbc68e" --> IMG
     IMG --> SEED --> GUEST --> RUN
 ```
 
-- **宿主自举不动点**：`wave-stage0` Phase 4（`ad5a072`）把 `wavec.wave` 同步到 `0xE00000` 线性基址，支持 `& | ^ << >>`、`const`、`mem.r8/w8/r32/w32/r64/w64` 与 `io.out/byte`；容量为 256 个函数、81,920 B 源码、2,048 个调用点。`B1` 与 `B2` 逐字节一致：70,179 B，SHA256 `4112e7f14479810920acc75eba45c96d2b8a91c142f14d395d02627699bfa41f`。
-- **自举端边界**：`struct`、作用域 `fate { ... }`、`opgroup` 目前只在 `wave0` 中实现，`wavec.wave` 尚未包含。
+- **宿主自举不动点**：`wave-stage0` 的 `wavec.wave` 已完成 Wave v2 全语法自举（`0xE00000` 线性基址，支持 `& | ^ << >>`、`const`、紧凑 `struct`、`mem.*`/`io.*`、作用域 `fate { ... }` 与一等 `opgroup`；移除 `tname` 缓冲后容量为 256 个函数、131,072 B 源码、32,768 个 token、131,072 B 代码、2,048 个调用点）。`B1` 与 `B2` 逐字节一致：90,442 B，SHA256 `833b365e0aab5e49e6762f2137d7a57686ca43b18b624f660f0faaff50cbc68e`。
+- **自举覆盖**：Wave v2 全部语法特性（含 `struct`、作用域 `fate { ... }` 与 `opgroup`）均已在 `wavec.wave` 中自举实现，端内 `/wavec.wave` 与宿主 `wave0` 语义一致。
 - **Val-OS 端内编译**：`bare/mkimg.wave` 把 `out/wavec_bare.wave` 作为 `/wavec.wave` 放入卷。`val/proc_core.wave` 在执行名为 `wave0` 的程序时，把加载目标改为 `pr_read(state, 81)` 并把名字改写为 `wavec`，因此 shell 的 `compile src dst`（经 `vps_compile` → `syscall.exec4("wave0", src, "-o", dst)`）在裸机上实际由 `/wavec.wave` 完成；若第三参数为 `-o`，输出路径取第四参数。
-- **`[31] fate_wavec_selfhost`**：在 VFS 写入 79 B 的 Wave v2 源码 `/tmp/sh_src.wave`，以 `syscall.exec4("/wavec.wave", src, out, "")` 编译到 `/tmp/sh_out.wave`，检查输出以 `WAVE` + 版本 4 开头，再用 `wave` 运行，输出 `8 14 6 8 8`，最后删除临时文件。记录结果：`[31] fate_wavec_selfhost src= 79 wr= 0 cc= 0 out= 511 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS`。
+- **`[31] fate_wavec_selfhost`**：在 VFS 写入 302 B 的 Wave v2 源码 `/tmp/sh_src.wave`（含 `struct`、`const`、`opgroup`、作用域 `fate { ... }`、原生位运算与 `io.out`），以 `syscall.exec4("/wavec.wave", src, out, "")` 编译到 `/tmp/sh_out.wave`，检查 1,410 B 输出以 `WAVE` + 版本 4 开头，再用 `wave` 运行，输出 `8 4 2 8 14 6 8 8`，最后删除临时文件。记录结果：`[31] fate_wavec_selfhost src= 302 wr= 0 cc= 0 out= 1410 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS`。
 
 ---
 

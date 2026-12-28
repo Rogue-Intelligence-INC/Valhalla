@@ -2359,8 +2359,8 @@ fn bench_30_app_pipeline fail {
     -> bench_pf(ok30, 30, fail)
 }
 
-buf sh_src 256
-buf sh_img 512
+buf sh_src 512
+buf sh_img 2048
 buf sh_path_src 32
 buf sh_path_out 32
 buf sh_path_cc 32
@@ -2421,87 +2421,29 @@ fn sh_set_paths {
     -> 0
 }
 
+fn sh_app off s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        sh_src[off + i] = s[i]
+        i = i + 1
+    }
+    -> off + n
+}
+
 fn sh_fill_src {
-    sh_src[0] = 99
-    sh_src[1] = 111
-    sh_src[2] = 110
-    sh_src[3] = 115
-    sh_src[4] = 116
-    sh_src[5] = 32
-    sh_src[6] = 65
-    sh_src[7] = 32
-    sh_src[8] = 61
-    sh_src[9] = 32
-    sh_src[10] = 49
-    sh_src[11] = 50
-    sh_src[12] = 10
-    sh_src[13] = 99
-    sh_src[14] = 111
-    sh_src[15] = 110
-    sh_src[16] = 115
-    sh_src[17] = 116
-    sh_src[18] = 32
-    sh_src[19] = 66
-    sh_src[20] = 32
-    sh_src[21] = 61
-    sh_src[22] = 32
-    sh_src[23] = 49
-    sh_src[24] = 48
-    sh_src[25] = 10
-    sh_src[26] = 111
-    sh_src[27] = 117
-    sh_src[28] = 116
-    sh_src[29] = 32
-    sh_src[30] = 65
-    sh_src[31] = 32
-    sh_src[32] = 38
-    sh_src[33] = 32
-    sh_src[34] = 66
-    sh_src[35] = 10
-    sh_src[36] = 111
-    sh_src[37] = 117
-    sh_src[38] = 116
-    sh_src[39] = 32
-    sh_src[40] = 65
-    sh_src[41] = 32
-    sh_src[42] = 124
-    sh_src[43] = 32
-    sh_src[44] = 66
-    sh_src[45] = 10
-    sh_src[46] = 111
-    sh_src[47] = 117
-    sh_src[48] = 116
-    sh_src[49] = 32
-    sh_src[50] = 65
-    sh_src[51] = 32
-    sh_src[52] = 94
-    sh_src[53] = 32
-    sh_src[54] = 66
-    sh_src[55] = 10
-    sh_src[56] = 111
-    sh_src[57] = 117
-    sh_src[58] = 116
-    sh_src[59] = 32
-    sh_src[60] = 49
-    sh_src[61] = 32
-    sh_src[62] = 60
-    sh_src[63] = 60
-    sh_src[64] = 32
-    sh_src[65] = 51
-    sh_src[66] = 10
-    sh_src[67] = 111
-    sh_src[68] = 117
-    sh_src[69] = 116
-    sh_src[70] = 32
-    sh_src[71] = 51
-    sh_src[72] = 50
-    sh_src[73] = 32
-    sh_src[74] = 62
-    sh_src[75] = 62
-    sh_src[76] = 32
-    sh_src[77] = 50
-    sh_src[78] = 10
-    -> 79
+    k = 0
+    k = sh_app(k, "struct S { a: u32; b: u8[4] }\n")
+    k = sh_app(k, "const A = 12\nconst B = 10\n")
+    k = sh_app(k, "fn f0 x y { -> x & y }\n")
+    k = sh_app(k, "fn f1 x y { -> x | y }\n")
+    k = sh_app(k, "opgroup G(x, y) { f0; f1 }\n")
+    k = sh_app(k, "fate {\n prefer(speed)\n limit(64)\n")
+    k = sh_app(k, " io.out(S.size)\n io.out(S.b)\n io.out(G.count)\n")
+    k = sh_app(k, " io.out(G(A, B))\n io.out(G_select(1, A, B))\n")
+    k = sh_app(k, " io.out(A ^ B)\n io.out(1 << 3)\n io.out(32 >> 2)\n}\n")
+    -> k
 }
 
 fn alg_bench_wavec_selfhost fail {
@@ -2511,7 +2453,7 @@ fn alg_bench_wavec_selfhost fail {
     wr = vfs_put(sh_path_src, sh_src, nsrc)
     pid = syscall.exec4(sh_path_cc, sh_path_src, sh_path_out, "")
     crc = syscall.wait(pid)
-    nimg = vfs_get(sh_path_out, sh_img, 511)
+    nimg = vfs_get(sh_path_out, sh_img, 2047)
     magic = 0
     when nimg >= 16 {
         when sh_img[0] == 87 {
