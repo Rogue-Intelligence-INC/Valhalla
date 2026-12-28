@@ -80,16 +80,6 @@ fn fa_set_min_batch v {
     -> clamped
 }
 
-fn fa_record_cpu_sample ns {
-    fa_alg_ensure_init()
-    ab = fa_alg_base()
-    when ns < 10 { ns = 10 }
-    prev = fb_r64(ab + 8)
-    when prev <= 0 { prev = ns }
-    fb_w64(ab + 8, m_ema(prev, ns, 250))
-    -> fb_r64(ab + 8)
-}
-
 fn fa_record_gpu_sample total_us bridge_us n_lanes {
     fa_alg_ensure_init()
     ab = fa_alg_base()

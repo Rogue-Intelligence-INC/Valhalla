@@ -48,17 +48,6 @@ fn dhal_init {
     -> 1
 }
 
-fn dhal_set_backend b {
-    dhal_init()
-    when b == 0 {
-        when dhal_fb_addr != 0 && dhal_pitch != 0 { dhal_backend = 0 }
-        otherwise { dhal_backend = 2 }
-    }
-    when b == 1 { dhal_backend = 1 }
-    when b >= 2 { dhal_backend = 2 }
-    -> dhal_backend
-}
-
 fn dhal_begin_frame {
     dhal_init()
     dhal_frame_t0 = bridge.ticks()

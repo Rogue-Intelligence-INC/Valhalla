@@ -137,16 +137,6 @@ fn hw_iobar bus slot func off {
     -> lo - hw_and(lo, 3)
 }
 
-fn hw_wait32 addr mask want spins {
-    i = 0
-    loop {
-        ? i >= spins -> 0 - 1
-        ? hw_and(hw_r32(addr), mask) == want -> 0
-        i = i + 1
-    }
-    -> 0 - 1
-}
-
 fn hw_delay ms {
     start = bridge.ticks()
     loop {
@@ -202,4 +192,99 @@ fn hw_g64 b off {
 
 fn hw_s64 b off v {
     poke64(b + off, v)
+}
+
+# Architecture-managed DMA pool (0x1436000..0x143FFFF). Drivers ask for pages;
+# the pool owns the physical range and hands out aligned bases.
+dma_bump = 0
+
+fn dma_pool_base -> 21192704
+fn dma_pool_end -> 21233664
+
+fn dma_alloc_pages n {
+    ? n <= 0 -> 0
+    when dma_bump == 0 { dma_bump = dma_pool_base() }
+    a = dma_bump
+    need = n * 4096
+    ? a + need > dma_pool_end() -> 0
+    dma_bump = a + need
+    hw_zero(a, need)
+    -> a
+}
+
+# Unified address views. Accessors take a physical base plus byte offset.
+fn dma_lin phys -> phys - abi_data()
+fn dma_r8 phys off -> hw_r8(phys + off)
+fn dma_w8 phys off v { -> hw_w8(phys + off, v) }
+fn dma_r16 phys off -> hw_r8(phys + off) + hw_r8(phys + off + 1) * 256
+fn dma_w16 phys off v {
+    hw_w8(phys + off, v % 256)
+    hw_w8(phys + off + 1, v / 256 % 256)
+    -> 1
+}
+fn dma_r32 phys off -> hw_r32(phys + off)
+fn dma_w32 phys off v { -> hw_w32(phys + off, v) }
+fn dma_w64 phys off v { -> hw_w64(phys + off, v) }
+fn dma_lr32 phys off -> peek32(dma_lin(phys) + off)
+fn dma_lw32 phys off v {
+    poke32(dma_lin(phys) + off, v)
+    -> 1
+}
+fn dma_zero phys n { -> hw_zero(phys, n) }
+
+# Generic split virtqueue. One managed queue is enough for the controlq bridge.
+fq_desc = 0
+fq_avail = 0
+fq_used = 0
+fq_sz = 0
+fq_seen = 0
+
+fn fq_desc_phys -> fq_desc
+fn fq_avail_phys -> fq_avail
+fn fq_used_phys -> fq_used
+fn fq_size -> fq_sz
+
+fn fq_create phys qsz {
+    ? phys == 0 || qsz < 2 -> 0
+    fq_sz = qsz
+    fq_desc = phys
+    fq_avail = phys + 16 * qsz
+    u = fq_avail + 6 + 2 * qsz
+    fq_used = u + (4 - u % 4) % 4
+    fq_seen = 0
+    hw_zero(phys, fq_used + 6 + 8 * qsz - phys)
+    -> phys
+}
+
+# Two-descriptor chain: device-readable buffer then device-writable buffer.
+# flags and next are 16-bit fields; writing them as 32-bit would clobber next.
+fn fq_submit_pair out_phys out_len in_phys in_len {
+    ? fq_desc == 0 -> 0
+    dma_w64(fq_desc, 0, out_phys)
+    dma_w32(fq_desc, 8, out_len)
+    dma_w16(fq_desc, 12, 1)
+    dma_w16(fq_desc, 14, 1)
+    dma_w64(fq_desc, 16, in_phys)
+    dma_w32(fq_desc, 24, in_len)
+    dma_w16(fq_desc, 28, 2)
+    dma_w16(fq_desc, 30, 0)
+    ai = dma_r16(fq_avail, 2)
+    dma_w16(fq_avail, 4 + ai % fq_sz * 2, 0)
+    dma_w16(fq_avail, 2, (ai + 1) % 65536)
+    -> 1
+}
+
+fn fq_wait_used {
+    ? fq_used == 0 -> 0
+    t0 = bridge.ticks()
+    spins = 0
+    loop {
+        when dma_r16(fq_used, 2) != fq_seen {
+            fq_seen = dma_r16(fq_used, 2)
+            -> 1
+        }
+        when spins >= 300000 || bridge.ticks() - t0 > 200 { -> 0 }
+        spins = spins + 1
+    }
+    -> 0
 }

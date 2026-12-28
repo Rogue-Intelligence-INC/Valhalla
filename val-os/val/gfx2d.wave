@@ -189,19 +189,6 @@ fn gfx_draw_shadow_buf x y w h spread alpha {
     -> 1
 }
 
-fn gfx_draw_shadow sid x y w h spread alpha {
-    ? surf_valid(sid) == 0 || spread <= 0 || alpha <= 0 -> 0
-    gfx_dst_ptr = surf_color_ptr(sid)
-    gfx_dst_w = surf_w(sid)
-    gfx_dst_h = surf_h(sid)
-    gfx_dst_ox = 0
-    gfx_dst_oy = 0
-    gfx_draw_shadow_buf(x, y, w, h, spread, alpha)
-    surf_mark_dirty(sid, x - spread + 2, y - spread + 3, w + spread * 2, h + spread * 2)
-    -> 1
-}
-
-# Fast 2-pass separable box blur directly on any ARGB32 pixel buffer.
 fn gfx_box_blur_buf rx ry rw rh radius {
     buf_ptr = gfx_dst_ptr
     buf_w = gfx_dst_w
@@ -295,54 +282,11 @@ fn gfx_box_blur_buf rx ry rw rh radius {
     -> rw * rh
 }
 
-fn gfx_box_blur_rect sid x y w h radius {
-    ? surf_valid(sid) == 0 -> 0
-    gfx_dst_ptr = surf_color_ptr(sid)
-    gfx_dst_w = surf_w(sid)
-    gfx_dst_h = surf_h(sid)
-    n = gfx_box_blur_buf(x, y, w, h, radius)
-    when n > 0 { surf_mark_dirty(sid, x, y, w, h) }
-    -> n
-}
-
 fn gfx_draw_border sid x y w h color {
     gfx_fill_rect(sid, x, y, w, 1, color)
     gfx_fill_rect(sid, x, y + h - 1, w, 1, color)
     gfx_fill_rect(sid, x, y, 1, h, color)
     -> gfx_fill_rect(sid, x + w - 1, y, 1, h, color)
-}
-
-fn gfx_draw_line sid x0 y0 x1 y1 color {
-    dx = m_abs(x1 - x0)
-    dy = m_abs(y1 - y0)
-    st = dx
-    when dy > st { st = dy }
-    when st < 1 { st = 1 }
-    i = 0
-    loop {
-        when i > st { break }
-        surf_put_px(sid, x0 + ((x1 - x0) * i) / st, y0 + ((y1 - y0) * i) / st, color)
-        i = i + 1
-    }
-    -> st + 1
-}
-
-fn gfx_scroll_up sid lines_px fill_color {
-    w = surf_w(sid)
-    h = surf_h(sid)
-    b = surf_color_ptr(sid)
-    y = 0
-    loop {
-        when y >= h - lines_px { break }
-        x = 0
-        loop {
-            when x >= w { break }
-            poke32(b + (y * w + x) * 4, peek32(b + ((y + lines_px) * w + x) * 4))
-            x = x + 1
-        }
-        y = y + 1
-    }
-    -> gfx_fill_rect(sid, 0, h - lines_px, w, lines_px, fill_color)
 }
 
 fn gfx_draw_char sid x y ch fg bg {

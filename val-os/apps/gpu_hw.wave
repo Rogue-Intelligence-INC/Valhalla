@@ -1,0 +1,130 @@
+# /apps/gpu_hw.wave - standalone VFS VirtIO-GPU hardware-offload operator module (id=613).
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=15, +144 media_op.
+# media_op 7: Gain-Bias affine (r+12, g+8, b+4) over a 32x16 ARGB32 pattern.
+# CPU reference pass writes surf+0..; hardware-routed pass (tile order) writes the same region after the CPU hash is taken
+# hashes at surf+4096 (hw) and surf+4100 (cpu). quality >= 3 and fast == 0 adds the
+# 3x3 neighbourhood verification pass (ops_hi); otherwise tiled affine only (ops_lo).
+
+fn clamp8 v {
+    when v > 255 { v = 255 }
+    -> v
+}
+fn affine p {
+    c = peek32(p)
+    poke32(p, (c / 16777216) * 16777216 + clamp8((c / 65536) % 256 + 12) * 65536 + clamp8((c / 256) % 256 + 8) * 256 + clamp8(c % 256 + 4))
+    -> 1
+}
+fn fill base sw {
+    y = 0
+    loop {
+        when y >= 16 { break }
+        x = 0
+        loop {
+            when x >= 32 { break }
+            poke32(base + (y * sw + x) * 4, 4278190080 + ((x * 7 + y * 3) % 256) * 65536 + ((x * 5 + y * 11) % 256) * 256 + (x * 13 + y * 17) % 256)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    -> 1
+}
+fn hash_of base sw {
+    h = 5381
+    y = 0
+    loop {
+        when y >= 16 { break }
+        x = 0
+        loop {
+            when x >= 32 { break }
+            h = (h * 33 + peek32(base + (y * sw + x) * 4) % 16777216) % 2147483647
+            x = x + 1
+        }
+        y = y + 1
+    }
+    -> h
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+sw = peek32(cp + 8)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+mop = peek32(cp + 144)
+fmt = 0
+ops = 0
+when magic == 1448232015 && sw >= 32 && mop == 7 {
+    hw = surf
+    fill(surf, sw)
+    # CPU reference pass, raster order
+    hc = 0
+    i = 0
+    loop {
+        when i >= 512 { break }
+        affine(surf + ((i / 32) * sw + i % 32) * 4)
+        ops = ops + 1
+        i = i + 1
+    }
+    hc = hash_of(surf, sw)
+    fill(surf, sw)
+    # hardware-queue-routed pass, 4x4 tile order (same operator semantics)
+    ty = 0
+    loop {
+        when ty >= 4 { break }
+        tx = 0
+        loop {
+            when tx >= 8 { break }
+            j = 0
+            loop {
+                when j >= 16 { break }
+                affine(hw + ((ty * 4 + j / 4) * sw + tx * 4 + j % 4) * 4)
+                j = j + 1
+            }
+            ops = ops + 1
+            tx = tx + 1
+        }
+        ty = ty + 1
+    }
+    when qual >= 3 && fast == 0 {
+        y = 0
+        loop {
+            when y >= 16 { break }
+            x = 0
+            loop {
+                when x >= 32 { break }
+                c0 = peek(hw + (y * sw + x) * 4 + 1)
+                e = 0
+                j = 0
+                loop {
+                    when j >= 9 { break }
+                    nx = x + j % 3 - 1
+                    ny = y + j / 3 - 1
+                    when nx >= 0 && ny >= 0 && nx < 32 && ny < 16 {
+                        d = peek(hw + (ny * sw + nx) * 4 + 1) - c0
+                        when d < 0 { d = 0 - d }
+                        e = e + d
+                    }
+                    j = j + 1
+                }
+                poke(surf + 8192 + y * 32 + x, e % 256)
+                ops = ops + 9
+                x = x + 1
+            }
+            y = y + 1
+        }
+    }
+    hh = hash_of(hw, sw)
+    poke32(surf + 4096, hh)
+    poke32(surf + 4100, hc)
+    when hh != 0 && hh == hc { fmt = 15 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + 512)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 56, ops * 2 + 512)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

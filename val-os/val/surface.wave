@@ -344,16 +344,6 @@ fn surf_set_pos id x y z {
     -> 1
 }
 
-fn surf_set_clip id cx cy cw ch {
-    ? surf_valid(id) == 0 -> 0
-    d = surf_desc(id)
-    poke32(d + 48, m_clamp(cx, 0, peek32(d + 16)))
-    poke32(d + 52, m_clamp(cy, 0, peek32(d + 20)))
-    poke32(d + 56, m_clamp(cw, 0, peek32(d + 16)))
-    poke32(d + 60, m_clamp(ch, 0, peek32(d + 20)))
-    -> 1
-}
-
 fn surf_mark_dirty id rx ry rw rh {
     ? surf_valid(id) == 0 || rw <= 0 || rh <= 0 -> 0
     d = surf_desc(id)

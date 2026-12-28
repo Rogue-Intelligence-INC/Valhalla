@@ -58,35 +58,6 @@ fn time_tz {
     -> time_tz_min
 }
 
-fn time_ntp_sync server_ip {
-    time_register()
-    # Placeholder NTP flow: requires UDP/123 network path. We record intent and
-    # keep deterministic fallback (manual epoch). Real NTP packet exchange can be
-    # wired once UDP socket service is exposed.
-    when net_ok() == 0 {
-        syslog_write(2, 31, 301, "ntp skipped: net down")
-        -> 0 - 1
-    }
-    syslog_write(1, 31, 300, "ntp sync requested")
-    # keep existing epoch caller may set manual epoch.
-    -> 0
-}
-
-fn time_status {
-    time_register()
-    out "Time ticks="
-    out time_ticks()
-    out " sec="
-    out time_seconds()
-    out " utc="
-    out time_now_utc()
-    out " tz_min="
-    out time_tz_min
-    out " synced="
-    out time_synced
-    out "\n"
-}
-
 fn time_module op arg1 arg2 dst cap {
     ? time_register() < 0 -> 0 - 1
     when op == 0 { -> mc_number(dst, cap, time_ticks()) }

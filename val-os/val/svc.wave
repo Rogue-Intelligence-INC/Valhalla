@@ -6,6 +6,7 @@ use val/audio
 use val/audio_hal
 use val/gpu_equiv
 use val/llm_iface
+use val/gpu_hw
 use val/disk
 use val/iface
 use val/dev
@@ -27,6 +28,7 @@ fn val_svc_boot verbose {
     audio_init()
     gpu_equiv_init()
     llm_iface_init()
+    gpu_hw_init()
     when verbose {
         out "AUDIO "
         out a == 0

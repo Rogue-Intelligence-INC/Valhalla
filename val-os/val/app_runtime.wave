@@ -18,6 +18,7 @@ use val/fate_domain
 use val/audio_hal
 use val/gpu_equiv
 use val/llm_iface
+use val/gpu_hw
 
 app_inited = 0
 app_next_id = 1
@@ -497,8 +498,7 @@ fn app_status_print {
             bench_lv(" st=", st)
             bench_lv(" win=", peek32(d + 20))
             bench_lv(" surf=", peek32(d + 24))
-            out " fx="
-            bench_pair(peek32(d + 36), peek32(d + 40))
+            bench_op(" fx=", peek32(d + 36), peek32(d + 40))
             bench_lv(" ev=", peek32(d + 52))
             bench_lv(" frames=", peek32(d + 48))
             out "
@@ -620,10 +620,8 @@ fn app_runtime_bench {
     bench_lv("->", c_a1_r2)
     bench_lv(" a2:", c_a2_0)
     bench_lv("->", c_a2_1)
-    out " present_us="
-    bench_pair(us1, us2)
-    out " hash="
-    bench_pair(h1, h2)
+    bench_op(" present_us=", us1, us2)
+    bench_op(" hash=", h1, h2)
     out "
 "
     when c_a1_0 != 3 || c_a1_1 != 2 || c_a1_2 != 1 || c_a1_r1 != 2 || c_a1_r2 != 3 || c_a2_0 != 2 || c_a2_1 != 2 {
@@ -652,19 +650,15 @@ fn app_runtime_bench {
     fin_wins = comp_win_count()
     fin_surfs = surf_count_active()
 
-    out "  [5] lifecycle susp="
-    bench_pair(st_susp, vis_susp)
-    out " res="
-    bench_pair(st_res, vis_res)
-    out " after_kill="
-    bench_pair(rem_apps, rem_wins)
+    bench_op("  [5] lifecycle susp=", st_susp, vis_susp)
+    bench_op(" res=", st_res, vis_res)
+    bench_op(" after_kill=", rem_apps, rem_wins)
     bench_lv("/", rem_surfs)
     bench_lv(" bump=", rem_bump)
     bench_lv(" reuse=", a3)
     bench_lv("(w=", w3)
     bench_lv(",s=", s3)
-    out ") final="
-    bench_pair(fin_apps, fin_wins)
+    bench_op(") final=", fin_apps, fin_wins)
     bench_lv("/", fin_surfs)
     out "
 "
@@ -771,17 +765,13 @@ fn ime_bench {
     app_pkg_register(6, 4, 193, 39, "zh_editor", "/app/zhed")
     app_pkg_set_budget(6, 3, 256, 16000)
     v_uni = app_pkg_validate_uid(6, 1000)
-    out "  [1] unicode a="
-    bench_pair(n_a, cp_a)
+    bench_op("  [1] unicode a=", n_a, cp_a)
     bench_lv(" zh=", n1)
-    out "+"
-    bench_pair(n2, cp1)
+    bench_op("+", n2, cp1)
     bench_lv(",", cp2)
     bench_lv(" cps=", cnt_zh)
-    out " cjk="
-    bench_pair(cjk_a, cjk_ni)
-    out " w="
-    bench_pair(w_a, w_ni)
+    bench_op(" cjk=", cjk_a, cjk_ni)
+    bench_op(" w=", w_a, w_ni)
     bench_lv(" pkg_dep39=", v_uni)
     out "\n"
     when n_a != 1 || cp_a != 65 || n1 != 3 || n2 != 3 || cp1 != 20320 || cp2 != 22909 || cnt_zh != 2 || cjk_a != 0 || cjk_ni != 1 || w_a != 1 || w_ni != 2 || v_uni != 1 {
@@ -914,8 +904,7 @@ fn ime_bench {
     r_apps = app_count_active()
     r_wins = comp_win_count()
     r_surfs = surf_count_active()
-    out "  [5] cleanup apps/wins/surfs="
-    bench_pair(r_apps, r_wins)
+    bench_op("  [5] cleanup apps/wins/surfs=", r_apps, r_wins)
     bench_lv("/", r_surfs)
     bench_lv(" ime_mode=", ime_mode_get())
     out "\n"
@@ -1512,6 +1501,11 @@ fn bench_ops a b {
     bench_lv("/", b)
     -> 1
 }
+fn bench_op lit a b {
+    out lit
+    bench_pair(a, b)
+    -> 1
+}
 fn bench_pair a b {
     out a
     bench_lv("/", b)
@@ -1853,15 +1847,12 @@ fn alg_bench {
     r_br = app_bridge_active_count()
     bench_lv("  [5] bridge slot=", bs)
     bench_lv(" seq=", t_seq)
-    out " last="
-    bench_pair(t_ev, t_a)
+    bench_op(" last=", t_ev, t_a)
     bench_lv(" hits=", t_hits)
     bench_lv(" ipc_n=", ev_n)
     bench_lv(" g2_gen=", g2_gen)
-    out " clean="
-    bench_pair(r_apps, r_wins)
-    out "/"
-    bench_pair(r_surfs, r_br)
+    bench_op(" clean=", r_apps, r_wins)
+    bench_op("/", r_surfs, r_br)
     out "\n"
     when bs < 0 || t_seq != 3 || t_ev != 3 || t_a != 20320 || t_hits != 3 || ev_n <= 0 || g2_gen <= 0 || r_apps != 0 || r_wins != 0 || r_surfs != 0 || r_br != 0 {
         when fail == 0 { fail = 5 }
@@ -1877,8 +1868,7 @@ fn alg_bench {
     rc7 = app_run_vfs_pkg("/apps/demo.mf", 2, 65, 20320)
     bench_lv("  [7] vfs_app_loop pid=", app_last_pid)
     bench_lv(" ack=", app_last_ack)
-    out " echo="
-    bench_pair(app_last_echo_a, app_last_echo_b)
+    bench_op(" echo=", app_last_echo_a, app_last_echo_b)
     bench_lv(" hash=", app_last_hash)
     bench_lv(" px=", app_last_px)
     bench_lv(" accent=", app_last_accent)
@@ -1914,29 +1904,19 @@ fn alg_bench {
     ack2 = app_last_ack
     ro2 = app_last_ro
     cl2 = app_last_clean
-    out "  [8] mp_zero_copy pid="
-    bench_pair(p1, p2)
-    out " ctrl="
-    bench_pair(c1, c2)
-    out " ack="
-    bench_pair(ack1, ack2)
-    out " echo="
-    bench_pair(e1a, e1b)
-    out ","
-    bench_pair(e2a, e2b)
-    out " px="
-    bench_pair(px1, px2)
-    out " hash="
-    bench_pair(h1, h2)
-    out " ro="
-    bench_pair(ro1, ro2)
-    out " clean="
-    bench_pair(cl1, cl2)
+    bench_op("  [8] mp_zero_copy pid=", p1, p2)
+    bench_op(" ctrl=", c1, c2)
+    bench_op(" ack=", ack1, ack2)
+    bench_op(" echo=", e1a, e1b)
+    bench_op(",", e2a, e2b)
+    bench_op(" px=", px1, px2)
+    bench_op(" hash=", h1, h2)
+    bench_op(" ro=", ro1, ro2)
+    bench_op(" clean=", cl1, cl2)
     when rc8a > 0 && rc8b > 0 && c1 != 0 && c2 != 0 && c1 != c2 && p1 != p2 && ack1 == 1448232016 && ack2 == 1448232016 && e1a == 66 && e1b == 40640 && e2a == 67 && e2b == 45818 && px1 != px2 && h1 != h2 && px1 == 4278337888 && ro1 == 1 && ro2 == 1 && cl1 == 1 && cl2 == 1 {
         out " PASS\n"
     } otherwise {
-        out " FAIL rc="
-        bench_pair(rc8a, rc8b)
+        bench_op(" FAIL rc=", rc8a, rc8b)
         out "\n"
         when fail == 0 { fail = 8 }
     }
@@ -2003,42 +1983,24 @@ fn alg_bench {
     cl_a = app_bg_clean()
     bench_lv("  [9] fate_smp_mp cpus=", cpus9)
     bench_lv(" fw=", fw9)
-    out " apic="
-    bench_pair(fb_h_core_apic(0), fb_h_core_apic(1))
-    out "/"
-    bench_pair(fb_h_core_apic(2), fb_h_core_apic(3))
-    out " pid="
-    bench_pair(app_bg_get(0, 1), app_bg_get(1, 1))
-    out " uid="
-    bench_pair(uid_a, uid_b)
-    out " dom="
-    bench_pair(dom_a, dom_b)
-    out " core="
-    bench_pair(core_a, core_b)
-    out " echo_core="
-    bench_pair(ec_a, ec_b)
-    out " echo_uid="
-    bench_pair(eu_a, eu_b)
-    out " ticket="
-    bench_pair(tk_a, tk_b)
-    out " ctrl="
-    bench_pair(ca, cb)
-    out " px="
-    bench_pair(pxa, pxb)
-    out " hash="
-    bench_pair(h_a, h_b)
-    out " live="
-    bench_pair(live_a, live_b)
-    out " busy="
-    bench_pair(busy_a, busy_b)
-    out " ro="
-    bench_pair(ro_a, ro_b)
-    out " merge="
-    bench_pair(m_same, m_cross)
-    out " disp="
-    bench_pair(d_a, d_b)
-    out " used="
-    bench_pair(used_a, used_b)
+    bench_op(" apic=", fb_h_core_apic(0), fb_h_core_apic(1))
+    bench_op("/", fb_h_core_apic(2), fb_h_core_apic(3))
+    bench_op(" pid=", app_bg_get(0, 1), app_bg_get(1, 1))
+    bench_op(" uid=", uid_a, uid_b)
+    bench_op(" dom=", dom_a, dom_b)
+    bench_op(" core=", core_a, core_b)
+    bench_op(" echo_core=", ec_a, ec_b)
+    bench_op(" echo_uid=", eu_a, eu_b)
+    bench_op(" ticket=", tk_a, tk_b)
+    bench_op(" ctrl=", ca, cb)
+    bench_op(" px=", pxa, pxb)
+    bench_op(" hash=", h_a, h_b)
+    bench_op(" live=", live_a, live_b)
+    bench_op(" busy=", busy_a, busy_b)
+    bench_op(" ro=", ro_a, ro_b)
+    bench_op(" merge=", m_same, m_cross)
+    bench_op(" disp=", d_a, d_b)
+    bench_op(" used=", used_a, used_b)
     bench_lv(" clean=", cl_a)
     ok9 = 1
     when rc9a <= 0 || rc9b <= 0 || w9a <= 0 || w9b <= 0 { ok9 = 0 }
@@ -2062,10 +2024,8 @@ fn alg_bench {
         when core_a != 0 || core_b != 0 { ok9 = 0 }
     }
     when ok9 == 1 { out " PASS\n" } otherwise {
-        out " FAIL rc="
-        bench_pair(rc9a, rc9b)
-        out " wait="
-        bench_pair(w9a, w9b)
+        bench_op(" FAIL rc=", rc9a, rc9b)
+        bench_op(" wait=", w9a, w9b)
         out "\n"
         when fail == 0 { fail = 9 }
     }
@@ -2097,30 +2057,22 @@ fn alg_bench {
     cl10 = app_bg_clean()
     col10 = 4278337888
     bench_lv("  [10] fate_topo split_k=", sk10)
-    out " core="
-    bench_pair(fate_sr_ca, fate_sr_cb)
-    out " live="
-    bench_pair(fate_last_live_a, fate_last_live_b)
-    out " busy="
-    bench_pair(fate_last_busy_a, fate_last_busy_b)
+    bench_op(" core=", fate_sr_ca, fate_sr_cb)
+    bench_op(" live=", fate_last_live_a, fate_last_live_b)
+    bench_op(" busy=", fate_last_busy_a, fate_last_busy_b)
     bench_lv(" top=", fate_sr_top)
     bench_lv(" bot=", fate_sr_bot)
     bench_lv(" accent=", fate_sr_acc)
     bench_lv(" relay_ticket=", fate_sr_ticket)
     bench_lv(" relay_core=", fate_sr_core)
-    out " px_relay="
-    bench_pair(px_rel, ac_rel)
+    bench_op(" px_relay=", px_rel, ac_rel)
     bench_lv(" merge=", mg10)
-    out " px_merge="
-    bench_pair(px_mrg, ac_mrg)
+    bench_op(" px_merge=", px_mrg, ac_mrg)
     bench_lv(" hash_relay=", h_rel)
     bench_lv(" hash_merge=", h_mrg)
-    out " deny="
-    bench_pair(dn_r, dn_m)
-    out " cnt="
-    bench_pair(fg_topo_count(544), fg_topo_count(548))
-    out "/"
-    bench_pair(fg_topo_count(556), fg_topo_count(552))
+    bench_op(" deny=", dn_r, dn_m)
+    bench_op(" cnt=", fg_topo_count(544), fg_topo_count(548))
+    bench_op("/", fg_topo_count(556), fg_topo_count(552))
     bench_ruc(ro10, us10, cl10)
     ok10 = 1
     when sh10 < 0 || sh11 < 0 || sk10 != 2 { ok10 = 0 }
@@ -2135,14 +2087,10 @@ fn alg_bench {
         when fate_last_live_a != 1 || fate_last_live_b != 1 || fate_last_busy_a != 1 || fate_last_busy_b != 1 { ok10 = 0 }
     }
     when ok10 == 1 { out " PASS\n" } otherwise {
-        out " FAIL rc="
-        bench_pair(sk10, sk10)
-        out "/"
-        bench_pair(sk10, r10d)
-        out " wait="
-        bench_pair(sk10, sk10)
-        out "/"
-        bench_pair(sk10, w10d)
+        bench_op(" FAIL rc=", sk10, sk10)
+        bench_op("/", sk10, r10d)
+        bench_op(" wait=", sk10, sk10)
+        bench_op("/", sk10, w10d)
         out "\n"
         when fail == 0 { fail = 10 }
     }
@@ -2168,16 +2116,13 @@ fn alg_bench {
     cl11 = app_bg_clean()
     bench_lv("  [11] fate_autonomy m_small=", m11s)
     bench_lv(" m_big=", m11b)
-    out " live="
-    bench_pair(lv11a, lv11b)
-    out " busy="
-    bench_pair(bz11a, bz11b)
+    bench_op(" live=", lv11a, lv11b)
+    bench_op(" busy=", bz11a, bz11b)
     bench_lv(" hash_s=", h11s)
     bench_lv(" hash_m=", h11m)
     bench_lv(" thresh=", t11b)
     bench_lv("->", fg_topo_thresh())
-    out " budget="
-    bench_pair(b11a, b11b)
+    bench_op(" budget=", b11a, b11b)
     bench_ruc(ro11, us11, cl11)
     ok11 = 1
     when m11s != 2 || m11b != 1 || r11s != 2 || r11b != 1 { ok11 = 0 }
@@ -2218,19 +2163,14 @@ fn alg_bench {
     surf_free(sh12)
     us12 = bench_used()
     cl12 = app_bg_clean()
-    out "  [12] vfs_img_mod "
-    bench_pair(f12a, p12a)
-    out "/"
-    bench_pair(p12b, o12a)
-    out " ppm="
-    bench_pair(f12b, p12c)
+    bench_op("  [12] vfs_img_mod ", f12a, p12a)
+    bench_op("/", p12b, o12a)
+    bench_op(" ppm=", f12b, p12c)
     bench_lv("/", o12b)
     bench_q(q12_0, q12_1, q12_2)
-    out " mq="
-    bench_pair(qh12, ql12)
+    bench_op(" mq=", qh12, ql12)
     bench_ops(ohi12, olo12)
-    out " hash="
-    bench_pair(hhi12, hlo12)
+    bench_op(" hash=", hhi12, hlo12)
     bench_ruc(ro12, us12, cl12)
     ok12 = 1
     when f12a != 1 || p12a != 4280161290 || p12b != 4280489485 || o12a <= 0 { ok12 = 0 }
@@ -2261,12 +2201,9 @@ fn alg_bench {
     surf_free(sh13)
     us13 = bench_used()
     cl13 = app_bg_clean()
-    out "  [13] vfs_img_comp png="
-    bench_pair(f13a, p13a)
-    out "/"
-    bench_pair(p13b, o13a)
-    out " jpeg="
-    bench_pair(f13b, p13c)
+    bench_op("  [13] vfs_img_comp png=", f13a, p13a)
+    bench_op("/", p13b, o13a)
+    bench_op(" jpeg=", f13b, p13c)
     bench_lv("/", p13d)
     bench_q(q13_0, q13_1, q13_2)
     bench_lv(" mq=", ql13)
@@ -2304,8 +2241,7 @@ fn alg_bench {
     cl14 = app_bg_clean()
     bench_lv("  [14] vfs_aud_wav ac97=", ac14)
     bench_lv(" dma=", dm14)
-    out " fmt="
-    bench_pair(f14, flo14)
+    bench_op(" fmt=", f14, flo14)
     bench_q(q14_0, q14_1, q14_2)
     bench_ops(ohi14, olo14)
     bench_ruc(ro14, us14, cl14)
@@ -2336,10 +2272,8 @@ fn alg_bench {
     surf_free(sh15)
     us15 = bench_used()
     cl15 = app_bg_clean()
-    out "  [15] vfs_vid_mjpeg fmt="
-    bench_pair(f15, flo15)
-    out " px="
-    bench_pair(p15a, p15b)
+    bench_op("  [15] vfs_vid_mjpeg fmt=", f15, flo15)
+    bench_op(" px=", p15a, p15b)
     bench_q(q15_0, q15_1, q15_2)
     bench_lv(" mq=", ql15)
     bench_ops(ohi15, olo15)
@@ -2375,8 +2309,7 @@ fn alg_bench {
     surf_free(sh16)
     us16 = bench_used()
     cl16 = app_bg_clean()
-    out "  [16] vfs_util_suite zip="
-    bench_pair(f16, flo16)
+    bench_op("  [16] vfs_util_suite zip=", f16, flo16)
     bench_q(q16_0, q16_1, q16_2)
     bench_ops(ohi16, olo16)
     bench_lv(" text=", f16t)
@@ -2416,14 +2349,12 @@ fn alg_bench {
     surf_free(sh17b)
     us17 = bench_used()
     bench_lv("  [17] fate_gpu_equiv gpu=", gpu_is_present())
-    out " h="
-    bench_pair(hc17, hg17)
+    bench_op(" h=", hc17, hg17)
     bench_lv(" ch=", gpu_fate_choose(512))
     bench_lv(" th=", th17_0)
     bench_lv("->", gpu_route_thresh())
     bench_lv(" gen=", gpu_equiv_gen())
-    out " fmt="
-    bench_pair(f17, app_last_mfmt)
+    bench_op(" fmt=", f17, app_last_mfmt)
     bench_q(q17_0, q17_1, q17_2)
     bench_ops(ohi17, olo17)
     bench_lv(" evict=", app_pkg_evict_cnt)
@@ -2474,8 +2405,7 @@ fn alg_bench {
     cl18 = app_bg_clean()
     bench_lv("  [18] fate_llm_iface eng=", llm_engine_id())
     bench_lv(" caps=", llm_caps_of())
-    out " vein="
-    bench_pair(mg18, gp18)
+    bench_op(" vein=", mg18, gp18)
     bench_q(q18_0, q18_1, q18_2)
     bench_ops(ohi18, olo18)
     bench_lv(" tier=", t18_0)
@@ -2484,13 +2414,10 @@ fn alg_bench {
     bench_lv(" budget=", b18_0)
     bench_lv("->", b18_1)
     bench_lv("->", b18_2)
-    out " ckpt="
-    bench_pair(ck18_0, ck18_1)
+    bench_op(" ckpt=", ck18_0, ck18_1)
     bench_lv(" st=", st18)
-    out " hash="
-    bench_pair(hp18, hr18)
-    out " fmt="
-    bench_pair(f18, f18r)
+    bench_op(" hash=", hp18, hr18)
+    bench_op(" fmt=", f18, f18r)
     bench_ruc(ro18, us18, cl18)
     ok18 = 1
     when llm_engine_id() != 2 || llm_caps_of() <= 0 || mg18 != 1229866582 || gp18 != 8 { ok18 = 0 }
@@ -2500,6 +2427,44 @@ fn alg_bench {
     when f18 != 14 || f18r != 14 || ro18 != 1 || us18 != 0 || cl18 != 1 { ok18 = 0 }
     fail = bench_pf(ok18, 18, fail)
 
+    sh19 = surf_create_dynamic(64, 48, 2, 0, 0)
+    t19 = bridge.ticks()
+    gpu_hw_cmd()
+    gpu_hw_route_step()
+    tier19 = gpu_hw_tier()
+    img_go(sh19, "/apps/gpu_hw.mf", 7)
+    f19 = app_last_mfmt
+    ohi19 = app_last_mops
+    ro19 = app_last_ro
+    hh19 = peek32(surf_px_addr(sh19, 4096))
+    hc19 = peek32(surf_px_addr(sh19, 4100))
+    q19_0 = fg_mod_hint_quality(1000)
+    q19_1 = fg_mod_bidir_feedback(1000, ohi19, 22000, 15)
+    img_go(sh19, "/apps/gpu_hw.mf", 7)
+    olo19 = app_last_mops
+    f19b = app_last_mfmt
+    q19_2 = fg_mod_bidir_feedback(1000, olo19, 6000, 15)
+    ro19 = ro19 * app_last_ro
+    surf_free(sh19)
+    us19 = bench_used()
+    cl19 = app_bg_clean()
+    bench_lv("  [19] fate_gpu_hw vgpu=", gpu_hw_present())
+    bench_lv(" dev=", gpu_hw_vdev())
+    bench_lv(" resp=", gpu_hw_resp())
+    bench_lv(" cmds=", gpu_hw_cmds())
+    bench_op(" h=", hc19, hh19)
+    bench_lv(" tier=", tier19)
+    bench_lv(" gen=", gpu_hw_gen())
+    bench_lv(" lat=", gpu_hw_ema())
+    bench_op(" fmt=", f19, f19b)
+    bench_q(q19_0, q19_1, q19_2)
+    bench_ops(ohi19, olo19)
+    bench_ruc(ro19, us19, cl19)
+    ok19 = 1
+    when gpu_hw_present() != 1 || gpu_hw_ok() != 1 || gpu_hw_resp() != 4353 || gpu_hw_cmds() < 1 || tier19 != 2 { ok19 = 0 }
+    when hc19 == 0 || hc19 != hh19 || f19 != 15 || f19b != 15 || olo19 <= 0 || olo19 >= ohi19 { ok19 = 0 }
+    when q19_0 != 3 || q19_1 != 2 || q19_2 != 3 || ro19 != 1 || us19 != 0 || cl19 != 1 { ok19 = 0 }
+    fail = bench_pf(ok19, 19, fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

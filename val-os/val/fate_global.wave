@@ -16,6 +16,7 @@ use val/fate_registry
 use val/fate_domain
 use val/gpu_equiv
 use val/llm_iface
+use val/gpu_hw
 
 fn fg_base -> 0x2F03000
 fn fg_cursor_addr slot -> 0x2F03100 + slot * 8
@@ -262,6 +263,7 @@ fn fg_step reason {
     m_self_optimize()
     gpu_fate_self_opt()
     llm_fate_step()
+    gpu_hw_route_step()
 
     # 3b. Fate-1 domain topology: closed-loop split/merge threshold self-optimization
     fg_topo_self_opt()

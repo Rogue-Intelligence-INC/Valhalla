@@ -81,21 +81,6 @@ fn vuser_eq a b {
     -> 0
 }
 
-fn vuser_copy a dst {
-    i = 0
-    loop {
-        c = peek(a + i)
-        poke(dst + i, c)
-        ? c == 0 -> i
-        i = i + 1
-        when i > 90 {
-            poke(dst + 90, 0)
-            -> 90
-        }
-    }
-    -> i
-}
-
 fn vuser_hash salt pass dst {
     n = 0
     i = 0

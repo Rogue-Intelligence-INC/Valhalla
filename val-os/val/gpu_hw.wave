@@ -1,0 +1,167 @@
+# val/gpu_hw.wave - lean VirtIO-GPU passive discovery + controlq bridge.
+# FateBus 0x2F03800+696..724: +696 hw_present, +700 hw_vdev, +704 hw_cmd_ok,
+# +708 hw_cmds, +712 hw_resp_type, +716 hw_route_tier, +720 hw_lat_ema, +724 hw_gen.
+# DMA pages and the split virtqueue come from the architecture helpers in val/hw.
+use val/hw
+use val/dev
+use val/math
+use val/gpu_equiv
+use val/fate_domain
+
+gh_present = 0
+gh_vdev = 0
+gh_ok = 0
+gh_cmds = 0
+gh_resp = 0
+gh_tier = 0
+gh_ema = 0
+gh_gen = 0
+gh_common = 0
+gh_notify = 0
+gh_mult = 0
+gh_qsz = 0
+gh_bus = 0
+gh_slot = 0
+gh_func = 0
+gh_buf = 0
+
+fn gh_publish {
+    fd_init()
+    fd_w32(49298104, gh_present)
+    fd_w32(49298108, gh_vdev)
+    fd_w32(49298112, gh_ok)
+    fd_w32(49298116, gh_cmds)
+    fd_w32(49298120, gh_resp)
+    fd_w32(49298124, gh_tier)
+    fd_w32(49298128, gh_ema)
+    fd_w32(49298132, gh_gen)
+    -> 1
+}
+fn gh_stat v {
+    hw_w8(gh_common + 20, v)
+    -> hw_r8(gh_common + 20)
+}
+fn gh_caps {
+    p = hw_pci_read(gh_bus, gh_slot, gh_func, 52) % 256
+    n = 0
+    loop {
+        when p < 64 || n >= 48 { break }
+        c = hw_pci_read(gh_bus, gh_slot, gh_func, p)
+        when c % 256 == 9 {
+            t = c / 16777216
+            bar = hw_pci_read(gh_bus, gh_slot, gh_func, p + 4) % 256
+            raw = hw_pci_read(gh_bus, gh_slot, gh_func, 16 + bar * 4)
+            a = raw - raw % 16 + hw_pci_read(gh_bus, gh_slot, gh_func, p + 8)
+            when raw / 4 % 2 == 1 { a = a + hw_pci_read(gh_bus, gh_slot, gh_func, 20 + bar * 4) * 4294967296 }
+            when t == 1 { gh_common = a }
+            when t == 2 {
+                gh_notify = a
+                gh_mult = hw_pci_read(gh_bus, gh_slot, gh_func, p + 16)
+            }
+        }
+        p = c / 256 % 256
+        n = n + 1
+    }
+    -> gh_common
+}
+fn gh_queue_setup {
+    c = gh_common
+    dma_w16(c, 22, 0)
+    gh_qsz = dma_r16(c, 24)
+    ? gh_qsz < 2 || gh_qsz > 256 -> 0
+    ring = dma_alloc_pages(3)
+    ? ring == 0 -> 0
+    ? fq_create(ring, gh_qsz) == 0 -> 0
+    gh_buf = dma_alloc_pages(1)
+    ? gh_buf == 0 -> 0
+    hw_w64(c + 32, fq_desc_phys())
+    hw_w64(c + 40, fq_avail_phys())
+    hw_w64(c + 48, fq_used_phys())
+    dma_w16(c, 28, 1)
+    -> dma_r16(c, 28)
+}
+fn gpu_hw_cmd {
+    ? gh_present == 0 || gh_qsz < 2 || gh_buf == 0 -> 0
+    cmd = gh_buf
+    rsp = gh_buf + 1024
+    dma_zero(cmd, 24)
+    dma_zero(rsp, 512)
+    dma_w32(cmd, 0, 256)
+    ? fq_submit_pair(cmd, 24, rsp, 408) == 0 -> 0
+    t0 = bridge.ticks()
+    dma_w16(gh_notify, dma_r16(gh_common, 30) * gh_mult, 0)
+    done = fq_wait_used()
+    lat = bridge.ticks() - t0
+    when lat < 0 { lat = 0 }
+    gh_resp = dma_r32(rsp, 0)
+    gh_cmds = gh_cmds + 1
+    gh_ok = 0
+    when done == 1 && gh_resp == 4353 { gh_ok = 1 }
+    when gh_ema == 0 { gh_ema = lat } otherwise { gh_ema = (gh_ema * 3 + lat) / 4 }
+    gh_publish()
+    -> gh_ok
+}
+fn gpu_hw_init {
+    gh_present = 0
+    gh_vdev = 0
+    gh_ok = 0
+    gh_common = 0
+    gh_notify = 0
+    gh_tier = 0
+    gh_buf = 0
+    when hw_bare() == 1 {
+        i = 0
+        loop {
+            when i >= dev_count() || gh_present == 1 { break }
+            ids = peek32(dev_rec(i) + 4)
+            when ids % 65536 == 6900 && (ids / 65536 == 4176 || ids / 65536 == 4160) {
+                loc = peek32(dev_rec(i))
+                gh_bus = loc / 65536
+                gh_slot = loc / 256 % 256
+                gh_func = loc % 256
+                hw_pci_enable(gh_bus, gh_slot, gh_func)
+                gh_caps()
+                when gh_common != 0 && gh_notify != 0 {
+                    gh_present = 1
+                    gh_vdev = ids / 65536 * 65536 + ids % 65536
+                }
+            }
+            i = i + 1
+        }
+    }
+    when gh_present == 1 {
+        gh_stat(0)
+        gh_stat(1)
+        gh_stat(3)
+        hw_w32(gh_common + 0, 1)
+        v1 = hw_r32(gh_common + 4) % 2
+        hw_w32(gh_common + 8, 0)
+        hw_w32(gh_common + 12, 0)
+        hw_w32(gh_common + 8, 1)
+        hw_w32(gh_common + 12, v1)
+        s = gh_stat(11)
+        when s / 8 % 2 == 1 && gh_queue_setup() == 1 {
+            gh_stat(15)
+            gpu_hw_cmd()
+        }
+    }
+    gpu_hw_route_step()
+    -> gh_present
+}
+fn gpu_hw_route_step {
+    old = gh_tier
+    gh_tier = 0
+    when gpu_is_present() == 1 { gh_tier = 1 }
+    when gh_present == 1 && gh_ok == 1 && gh_ema < 100000 { gh_tier = 2 }
+    when gh_tier != old { gh_gen = gh_gen + 1 }
+    gh_publish()
+    -> gh_tier
+}
+fn gpu_hw_present -> gh_present
+fn gpu_hw_vdev -> gh_vdev
+fn gpu_hw_ok -> gh_ok
+fn gpu_hw_cmds -> gh_cmds
+fn gpu_hw_resp -> gh_resp
+fn gpu_hw_tier -> gh_tier
+fn gpu_hw_ema -> gh_ema
+fn gpu_hw_gen -> gh_gen
