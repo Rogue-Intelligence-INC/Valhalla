@@ -1,5 +1,7 @@
 # Val-OS 安全、域隔离与双轨加密技术规范
 
+> **v0.1.0-alpha.3 隔离基线更新**：取消独立的“四元胶囊”冗余概念。原生 Wave 模块继续运行在轻量 `Space` + `fate_domain` + `rights` + W^X 隔离下；外来指令与 ABI 统一收口到默认未加载的可插拔模块 `val/compat.wave`（`mod_id=13`），通过 `Space` 有界页窗口（`sid=15`）、`fate_domain`（`uid=2013`）和 `rights` 能力掩码拦截越界读写（`fault_oob`）、越权调用（`fault_cap`）与非法指令（`fault_op`），卸载后零残留。
+
 > 代码基线：`Valhalla/val-os` 提交 `ad33770`。本文描述 `ad33770` 中已经实现的安全机制；尚未落地的目标（例如面向任意执行域自动派发独立 CR3 的域投影）会明确标注为“未完成”。
 
 ---

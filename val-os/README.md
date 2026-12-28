@@ -1,8 +1,8 @@
 # Val-OS
 
-当前 A 测发布版本：**Val-OS v0.1.0-alpha.2**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.3**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
 
-Val-OS v0.1.0-alpha.2 新增 `val/fate_bidir.wave` 全局软件 ↔ 硬件双向 Fate 优化桥：上层负载意图向下调整硬件队列 / DMA 参数与驱动 `opgroup` 变体（第 1、2 层），底层实测遥测向上反馈给软件路径与全局调度。`val/adapt.wave` 的 `ad_gen_func_drv_v2` 合成带多变体的功能级自适应驱动，由端内 `/wavec.wave` 编译并在 Ring-3 运行；`[33] fate_bidir_driver_opt` 在同一混合突变负载下与固定参数的静态基线路径对照。第 3 层动态代码热特化只预留槽位与回滚协议（`ad_gen_l3_spec_v2`、`wc_l3_*`、`fr_l3_*`），**默认关闭**，只有显式打开开关时才生效。
+Val-OS v0.1.0-alpha.3 确立“纯 Wave 内核底座 + 可插拔外来兼容系统模块”基线（显式放弃冗余“胶囊”抽象），新增 `val/compat.wave`（`mod_id=13`，默认启动不加载、零开销）。按需调用 `compat_load` 后通过 `Space`（`sid=15`）、`fate_domain`（`uid=2013`）与 `rights` 能力掩码建立有界沙箱，接入 `fate_registry` 与 `fate_bidir` 实现外来字节码 + ABI 垫片的 Mode 0/Mode 1 双向加速、严格越界/越权/非法指令故障拦截与零残留卸载（`[34] fate_compat_module`）。第 3 层动态代码热特化保持**默认关闭**（`l3_off=1`）。
 
 Val-OS 是自己的独立操作系统，用 Wave 编写。它不是 Linux。系统源码里的条件返回写成 `? cond -> expr`。默认产物是 QEMU 镜像：BIOS 引导后由 Wave 完成 init、登录和 shell。`exit` 回到登录，系统继续运行。默认实施路线见 [`docs/ROUTE.md`](docs/ROUTE.md)：改 Wave 系统，编译镜像，再在 QEMU 里跑 `check.ps1`。当前已经具备的功能见 [`docs/FEATURES.md`](docs/FEATURES.md)。
 

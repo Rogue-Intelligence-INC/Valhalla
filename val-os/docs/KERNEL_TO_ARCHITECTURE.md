@@ -1,5 +1,7 @@
 # Val-OS 内核到架构深度技术文档
 
+> **v0.1.0-alpha.3 增补**：核心底座（引导、`Space`、`Fate`、四元）保持纯 Wave，不增加“胶囊”容器层；外来指令与 ABI 兼容收口为默认未加载的可插拔系统模块 `val/compat.wave`（`0x2F5D000..0x2F5DFFF`，`Space sid=15`，`fate_domain uid=2013`），由 `[34] fate_compat_module` 端到端验证。
+
 > 代码基线：`Valhalla/val-os` 提交 `ad33770`。本文按“上电 → 机器层 → Fate-0 → FateBus → Fate-1 → 计算与设备 → Fate-2 与应用”的顺序逐层说明实现机制，并标出源码文件与关键函数。地址均以 `bare/layout.wave` 与各模块文件头注释为准，总表见 [`ARCHITECTURE.md`](ARCHITECTURE.md) §5。
 
 ---

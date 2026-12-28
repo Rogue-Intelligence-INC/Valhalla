@@ -27,6 +27,7 @@ use val/opgraph_fate
 use val/app_pipeline
 use val/driver
 use val/adapt
+use val/compat
 
 app_inited = 0
 app_next_id = 1
@@ -3142,6 +3143,165 @@ fn alg_bench_bidir_driver_opt fail {
     -> bench_pf(ok, 33, fail)
 }
 
+
+# [34] fate_compat_module: Pluggable foreign-instruction/ABI compatibility layer
+# (default unloaded -> dynamic Fate registration + Space sandbox -> Mode 0 vs Mode 1
+# bidirectional Fate acceleration with exact hash match -> strict fault containment -> clean unload).
+fn alg_bench_34_compat fail {
+    saved34 = val_uid
+    val_uid = 0
+
+    # 1. Verify default UNLOADED at start (zero Space pages, zero fate_registry slots)
+    sb = sp_base()
+    pg_pre = fb_r32(sb + 16)
+    cnt_pre = fr_count()
+    pre_off = 0
+    when compat_loaded() == 0 && fr_find(compat_mod_id()) < 0 && compat_space_pages() == 0 { pre_off = 1 }
+
+    # 2. Dynamic load with bounded rights mask (1=proc | 64=input | 128=display = 193; NO secrets/power/update/fs_write)
+    ld_ok = compat_load(193)
+    reg_ok = 0
+    when fr_find(compat_mod_id()) >= 0 && fr_state_of(compat_mod_id()) >= 2 { reg_ok = 1 }
+    dom_ok = 0
+    when fg_domain_pages_used(compat_domain_uid()) == 2 { dom_ok = 1 }
+    pg_ld = compat_space_pages()
+
+    # Seed deterministic input vectors A[0..255] at sandbox 0..1023, B[0..255] at 1024..2047
+    # Output DST[0..255] will be allocated via SYS_ALLOC in [4096..5119]
+    seed_ok = 1
+    i = 0
+    loop {
+        when i >= 256 { break }
+        when compat_mem_w32(i * 4, (i * 17 + 13) % 1009) == 0 { seed_ok = 0 }
+        when compat_mem_w32(1024 + i * 4, (i * 29 + 7) % 1009) == 0 { seed_ok = 0 }
+        i = i + 1
+    }
+    # Sentinel word at 3072 to verify faults never corrupt sandbox memory
+    compat_mem_w32(3072, 0x5A5AA5A5)
+
+    # Build portable foreign bytecode program:
+    #   R0 = 1024; SYSCALL(SYS_ALLOC) -> R0 = dst_addr (4096)
+    #   R5 = R0 (save dst_addr)
+    #   R1 = 0 (a_addr), R2 = 1024 (b_addr), R3 = 256 (count), R4 = 80 (iters)
+    #   SYSCALL(SYS_VEC_ACCEL)
+    #   R0 = R5 (dst_addr), R1 = 256 (words); SYSCALL(SYS_WRITE_OUT) -> folds hash
+    #   R6 = 0; LD32 R6, [R5 + 0]; ADD R6, R6, 1; ST32 R6, [R5 + 1024] (exercise LD32/ADD/ST32)
+    #   SYSCALL(SYS_CLOCK)
+    #   HALT
+    k = 0
+    k = compat_emit(k, 1, 0, 0, 0, 1024)
+    k = compat_emit(k, 8, 0, 0, 0, 1)
+    k = compat_emit(k, 1, 5, 0, 0, 0)
+    k = compat_emit(k, 2, 5, 0, 0, 0)
+    k = compat_emit(k, 1, 1, 0, 0, 0)
+    k = compat_emit(k, 1, 2, 0, 0, 1024)
+    k = compat_emit(k, 1, 3, 0, 0, 256)
+    k = compat_emit(k, 1, 4, 0, 0, 80)
+    k = compat_emit(k, 8, 0, 0, 0, 3)
+    k = compat_emit(k, 1, 0, 0, 0, 0)
+    k = compat_emit(k, 2, 0, 5, 0, 0)
+    k = compat_emit(k, 1, 1, 0, 0, 256)
+    k = compat_emit(k, 8, 0, 0, 0, 2)
+    k = compat_emit(k, 5, 6, 5, 0, 0)
+    k = compat_emit(k, 2, 6, 7, 0, 1)
+    k = compat_emit(k, 6, 6, 5, 0, 1024)
+    k = compat_emit(k, 8, 0, 0, 0, 4)
+    k = compat_emit(k, 0, 0, 0, 0, 0)
+
+    # 3a. Mode 0 (strict step-by-step foreign interpreter baseline)
+    rc0 = compat_exec(k, 1024)
+    base_t = compat_last_ticks()
+    h0 = compat_last_hash()
+
+    # 3b. Report workload to Fate bidirectional bridge -> switch to Mode 1 fast-path
+    fbd_publish_intent(compat_fbd_slot(), compat_mod_id(), 2, 16, 0, 0, 85)
+    fbd_report_hw(compat_fbd_slot(), compat_mod_id(), base_t, base_t, 120, 0, 64)
+    fbd_step()
+    m1 = compat_fate_sync()
+
+    rc1 = compat_exec(k, 1024)
+    opt_t = compat_last_ticks()
+    h1 = compat_last_hash()
+
+    # 3c. Inject fault/backpressure -> verify Fate automatic fallback to Mode 0
+    fbd_report_hw(compat_fbd_slot(), compat_mod_id(), 900, 1800, 920, 400, 2)
+    fbd_step()
+    m_fb = compat_fate_sync()
+    fbd_clear_hw(compat_fbd_slot())
+    fbd_clear_intent(compat_fbd_slot())
+    fbd_step()
+    sw_cnt = compat_mode_switches()
+
+    match_ok = 0
+    when rc0 == 0 && rc1 == 0 && h0 == h1 && h0 != 0 { match_ok = 1 }
+    gain_pct = 0
+    when base_t > 0 && base_t > opt_t { gain_pct = ((base_t - opt_t) * 100) / base_t }
+
+    # 4. Strict fault containment tests (OOB, forbidden syscall, invalid opcode)
+    # (a) OOB memory write at addr = 8192
+    f1 = 0
+    f1 = compat_emit(f1, 1, 1, 0, 0, 8192)
+    f1 = compat_emit(f1, 1, 2, 0, 0, 1234)
+    f1 = compat_emit(f1, 6, 2, 1, 0, 0)
+    f1 = compat_emit(f1, 0, 0, 0, 0, 0)
+    rc_oob = compat_exec(f1, 64)
+
+    # (b) Forbidden syscall SYS_FORBIDDEN_TEST (requires secrets cap bit 8)
+    f2 = 0
+    f2 = compat_emit(f2, 8, 0, 0, 0, 5)
+    f2 = compat_emit(f2, 0, 0, 0, 0, 0)
+    rc_cap = compat_exec(f2, 64)
+
+    # (c) Invalid foreign opcode (99)
+    f3 = 0
+    f3 = compat_emit(f3, 99, 0, 0, 0, 0)
+    f3 = compat_emit(f3, 0, 0, 0, 0, 0)
+    rc_op = compat_exec(f3, 64)
+
+    sent_ok = 0
+    when compat_mem_r32(3072) == 0x5A5AA5A5 { sent_ok = 1 }
+    rej = compat_fault_oob() + compat_fault_cap() + compat_fault_op()
+
+    # 5. Clean unload -> zero leaked Space pages, zero fate_registry slots, zero domain pages
+    un_ok = compat_unload()
+    post_off = 0
+    when compat_loaded() == 0 { post_off = 1 }
+    dereg_ok = 0
+    when fr_find(compat_mod_id()) < 0 && fr_count() == cnt_pre { dereg_ok = 1 }
+    pg_post = fb_r32(sb + 16)
+    dom_post = fg_domain_pages_used(compat_domain_uid())
+
+    inv = 0
+    when pre_off != 1 || ld_ok != 1 || reg_ok != 1 || dom_ok != 1 || pg_ld != 2 || seed_ok != 1 { inv = 1 }
+    when match_ok != 1 || m1 != 1 || m_fb != 0 || sw_cnt < 2 || opt_t >= base_t { inv = 1 }
+    when rc_oob != 0 - 1 || rc_cap != 0 - 2 || rc_op != 0 - 3 || rej != 3 || sent_ok != 1 { inv = 1 }
+    when un_ok != 1 || post_off != 1 || dereg_ok != 1 || pg_post != pg_pre || dom_post != 0 { inv = 1 }
+
+    ro = 1
+    us = bench_used()
+    cl = app_bg_clean()
+    val_uid = saved34
+
+    bench_lv("  [34] fate_compat_module pre_off=", pre_off)
+    bench_lv(" ld=", ld_ok)
+    bench_lv(" reg=", reg_ok)
+    bench_lv(" dom=", dom_ok)
+    bench_lv(" base_t=", base_t)
+    bench_lv(" opt_t=", opt_t)
+    bench_lv(" gain%=", gain_pct)
+    bench_lv(" hash=", h1)
+    bench_lv(" match=", match_ok)
+    bench_lv(" sw=", sw_cnt)
+    bench_lv(" rej=", rej)
+    bench_lv(" post_off=", post_off)
+    bench_lv(" dereg=", dereg_ok)
+    bench_lv(" inv=", inv)
+    bench_ruc(ro, us, cl)
+    ok = 1
+    when inv != 0 || ro != 1 || us != 0 || cl != 1 { ok = 0 }
+    -> bench_pf(ok, 34, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -4252,6 +4412,7 @@ fn alg_bench {
     fail = alg_bench_wavec_selfhost(fail)
     fail = alg_bench_unknown_hw_closed_loop(fail)
     fail = alg_bench_bidir_driver_opt(fail)
+    fail = alg_bench_34_compat(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

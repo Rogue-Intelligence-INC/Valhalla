@@ -1,0 +1,629 @@
+# Val-OS Pluggable Foreign-Instruction & ABI Compatibility Module (v0.1.0-alpha.3).
+# Pure Wave system module registered into Fate on demand.
+# Default UNLOADED at boot: zero Space pages, zero fate_registry slots, zero overhead.
+#
+# Zero-overlap FateBus telemetry & VM register window: 0x2F5D000..0x2F5DFFF (4 KiB)
+#   0x2F5D000..0x2F5D0FF  Module header & telemetry (magic 0x434D5031 "CMP1")
+#   0x2F5D100..0x2F5D13F  Foreign VM register file R0..R7 (8 x 8 B)
+#   0x2F5D200..0x2F5D9FF  Foreign bytecode staging buffer (up to 256 insns x 8 B = 2 KiB)
+#
+# Sandbox linear memory (8 KiB = 2 x 4 KiB pages) is allocated dynamically from Space
+# (sid = 15) on compat_load() and completely reclaimed on compat_unload().
+# Execution isolation uses existing Space + fate_domain (uid = 2013) + rights capabilities.
+#
+# Foreign Bytecode ISA (8 bytes per instruction: op, rd, rs, aux, imm32):
+#   0 = HALT                     stop execution cleanly
+#   1 = MOVI rd, imm             R[rd] = imm
+#   2 = ADD  rd, rs, imm         R[rd] = R[rd] + R[rs] + imm
+#   3 = SUB  rd, rs, imm         R[rd] = R[rd] - R[rs] - imm
+#   4 = MUL  rd, rs, imm         R[rd] = (imm != 0) ? R[rd] * imm : R[rd] * R[rs]
+#   5 = LD32 rd, [rs + imm]      bounds-checked 32-bit load from Space sandbox memory
+#   6 = ST32 rd, [rs + imm]      bounds-checked 32-bit store to Space sandbox memory
+#   7 = JNZ  rd, imm             if R[rd] != 0 then pc = imm
+#   8 = SYSCALL imm              foreign POSIX-like ABI shim call:
+#         1 = SYS_ALLOC          R0=size -> sandbox bump alloc in [4096..8192)
+#         2 = SYS_WRITE_OUT      R0=addr, R1=words -> fold into abi_out_accum (cap 128)
+#         3 = SYS_VEC_ACCEL      R0=dst, R1=a, R2=b, R3=count, R4=iters -> Mode 0/1 dispatch
+#         4 = SYS_CLOCK          R0 <- bridge.ticks()
+#         5 = SYS_FORBIDDEN_TEST requires secrets cap (bit 8); rejected in strict sandbox
+
+use bare/layout
+use val/fate_bus
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/rights
+use val/alg_group
+
+fn compat_base -> 0x2F5D000
+fn compat_regs_base -> 0x2F5D100
+fn compat_code_base -> 0x2F5D200
+fn compat_mod_id -> 13
+fn compat_sid -> 15
+fn compat_domain_uid -> 2013
+fn compat_fbd_slot -> 5
+fn compat_max_insns -> 256
+fn compat_sandbox_bytes -> 8192
+
+fn compat_loaded {
+    cb = compat_base()
+    when fb_r32(cb + 0) == 0x434D5031 && fb_r32(cb + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn compat_mode {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 36)
+}
+
+fn compat_mode_switches {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 40)
+}
+
+fn compat_total_insns {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 44)
+}
+
+fn compat_total_abi {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 48)
+}
+
+fn compat_last_ticks {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 52)
+}
+
+fn compat_last_hash {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 56)
+}
+
+fn compat_fault_oob {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 60)
+}
+
+fn compat_fault_cap {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 64)
+}
+
+fn compat_fault_op {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 68)
+}
+
+fn compat_last_err {
+    ? compat_loaded() == 0 -> 0 - 4
+    -> fb_r32(compat_base() + 72)
+}
+
+fn compat_abi_out {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(compat_base() + 100)
+}
+
+fn compat_space_pages {
+    ? compat_loaded() == 0 -> 0
+    -> fb_r32(sp_desc(compat_sid()) + 44)
+}
+
+fn compat_reg_get r {
+    ? r < 0 || r >= 8 -> 0
+    -> fb_r64(compat_regs_base() + r * 8)
+}
+
+fn compat_reg_set r v {
+    ? r < 0 || r >= 8 -> 0
+    fb_w64(compat_regs_base() + r * 8, v)
+    -> 1
+}
+
+fn compat_zero_page pa {
+    ? pa == 0 -> 0
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn compat_load rights_mask {
+    fb_ensure_init()
+    sp_ensure_init()
+    fbd_ensure_init()
+    fd_init()
+    when compat_loaded() == 1 { -> 1 }
+
+    cb = compat_base()
+    sb = sp_base()
+    pages_before = fb_r32(sb + 16)
+
+    i = 0
+    loop {
+        when i >= 512 { break }
+        fb_w64(cb + i, 0)
+        i = i + 8
+    }
+
+    sid = compat_sid()
+    ? sp_create(sid, compat_sandbox_bytes(), 0, 3) == 0 -> 0
+    ? sp_grow(sid, 2) == 0 -> 0
+    sp_set_used(sid, compat_sandbox_bytes())
+    pa0 = sp_page_at(sid, 0)
+    pa1 = sp_page_at(sid, 1)
+    ? pa0 == 0 || pa1 == 0 -> 0
+    compat_zero_page(pa0)
+    compat_zero_page(pa1)
+
+    ridx = fr_declare(compat_mod_id(), 8, 16, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(compat_mod_id(), 4, 2, "load,exec,mode,unload")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(compat_domain_uid(), 2)
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    fb_w32(cb + 4, 1)
+    fb_w32(cb + 8, 1)
+    fb_w32(cb + 12, compat_mod_id())
+    fb_w32(cb + 16, sid)
+    fb_w32(cb + 20, 2)
+    fb_w32(cb + 24, compat_sandbox_bytes())
+    fb_w32(cb + 28, compat_domain_uid())
+    fb_w32(cb + 32, rights_mask)
+    fb_w32(cb + 36, 0)
+    fb_w32(cb + 40, 0)
+    fb_w32(cb + 44, 0)
+    fb_w32(cb + 48, 0)
+    fb_w32(cb + 52, 0)
+    fb_w32(cb + 56, 0)
+    fb_w32(cb + 60, 0)
+    fb_w32(cb + 64, 0)
+    fb_w32(cb + 68, 0)
+    fb_w32(cb + 72, 0)
+    fb_w32(cb + 76, compat_fbd_slot())
+    fb_w32(cb + 80, compat_fbd_slot())
+    fb_w32(cb + 84, d_ticket)
+    fb_w32(cb + 88, d_core)
+    fb_w32(cb + 92, 0)
+    fb_w32(cb + 96, 0)
+    fb_w32(cb + 100, 0)
+    fb_w32(cb + 104, 4096)
+    fb_w32(cb + 108, pages_before)
+    fb_w32(cb + 0, 0x434D5031)
+    -> 1
+}
+
+fn compat_unload {
+    ? compat_loaded() == 0 -> 1
+    cb = compat_base()
+    sb = sp_base()
+    sid = compat_sid()
+    d_core = fb_r32(cb + 88)
+    last_t = fb_r32(cb + 52)
+    pages_before = fb_r32(cb + 108)
+
+    fbd_clear_intent(compat_fbd_slot())
+    fbd_clear_hw(compat_fbd_slot())
+    fg_complete_intent(compat_domain_uid(), compat_mod_id(), d_core, last_t, 2)
+
+    pa0 = sp_page_at(sid, 0)
+    pa1 = sp_page_at(sid, 1)
+    when pa0 != 0 { compat_zero_page(pa0) }
+    when pa1 != 0 { compat_zero_page(pa1) }
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    sd = sp_desc(sid)
+    when fb_r32(sd + 4) != 0 {
+        fb_w32(sd + 4, 0)
+        act = fb_r32(sb + 8)
+        when act > 0 { fb_w32(sb + 8, act - 1) }
+    }
+
+    fr_deregister(compat_mod_id())
+
+    i = 0
+    loop {
+        when i >= 512 { break }
+        fb_w64(cb + i, 0)
+        i = i + 8
+    }
+
+    ok = 1
+    when compat_loaded() != 0 { ok = 0 }
+    when fr_find(compat_mod_id()) >= 0 { ok = 0 }
+    when fg_domain_pages_used(compat_domain_uid()) != 0 { ok = 0 }
+    when fb_r32(sb + 16) != pages_before { ok = 0 }
+    -> ok
+}
+
+# ── Bounded Space Sandbox Memory Access ──────────────────────────────────
+fn compat_resolve_pa addr {
+    ? compat_loaded() == 0 -> 0
+    ? addr < 0 || addr + 4 > compat_sandbox_bytes() || (addr % 4) != 0 -> 0
+    sid = compat_sid()
+    when addr < 4096 {
+        pa0 = sp_page_at(sid, 0)
+        ? pa0 == 0 -> 0
+        -> pa0 + addr
+    }
+    pa1 = sp_page_at(sid, 1)
+    ? pa1 == 0 -> 0
+    -> pa1 + (addr - 4096)
+}
+
+fn compat_mem_r32 addr {
+    pa = compat_resolve_pa(addr)
+    ? pa == 0 -> 0 - 1
+    -> fb_r32(pa)
+}
+
+fn compat_mem_w32 addr val {
+    pa = compat_resolve_pa(addr)
+    ? pa == 0 -> 0
+    fb_w32(pa, val)
+    -> 1
+}
+
+fn compat_has_cap bit {
+    ? compat_loaded() == 0 -> 0
+    mask = fb_r32(compat_base() + 32)
+    when ((mask / bit) % 2) != 0 { -> 1 }
+    -> 0
+}
+
+# ── Foreign Bytecode Staging Helpers ─────────────────────────────────────
+fn compat_emit idx op rd rs aux imm {
+    ? idx < 0 || idx >= compat_max_insns() -> 0
+    p = compat_code_base() + idx * 8
+    fb_w8(p + 0, op)
+    fb_w8(p + 1, rd)
+    fb_w8(p + 2, rs)
+    fb_w8(p + 3, aux)
+    fb_w32(p + 4, imm)
+    -> idx + 1
+}
+
+# ── Mode 0 vs Mode 1 Vector Compute Variants (Fate Layer-2 Dispatch) ─────
+# Both compute the exact same affine vector kernel:
+#   dst[i] = (a[i] * 3 + b[i] * 5 + 7 + it) % 65521  for it in 0..iters-1, i in 0..count-1
+# Mode 0: strict step-by-step foreign interpreter path (per-element bounds & page lookup)
+fn compat_vec_var0 dst_addr a_addr b_addr count iters {
+    cb = compat_base()
+    it = 0
+    loop {
+        when it >= iters { break }
+        i = 0
+        loop {
+            when i >= count { break }
+            off = i * 4
+            pa_a = compat_resolve_pa(a_addr + off)
+            pa_b = compat_resolve_pa(b_addr + off)
+            pa_d = compat_resolve_pa(dst_addr + off)
+            when pa_a == 0 || pa_b == 0 || pa_d == 0 {
+                fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+                fb_w32(cb + 72, 0 - 1)
+                -> 0 - 1
+            }
+            va = fb_r32(pa_a)
+            vb = fb_r32(pa_b)
+            vd = (va * 3 + vb * 5 + 7 + it) % 65521
+            fb_w32(pa_d, vd)
+            i = i + 1
+        }
+        it = it + 1
+    }
+    fb_w32(cb + 44, fb_r32(cb + 44) + count * iters * 6)
+    -> count
+}
+
+# Mode 1: Fate-accelerated batched native-opgroup fast-path
+# Validates entire Space spans once, resolves physical base pointers once, runs tight native loop.
+fn compat_vec_var1 dst_addr a_addr b_addr count iters {
+    cb = compat_base()
+    ? count <= 0 || iters <= 0 -> 0
+    span = count * 4
+    when dst_addr < 0 || a_addr < 0 || b_addr < 0 {
+        fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+        fb_w32(cb + 72, 0 - 1)
+        -> 0 - 1
+    }
+    when (dst_addr % 4) != 0 || (a_addr % 4) != 0 || (b_addr % 4) != 0 {
+        fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+        fb_w32(cb + 72, 0 - 1)
+        -> 0 - 1
+    }
+    when dst_addr + span > compat_sandbox_bytes() || a_addr + span > compat_sandbox_bytes() || b_addr + span > compat_sandbox_bytes() {
+        fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+        fb_w32(cb + 72, 0 - 1)
+        -> 0 - 1
+    }
+    # Fast-path requires each vector to reside within a single 4 KiB Space page;
+    # otherwise falls back cleanly to Mode 0 element-wise resolver.
+    when (dst_addr / 4096) != ((dst_addr + span - 1) / 4096) || (a_addr / 4096) != ((a_addr + span - 1) / 4096) || (b_addr / 4096) != ((b_addr + span - 1) / 4096) {
+        -> compat_vec_var0(dst_addr, a_addr, b_addr, count, iters)
+    }
+    base_d = compat_resolve_pa(dst_addr) - abi_data()
+    base_a = compat_resolve_pa(a_addr) - abi_data()
+    base_b = compat_resolve_pa(b_addr) - abi_data()
+    it = 0
+    loop {
+        when it >= iters { break }
+        off = 0
+        end_off = span
+        loop {
+            when off >= end_off { break }
+            va = peek32(base_a + off)
+            vb = peek32(base_b + off)
+            poke32(base_d + off, (va * 3 + vb * 5 + 7 + it) % 65521)
+            off = off + 4
+        }
+        it = it + 1
+    }
+    fb_w32(cb + 44, fb_r32(cb + 44) + iters)
+    -> count
+}
+
+# ── Foreign ABI Syscall Shim ─────────────────────────────────────────────
+fn compat_syscall sys_no {
+    cb = compat_base()
+    fb_w32(cb + 48, fb_r32(cb + 48) + 1)
+
+    # 1 = SYS_ALLOC(R0=size_bytes) -> sandbox offset in [4096..8192)
+    when sys_no == 1 {
+        sz = compat_reg_get(0)
+        when sz <= 0 || sz > 4096 {
+            fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+            fb_w32(cb + 72, 0 - 1)
+            -> 0 - 1
+        }
+        aln = ((sz + 3) / 4) * 4
+        cur = fb_r32(cb + 104)
+        when cur + aln > compat_sandbox_bytes() {
+            fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+            fb_w32(cb + 72, 0 - 1)
+            -> 0 - 1
+        }
+        fb_w32(cb + 104, cur + aln)
+        compat_reg_set(0, cur)
+        -> 0
+    }
+
+    # 2 = SYS_WRITE_OUT(R0=addr, R1=word_count) -> folds words into abi_out_accum
+    when sys_no == 2 {
+        when compat_has_cap(128) == 0 {
+            fb_w32(cb + 64, fb_r32(cb + 64) + 1)
+            fb_w32(cb + 72, 0 - 2)
+            fr_report_usage(compat_mod_id(), 1, 1, 2)
+            -> 0 - 2
+        }
+        addr = compat_reg_get(0)
+        cnt = compat_reg_get(1)
+        when cnt < 0 || cnt > 1024 {
+            fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+            fb_w32(cb + 72, 0 - 1)
+            -> 0 - 1
+        }
+        acc = fb_r32(cb + 100)
+        i = 0
+        loop {
+            when i >= cnt { break }
+            pa = compat_resolve_pa(addr + i * 4)
+            when pa == 0 {
+                fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+                fb_w32(cb + 72, 0 - 1)
+                -> 0 - 1
+            }
+            w = fb_r32(pa)
+            acc = (acc * 31 + w + i + 1) % 2147483647
+            i = i + 1
+        }
+        fb_w32(cb + 100, acc)
+        compat_reg_set(0, acc)
+        -> 0
+    }
+
+    # 3 = SYS_VEC_ACCEL(R0=dst, R1=a, R2=b, R3=count, R4=iters)
+    when sys_no == 3 {
+        dst_a = compat_reg_get(0)
+        src_a = compat_reg_get(1)
+        src_b = compat_reg_get(2)
+        cnt = compat_reg_get(3)
+        its = compat_reg_get(4)
+        when its <= 0 { its = 1 }
+        mode = fb_r32(cb + 36)
+        rc = 0
+        when mode == 1 {
+            rc = compat_vec_var1(dst_a, src_a, src_b, cnt, its)
+        } otherwise {
+            rc = compat_vec_var0(dst_a, src_a, src_b, cnt, its)
+        }
+        ? rc < 0 -> rc
+        compat_reg_set(0, rc)
+        -> 0
+    }
+
+    # 4 = SYS_CLOCK() -> R0 = bridge.ticks()
+    when sys_no == 4 {
+        compat_reg_set(0, bridge.ticks())
+        -> 0
+    }
+
+    # 5 = SYS_FORBIDDEN_TEST() -> requires privileged secrets cap (bit 8)
+    when sys_no == 5 {
+        when compat_has_cap(8) == 0 {
+            fb_w32(cb + 64, fb_r32(cb + 64) + 1)
+            fb_w32(cb + 72, 0 - 2)
+            fr_report_usage(compat_mod_id(), 1, 1, 2)
+            -> 0 - 2
+        }
+        compat_reg_set(0, 1)
+        -> 0
+    }
+
+    # Unknown syscall -> capability/ABI rejection
+    fb_w32(cb + 64, fb_r32(cb + 64) + 1)
+    fb_w32(cb + 72, 0 - 2)
+    fr_report_usage(compat_mod_id(), 1, 1, 2)
+    -> 0 - 2
+}
+
+# ── Fate Bidirectional Mode Synchronization ──────────────────────────────
+fn compat_fate_sync {
+    ? compat_loaded() == 0 -> 0
+    cb = compat_base()
+    cur = fb_r32(cb + 36)
+    reg = fbd_regime()
+    sw_v = fbd_sw_variant()
+    nxt = cur
+    when reg == 3 || sw_v == 2 {
+        nxt = 0
+    } otherwise {
+        when reg == 2 && sw_v == 1 {
+            nxt = 1
+        }
+    }
+    when nxt != cur {
+        fb_w32(cb + 36, nxt)
+        fb_w32(cb + 40, fb_r32(cb + 40) + 1)
+    }
+    -> nxt
+}
+
+# ── Foreign Bytecode Executor ────────────────────────────────────────────
+fn compat_exec n_insns max_steps {
+    ? compat_loaded() == 0 -> 0 - 4
+    ? n_insns <= 0 || n_insns > compat_max_insns() -> 0 - 3
+    cb = compat_base()
+    fb_w32(cb + 72, 0)
+    fb_w32(cb + 100, 0)
+    fb_w32(cb + 104, 4096)
+
+    r = 0
+    loop {
+        when r >= 8 { break }
+        compat_reg_set(r, 0)
+        r = r + 1
+    }
+
+    t0 = bridge.ticks()
+    pc = 0
+    steps = 0
+    rc = 0
+    loop {
+        when pc < 0 || pc >= n_insns {
+            rc = 0
+            break
+        }
+        when steps >= max_steps {
+            fb_w32(cb + 72, 0 - 5)
+            rc = 0 - 5
+            break
+        }
+        p = compat_code_base() + pc * 8
+        op = fb_r8(p + 0)
+        rd = fb_r8(p + 1)
+        rs = fb_r8(p + 2)
+        imm = fb_r32(p + 4)
+        steps = steps + 1
+        fb_w32(cb + 44, fb_r32(cb + 44) + 1)
+
+        when op == 0 {
+            rc = 0
+            break
+        }
+        when op == 1 {
+            compat_reg_set(rd, imm)
+            pc = pc + 1
+        } otherwise {
+            when op == 2 {
+                compat_reg_set(rd, compat_reg_get(rd) + compat_reg_get(rs) + imm)
+                pc = pc + 1
+            } otherwise {
+                when op == 3 {
+                    compat_reg_set(rd, compat_reg_get(rd) - compat_reg_get(rs) - imm)
+                    pc = pc + 1
+                } otherwise {
+                    when op == 4 {
+                        when imm != 0 {
+                            compat_reg_set(rd, compat_reg_get(rd) * imm)
+                        } otherwise {
+                            compat_reg_set(rd, compat_reg_get(rd) * compat_reg_get(rs))
+                        }
+                        pc = pc + 1
+                    } otherwise {
+                        when op == 5 {
+                            addr = compat_reg_get(rs) + imm
+                            pa = compat_resolve_pa(addr)
+                            when pa == 0 {
+                                fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+                                fb_w32(cb + 72, 0 - 1)
+                                fr_report_usage(compat_mod_id(), steps, 1, 1)
+                                rc = 0 - 1
+                                break
+                            }
+                            compat_reg_set(rd, fb_r32(pa))
+                            pc = pc + 1
+                        } otherwise {
+                            when op == 6 {
+                                addr = compat_reg_get(rs) + imm
+                                pa = compat_resolve_pa(addr)
+                                when pa == 0 {
+                                    fb_w32(cb + 60, fb_r32(cb + 60) + 1)
+                                    fb_w32(cb + 72, 0 - 1)
+                                    fr_report_usage(compat_mod_id(), steps, 1, 1)
+                                    rc = 0 - 1
+                                    break
+                                }
+                                fb_w32(pa, compat_reg_get(rd))
+                                pc = pc + 1
+                            } otherwise {
+                                when op == 7 {
+                                    when compat_reg_get(rd) != 0 {
+                                        pc = imm
+                                    } otherwise {
+                                        pc = pc + 1
+                                    }
+                                } otherwise {
+                                    when op == 8 {
+                                        src = compat_syscall(imm)
+                                        when src < 0 {
+                                            rc = src
+                                            break
+                                        }
+                                        pc = pc + 1
+                                    } otherwise {
+                                        fb_w32(cb + 68, fb_r32(cb + 68) + 1)
+                                        fb_w32(cb + 72, 0 - 3)
+                                        fr_report_usage(compat_mod_id(), steps, 1, 3)
+                                        rc = 0 - 3
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dt = bridge.ticks() - t0 + 1
+    fb_w32(cb + 52, dt)
+    when rc == 0 {
+        h = fb_r32(cb + 100)
+        fb_w32(cb + 56, h)
+        when fb_r32(cb + 36) == 0 { fb_w32(cb + 92, dt) } otherwise { fb_w32(cb + 96, dt) }
+        fr_report_usage(compat_mod_id(), steps, dt, 0)
+    }
+    -> rc
+}

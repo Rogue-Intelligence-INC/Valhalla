@@ -255,6 +255,26 @@ Val-OS v0.1.0-alpha.2 全量验证：`build.ps1` 零报错，产物 `out/val.wav
 
 ---
 
+
+### 6.6 `[34] fate_compat_module`（Val-OS v0.1.0-alpha.3）
+
+验证目标：默认未加载的可插拔外来指令/ABI 兼容模块（`val/compat.wave`）全生命周期、Fate 双向 Mode 0/Mode 1 等价加速与回退、三类故障严格拦截，以及零残留卸载。
+
+1. **默认零开销与按需加载**：启动时确认 `compat_loaded()==0`、`fr_find(13)<0`、`Space` 页数为 0；调用 `compat_load(193)` 后确认被动注册入 `fate_registry`、分配 `Space sid=15`（2 页 = 8 KiB）并绑定 `fate_domain uid=2013`。
+2. **Mode 0 基线 vs Mode 1 Fate 双向快路径**：同一份外来字节码（含 `SYS_ALLOC`、`SYS_VEC_ACCEL`、`SYS_WRITE_OUT`、`LD32/ADD/ST32`、`SYS_CLOCK`）在 Mode 0 解释基线与 Mode 1 批量原生快路径下运行，输出哈希逐比特一致（`match=1`），耗时由 244 ticks 降至 40 ticks（降幅 83%）；注入背压后 Fate 自动回退 Mode 0（`sw=2`）。
+3. **故障拦截与零残留卸载**：越界写入（`addr=8192`）、越权系统调用（`SYS_FORBIDDEN_TEST` 请求 `secrets` 能力位）与非法操作码（`99`）全部干净拦截（`rej=3`、哨兵字节完好、`EXCEPTIONS=0`）；`compat_unload()` 后 `post_off=1`、`dereg=1`、`Space` 与域页零泄漏。
+
+实测结果（Val-OS v0.1.0-alpha.3 全量 5 组基准复跑）：
+
+```text
+[33] fate_bidir_driver_opt edu= 1  fdrv= 1  fact= 120  st_t= 102  ad_t= 30  gain%= 70  tail= 3 -> 2  dsw= 3  usw= 3  l3_off= 1  l3_g= 4  l3_v= 89  rb= 1  inv= 0  ro= 1  used= 0  clean= 1  PASS
+[34] fate_compat_module pre_off= 1  ld= 1  reg= 1  dom= 1  base_t= 244  opt_t= 40  gain%= 83  hash= 2124096319  match= 1  sw= 2  rej= 3  post_off= 1  dereg= 1  inv= 0  ro= 1  used= 0  clean= 1  PASS
+```
+
+Val-OS v0.1.0-alpha.3 全量验证：`build.ps1` 零报错，产物 `out/val.wave` 为 3,800,585 B，`out/valkern.bin` 为 588,272 B，`out/valos.img` 为 41,177,600 B。QEMU 配置为 `-m 256M -vga std -smp 4`、AC97、`virtio-gpu-pci`、`qemu-xhci`、`edu`、e1000 用户网络，宿主 `wave_gpud.exe` 在 5577 监听供客户机经 `10.0.2.2:5577` 访问，宿主更新服务在 5580 监听。结果：`RENDBENCH`（`pixels_full=7200`、`hash_ultra=1269139899`，与基线一致）、`APPBENCH PASS`、`IMEBENCH PASS`、`MODBENCH PASS`、`ALGBENCH PASS`，`[1]`–`[34]` 全部 PASS；`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`。
+
+---
+
 ## 7. 结束汇总
 
 `algbench` 在 `[26]` 之后打印代数组状态。保存记录中的内容：

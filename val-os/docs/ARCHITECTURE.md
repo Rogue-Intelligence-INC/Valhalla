@@ -236,6 +236,15 @@ sequenceDiagram
 
 ---
 
+
+### 4.4 可插拔外来指令与 ABI 兼容模块（`val/compat.wave`，v0.1.0-alpha.3）
+
+为保持 Val-OS 内核（`Space`、`Fate`、四元、Wave 工具链）100% 纯 Wave 且避免引入冗余“胶囊”抽象，外来语言/指令/ABI 兼容统一收口为一个**默认未加载的可插拔 Wave 系统模块** `val/compat.wave`（`mod_id=13`）：
+
+- **默认零开销**：引导与常规运行时 `compat_loaded() == 0`，不占 `Space` 物理页，不占 `fate_registry` 槽位。
+- **按需接入现有底座**：`compat_load(rights_mask)` 动态向 `Space`（`sid=15`）申请 2 页（8 KiB）有界线性内存沙箱，绑定 `fate_domain`（`uid=2013`）与 `rights` 能力位掩码，经 `fr_declare(13, ...)` 被动发现纳入 Fate；`compat_unload()` 完整清零并归还页、域配额与注册表槽位。
+- **双向 Fate 加速与故障隔离**：支持 Mode 0（逐指令边界检查解释基线）与 Mode 1（Fate 驱动的批量原生快路径，输出哈希逐比特等价），经 `fate_bidir` 动态槽 5 自动切换并在背压/故障时回退 Mode 0；越界读写（`-1`）、越权系统调用（`-2`）与非法指令（`-3`）均在沙箱内干净拦截（`exc=0`）。
+
 ## 5. 物理内存、扩展 ABI 与 Fate 物理窗口
 
 ### 5.1 物理分区（`bare/layout.wave`）
@@ -339,6 +348,7 @@ flowchart LR
 | `0x2F54800..0x2F557FF` | FateRegistry：头 `0x2F54800..0x2F5487F`（魔数 `0x46524547` “FREG”），30 个模块描述符 `0x2F54880 + idx*128` | `val/fate_registry.wave` |
 | `0x2F55800..0x2F55FFF` | 发现事件历史环（“FEVT”，32 B 头 + 24 × 80 B 记录） | `val/fate_registry.wave` |
 | `0x2F5C000..0x2F5CFFF` | 全局双向 Fate 优化桥（“FBD1”）：头部与决策、8 个下行意图槽、8 个上行遥测槽、第 3 层模块跟踪（默认关闭），见 §4.3 | `val/fate_bidir.wave` |
+| `0x2F5D000..0x2F5DFFF` | 可插拔外来兼容模块遥测头（“CMP1”）、VM 寄存器与字节码暂存区（默认未加载） | `val/compat.wave` |
 | `0x2F56000..0x2F5BFFF` | Virtio-Serial RX / TX virtqueue | `val/gpu_transport.wave` |
 | `0x2F5FF00..0x2F5FF3F` | vring 元数据 | `val/gpu_transport.wave` |
 | `0x2F60000..0x2FFFFFF` | Space 物理块后备池（640 KiB = 160 × 4 KiB） | `val/space.wave` |
