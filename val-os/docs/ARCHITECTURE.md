@@ -1,8 +1,8 @@
 # Val-OS 完整架构图与系统总览
 
-> 代码基线：`Valhalla` 仓库 `val-os/`，提交 `ad33770`（`val-os: end-to-end unknown-hw adaptive + wavec + domain isolation closed-loop bench [32]`）；Wave 语言侧参考 `wave-stage0` 提交 `8aba3c8` 的 `docs/WAVE_V2_SPEC.md`。
+> 代码基线：`Valhalla` 仓库 `val-os/`，提交 `ad33770`（`val-os: end-to-end unknown-hw adaptive + wavec + domain isolation closed-loop bench [32]`）；Wave 语言侧参考 `wave-stage0` 提交 `8aba3c8` 的 `docs/WAVE_0_1_ALPHA_1_SPEC.md`。
 > 本文所有物理地址、ABI 偏移、模块名和函数名均直接取自 `bare/layout.wave`、`bare/image.wave`、`bare/stage2.wave` 与 `val/*.wave` 的源码或文件头注释。
-> 配套文档：逐层实现见 [`KERNEL_TO_ARCHITECTURE.md`](KERNEL_TO_ARCHITECTURE.md)，模块清单见 [`MODULE_INVENTORY.md`](MODULE_INVENTORY.md)。既有文档 [`FATE_ARCHITECTURE.md`](FATE_ARCHITECTURE.md)（P0–P5 + Phase A–C 里程碑）与 [`VALOS_ARCHITECTURE_SPEC.md`](VALOS_ARCHITECTURE_SPEC.md)（规范性契约）仍然有效；本文在其基础上补齐 Stage 1–11B 与 Wave v2 之后的现状。
+> 配套文档：逐层实现见 [`KERNEL_TO_ARCHITECTURE.md`](KERNEL_TO_ARCHITECTURE.md)，模块清单见 [`MODULE_INVENTORY.md`](MODULE_INVENTORY.md)。既有文档 [`FATE_ARCHITECTURE.md`](FATE_ARCHITECTURE.md)（P0–P5 + Phase A–C 里程碑）与 [`VALOS_ARCHITECTURE_SPEC.md`](VALOS_ARCHITECTURE_SPEC.md)（规范性契约）仍然有效；本文在其基础上补齐 Stage 1–11B 与 Wave v0.1.0-alpha.1 之后的现状。
 
 ---
 
@@ -152,7 +152,7 @@ flowchart TB
 | Fate-1 | `out/val.wave` | Space、四元、Mathematics、Voyager、Wave Collapse、全局编排、代数组、布局、持久化 | `val/fate_global.wave`、`val/space.wave`、`val/voyager.wave`、`val/collapse.wave`、`val/alg_group.wave`、`val/layout_fate.wave`、`val/task_wal.wave` |
 | Fate-2 | `out/val.wave` | 应用层门面、模块注册、服务监督、显示与桌面、shell | `val/fate_app.wave`、`val/svc_mgr.wave`、`val/mods.wave`、`val/compositor.wave`、`val/shell.wave` |
 | 服务镜像 | 卷上 `/vfs.wave`、`/ksvc.wave`、`/nsvc.wave`、`psvc` | VALVOL2、文件权限、网络会话、时间片与处理器选择 | `val/vfs.wave`、`val/ksvc.wave`、`val/nsvc.wave`、`val/psvc.wave` |
-| 端内编译器 | 卷上 `/wavec.wave` | Wave 自举编译器（Wave v2 的位运算、`const`、`mem.*`/`io.*`） | `wavec.wave` |
+| 端内编译器 | 卷上 `/wavec.wave` | Wave 自举编译器（Wave v0.1.0-alpha.1 的位运算、`const`、`mem.*`/`io.*`） | `wavec.wave` |
 
 `build.ps1` 以 `--static --native-entry` 编入内核的 21 个模块：`kernel_native`、`hw_native`、`gpu_native`、`vfs_native`、`gpu_cpu`、`gpu_transport`、`ksvc_abi`、`mmu_core`、`cpu_core`、`smp_core`、`irq_core`、`ata_core`、`ps2_core`、`blk_core`、`tile_core`、`table_arena`、`fate_core`、`fd_core`、`boot_core`、`proc_core`、`sys_core`。
 
@@ -348,11 +348,11 @@ flowchart LR
 
 ---
 
-## 6. Wave v2 编译与端内自举流程
+## 6. Wave v0.1.0-alpha.1 编译与端内自举流程
 
 ```mermaid
 flowchart LR
-    SRC["Wave v2 源码：位运算、const、struct、mem.*/io.*、作用域 fate、opgroup"]
+    SRC["Wave v0.1.0-alpha.1 源码：位运算、const、struct、mem.*/io.*、作用域 fate、opgroup"]
     W0["wave0（wave-stage0 宿主编译器）"]
     WC0["wavec.wave 源码"]
     B1["B1 = wave0 编译 wavec.wave"]
@@ -369,10 +369,10 @@ flowchart LR
     IMG --> SEED --> GUEST --> RUN
 ```
 
-- **宿主自举不动点**：`wave-stage0` 的 `wavec.wave` 已完成 Wave v2 全语法自举（`0xE00000` 线性基址，支持 `& | ^ << >>`、`const`、紧凑 `struct`、`mem.*`/`io.*`、作用域 `fate { ... }` 与一等 `opgroup`；移除 `tname` 缓冲后容量为 256 个函数、131,072 B 源码、32,768 个 token、131,072 B 代码、2,048 个调用点）。`B1` 与 `B2` 逐字节一致：90,442 B，SHA256 `833b365e0aab5e49e6762f2137d7a57686ca43b18b624f660f0faaff50cbc68e`。
-- **自举覆盖**：Wave v2 全部语法特性（含 `struct`、作用域 `fate { ... }` 与 `opgroup`）均已在 `wavec.wave` 中自举实现，端内 `/wavec.wave` 与宿主 `wave0` 语义一致。
+- **宿主自举不动点**：`wave-stage0` 的 `wavec.wave` 已完成 Wave v0.1.0-alpha.1 全语法自举（`0xE00000` 线性基址，支持 `& | ^ << >>`、`const`、紧凑 `struct`、`mem.*`/`io.*`、作用域 `fate { ... }` 与一等 `opgroup`；移除 `tname` 缓冲后容量为 256 个函数、131,072 B 源码、32,768 个 token、131,072 B 代码、2,048 个调用点）。`B1` 与 `B2` 逐字节一致：90,442 B，SHA256 `833b365e0aab5e49e6762f2137d7a57686ca43b18b624f660f0faaff50cbc68e`。
+- **自举覆盖**：Wave v0.1.0-alpha.1 全部语法特性（含 `struct`、作用域 `fate { ... }` 与 `opgroup`）均已在 `wavec.wave` 中自举实现，端内 `/wavec.wave` 与宿主 `wave0` 语义一致。
 - **Val-OS 端内编译**：`bare/mkimg.wave` 把 `out/wavec_bare.wave` 作为 `/wavec.wave` 放入卷。`val/proc_core.wave` 在执行名为 `wave0` 的程序时，把加载目标改为 `pr_read(state, 81)` 并把名字改写为 `wavec`，因此 shell 的 `compile src dst`（经 `vps_compile` → `syscall.exec4("wave0", src, "-o", dst)`）在裸机上实际由 `/wavec.wave` 完成；若第三参数为 `-o`，输出路径取第四参数。
-- **`[31] fate_wavec_selfhost`**：在 VFS 写入 302 B 的 Wave v2 源码 `/tmp/sh_src.wave`（含 `struct`、`const`、`opgroup`、作用域 `fate { ... }`、原生位运算与 `io.out`），以 `syscall.exec4("/wavec.wave", src, out, "")` 编译到 `/tmp/sh_out.wave`，检查 1,410 B 输出以 `WAVE` + 版本 4 开头，再用 `wave` 运行，输出 `8 4 2 8 14 6 8 8`，最后删除临时文件。记录结果：`[31] fate_wavec_selfhost src= 302 wr= 0 cc= 0 out= 1410 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS`。
+- **`[31] fate_wavec_selfhost`**：在 VFS 写入 302 B 的 Wave v0.1.0-alpha.1 源码 `/tmp/sh_src.wave`（含 `struct`、`const`、`opgroup`、作用域 `fate { ... }`、原生位运算与 `io.out`），以 `syscall.exec4("/wavec.wave", src, out, "")` 编译到 `/tmp/sh_out.wave`，检查 1,410 B 输出以 `WAVE` + 版本 4 开头，再用 `wave` 运行，输出 `8 4 2 8 14 6 8 8`，最后删除临时文件。记录结果：`[31] fate_wavec_selfhost src= 302 wr= 0 cc= 0 out= 1410 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS`。
 
 ---
 

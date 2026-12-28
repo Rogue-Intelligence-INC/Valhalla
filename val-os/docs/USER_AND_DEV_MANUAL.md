@@ -149,7 +149,7 @@ out 32 >> 2
 
 端内编译器支持范围：原生位运算 `& | ^ << >>`、`const`、`mem.*` / `io.*` 别名；`struct`、作用域 `fate { ... }`、`opgroup` 目前只由宿主 `wave0` 支持，使用这些语法的源码应先在宿主编译，再放入卷中运行。
 
-### 5.4 Wave v2 语法速览
+### 5.4 Wave v0.1.0-alpha.1 语法速览
 
 - 位运算优先级（紧到松）：一元 `+ -` → `* / %` → `+ -` → `<< >>` → 比较 → `&` → `^` → `|` → `&&` → `||`。`>>` 为逻辑右移，移位计数对 64 取模。
 - `const NAME = <常量表达式>` 可用于任意表达式与 `buf` 大小；重复定义或与其他符号冲突是硬错误。
@@ -244,7 +244,7 @@ flowchart LR
 
 | 现象 | 可能原因 | 处理 |
 |---|---|---|
-| `build.ps1` 报 `val.wave compile failed` 或某模块编译失败 | `wave0` 版本不匹配，或 Wave v2 硬错误（重复函数、符号冲突） | 确认 `wave-stage0` 为包含 Wave v2 的版本；按报错中的 `file:line` 修改 |
+| `build.ps1` 报 `val.wave compile failed` 或某模块编译失败 | `wave0` 版本不匹配，或 Wave v0.1.0-alpha.1 硬错误（重复函数、符号冲突） | 确认 `wave-stage0` 为包含 Wave v0.1.0-alpha.1 的版本；按报错中的 `file:line` 修改 |
 | `Wave machine image generation failed` / `Wave mkimg failed` | 宿主自举编译器缺失，或 `system/` 文件未复制 | 检查 `candidate-final.exe` 与 `out/machine.wave` 等文件 |
 | `kernel overlaps Wave payload` | 内核超过 `abi_origin()`（0x400000） | 缩减内核静态模块，或把新能力放到 `out/val.wave` |
 | `check.ps1` 找不到 QEMU | 默认路径不存在 | 传入 `-QemuPath` |

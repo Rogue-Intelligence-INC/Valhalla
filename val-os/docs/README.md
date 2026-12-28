@@ -1,5 +1,7 @@
 # Val-OS 技术文档套件
 
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.1**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+
 > 代码基线：`Valhalla/val-os` 提交 `ad33770`（未知硬件自适应端到端闭环基准 `[32]`，新增 `fr_deregister`），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`。
 >
 > 本套件中的地址、ABI 偏移、模块名、函数名与基准描述均对照上述提交的源码整理。`[32]` 已在 `ad33770` 合入并通过 QEMU 全量验证，实测结果见 [`BENCHMARK_AND_VERIFICATION.md`](BENCHMARK_AND_VERIFICATION.md) §6.4。
@@ -10,7 +12,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 完整分层架构图、分层职责、Fate 闭环 `fg_step`、P-DoubleBuf 四步发布、物理内存与扩展 ABI（`0x401000` / `0xE00000`）、FateBus / FateGlobal / FateRegistry 物理窗口、Wave v2 编译与端内自举流程 |
+| [`ARCHITECTURE.md`](ARCHITECTURE.md) | 完整分层架构图、分层职责、Fate 闭环 `fg_step`、P-DoubleBuf 四步发布、物理内存与扩展 ABI（`0x401000` / `0xE00000`）、FateBus / FateGlobal / FateRegistry 物理窗口、Wave v0.1.0-alpha.1 编译与端内自举流程 |
 | [`KERNEL_TO_ARCHITECTURE.md`](KERNEL_TO_ARCHITECTURE.md) | 从引导链、`bare/`、Fate-0 内核模块、中断与 SMP work-stealing、动态 Space 与 `layout_fate`、`mmu_core` / `fate_domain`、FateBus、四元与代数组、`opgraph_fate` 与 RTX 4090 / inf-vein，到 VFS、渲染、IME、应用管线与热更新的逐层实现 |
 | [`USER_AND_DEV_MANUAL.md`](USER_AND_DEV_MANUAL.md) | 环境要求、`build.ps1`、QEMU 运行、`check.ps1` 与五组基准、系统内 `/wavec.wave` 编译运行、shell 命令、`fr_declare` 零胶水接入、应用清单与热更新、故障排错 |
 | [`MODULE_INVENTORY.md`](MODULE_INVENTORY.md) | `bare/` 与 `val/` 下全部 `.wave` 模块清单，按分层分组，列出职责、物理窗口或依赖，以及模块规格与登记 id |
@@ -31,7 +33,7 @@ flowchart LR
         K1["KERNEL_TO_ARCHITECTURE"] --> K2["MODULE_INVENTORY"] --> K3["DRIVER_AND_ADAPTATION_GUIDE"] --> K4["SECURITY_AND_CRYPTO_SPEC"]
     end
     subgraph AD["应用与语言开发者"]
-        D1["USER_AND_DEV_MANUAL"] --> D2["MODULE_INVENTORY"] --> D3["ARCHITECTURE §6 Wave v2 自举"]
+        D1["USER_AND_DEV_MANUAL"] --> D2["MODULE_INVENTORY"] --> D3["ARCHITECTURE §6 Wave v0.1.0-alpha.1 自举"]
     end
     subgraph VO["验证与运维"]
         V1["USER_AND_DEV_MANUAL §2–§4"] --> V2["BENCHMARK_AND_VERIFICATION"] --> V3["USER_AND_DEV_MANUAL §9 排错"]
@@ -55,7 +57,7 @@ flowchart LR
 
 1. [`USER_AND_DEV_MANUAL.md`](USER_AND_DEV_MANUAL.md) §5–§8：系统内编译、命令、模块接入、应用打包。
 2. [`MODULE_INVENTORY.md`](MODULE_INVENTORY.md)：应用运行时、IME、渲染相关模块。
-3. Wave v2 语言细节以 `wave-stage0/docs/WAVE_V2_SPEC.md` 为准。端内 `wavec.wave` 目前不支持 `struct`、作用域 `fate { ... }` 与 `opgroup`。
+3. Wave v0.1.0-alpha.1 语言细节以 `wave-stage0/docs/WAVE_0_1_ALPHA_1_SPEC.md` 为准。端内 `wavec.wave` 目前不支持 `struct`、作用域 `fate { ... }` 与 `opgroup`。
 
 ### 2.4 验证与运维
 
@@ -73,7 +75,7 @@ flowchart LR
 |---|---|
 | `FATE_ARCHITECTURE.md` | 记录 P0–P5 与 Phase A–C 的设计与 `fatebus` 命令。其中内核装载地址 `0x20000`、上限 448 KiB 属于 ABI 扩展之前的记录；当前代码以 `bare/image.wave` 的 `image(0x200000, 64)` 与 `abi_origin()` 为准，见 [`ARCHITECTURE.md`](ARCHITECTURE.md) §5.3 |
 | `VALOS_ARCHITECTURE_SPEC.md`、`VALOS_ARCHITECTURE_EXPLAINER.md` | 2026-12-27 的规范性草案与解读。其中同样保留了 `0x20000` 内核加载基址；当前物理布局以本套件 [`ARCHITECTURE.md`](ARCHITECTURE.md) §5 为准 |
-| `FEATURES.md`、`HANDBOOK.md`、`ROUTE.md` | 功能清单、使用手册与默认实施路线。本套件的说明书在其基础上补充 Wave v2、端内编译与五组基准 |
+| `FEATURES.md`、`HANDBOOK.md`、`ROUTE.md` | 功能清单、使用手册与默认实施路线。本套件的说明书在其基础上补充 Wave v0.1.0-alpha.1、端内编译与五组基准 |
 | `PURE_WAVE.md` | 原生 Wave 运行时与构建边界 |
 | `VALOS_SYSTEM_GUIDE.md`、`INTRODUCTION.md`、`README_legacy_v5.md` | 系统介绍与历史版本说明 |
 | `WEB.md` | 桌面浏览器模块 |
@@ -88,4 +90,4 @@ flowchart LR
 - 桌面 `val/desk.wave` 按既有约定放在最后完善，本套件只在模块清单中列出它。
 - “Space 域投影”自动为执行域派发独立 CR3 与 Capability 边界，是后续框架目标；当前隔离机制见 [`SECURITY_AND_CRYPTO_SPEC.md`](SECURITY_AND_CRYPTO_SPEC.md) §4。
 - Track 2 当前实现是内部的 `VAL-CUSTOM-AEAD-V1`，`val-crypt` / `yaksha-cipher` 仍是预留槽位。
-- `[32]` 已在 `ad33770` 合入：未知 PCI `edu` 发现、1,019 B Wave v2 驱动自动生成、端内 `/wavec.wave` 编译与 Ring-3 运行、`fate_registry` 纳入 / 调优 / 自愈 / `fr_deregister` 零残留注销，以及 `mmu_core`、`space.wave`、`fate_domain` / `rights` 隔离验证，结果为 PASS。
+- `[32]` 已在 `ad33770` 合入：未知 PCI `edu` 发现、1,019 B Wave v0.1.0-alpha.1 驱动自动生成、端内 `/wavec.wave` 编译与 Ring-3 运行、`fate_registry` 纳入 / 调优 / 自愈 / `fr_deregister` 零残留注销，以及 `mmu_core`、`space.wave`、`fate_domain` / `rights` 隔离验证，结果为 PASS。

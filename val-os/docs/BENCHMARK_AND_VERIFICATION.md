@@ -4,7 +4,7 @@
 >
 > 实测记录来源：
 > - `RENDBENCH`、`APPBENCH`、`IMEBENCH`、`MODBENCH`、`ALGBENCH [1]`–`[26]`：2026-12-28 13:56（UTC+8）保存的串口记录 `wao61/run_flat.txt`，该次运行结束时 `EXCEPTIONS=0`、`LEFTOVER_PROCS=0`。
-> - `ALGBENCH [31]`：`wave-stage0/docs/WAVE_V2_SPEC.md` 记录的端内自举结果。
+> - `ALGBENCH [31]`：`wave-stage0/docs/WAVE_0_1_ALPHA_1_SPEC.md` 记录的端内自举结果。
 > - `ALGBENCH [27]`–`[30]`：编写本文时没有找到保存下来的串口记录，因此只列出代码中的通过条件，不填写实测数字。
 > - `ALGBENCH [32]` 与 `ad33770` 的构建产物大小、全量 5 组基准结果：提交 `ad33770` 的 QEMU 全量验证记录。
 >
@@ -167,11 +167,11 @@ RENDBENCH hash_ultra=1269139899 hash_noblur=1504786897 hash_fast=351077632 hash_
 
 ### 6.3 `[31] fate_wavec_selfhost`
 
-验证目标：在 Val-OS 内部把 Wave v2 源码写入 VFS，调用 `/wavec.wave` 编译，再执行产物。
+验证目标：在 Val-OS 内部把 Wave v0.1.0-alpha.1 源码写入 VFS，调用 `/wavec.wave` 编译，再执行产物。
 
 通过条件：源码写入成功（`wr=0`），编译返回 0（`cc=0`），产物大于 16 B，前 5 字节为 `W A V E` 且第 5 字节为 4（`magic=1`），运行返回 0（`run=0`），`inv=0`、`ro=1`、`used=0`、`clean=1`。结束后删除源码、产物与临时文件。
 
-记录结果（Wave v2 全语法自举：含 `struct`、`const`、`opgroup`、作用域 `fate { ... }`、原生位运算与 `io.out`）：
+记录结果（Wave v0.1.0-alpha.1 全语法自举：含 `struct`、`const`、`opgroup`、作用域 `fate { ... }`、原生位运算与 `io.out`）：
 
 ```text
 8 4 2 8 14 6 8 8 [31] fate_wavec_selfhost src= 302 wr= 0 cc= 0 out= 1410 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS
@@ -185,7 +185,7 @@ RENDBENCH hash_ultra=1269139899 hash_noblur=1504786897 hash_fast=351077632 hash_
 
 验证目标：把已有的未知硬件自适应框架串成端到端闭环，分三个阶段：
 
-1. **未知 PCI 发现 → Wave v2 驱动自动生成 → 端内 `/wavec.wave` 编译 → Ring-3 运行**：`dev_pull()` 后在设备表中查找 `drv_class(rec) == 14` 的未知设备（QEMU `edu`，`1234:11e8`），临时把记录标为类 14 后调用 `val_adapt_scan(0)`，再恢复原驱动号。若启动时没有 `edu`，则用合成记录 `0x11e81234` 校验 `drv_class()` 作为回退。`hw32_gen_v2_src` 生成 Wave v2 驱动源码，使用 `const`、原生位运算（`&`、`>>`、`^`、`|`、`<<`）以及 `mem.w32` / `mem.r32`，写入 `/tmp/hw32_drv.wave`，以 `syscall.exec4("/wavec.wave", src, out, "")` 编译到 `/tmp/hw32_out.wave`，检查产物以 `WAVE` + 版本 4 开头，再用 `wave` 在 Ring-3 执行。驱动把 12 B 回执写入 `/tmp/hw32_rcpt`：魔数 `LIVE`（`0x4556494C`）、设备 id、签名 `(vid ^ did) | (mode << 16)`。
+1. **未知 PCI 发现 → Wave v0.1.0-alpha.1 驱动自动生成 → 端内 `/wavec.wave` 编译 → Ring-3 运行**：`dev_pull()` 后在设备表中查找 `drv_class(rec) == 14` 的未知设备（QEMU `edu`，`1234:11e8`），临时把记录标为类 14 后调用 `val_adapt_scan(0)`，再恢复原驱动号。若启动时没有 `edu`，则用合成记录 `0x11e81234` 校验 `drv_class()` 作为回退。`hw32_gen_v2_src` 生成 Wave v0.1.0-alpha.1 驱动源码，使用 `const`、原生位运算（`&`、`>>`、`^`、`|`、`<<`）以及 `mem.w32` / `mem.r32`，写入 `/tmp/hw32_drv.wave`，以 `syscall.exec4("/wavec.wave", src, out, "")` 编译到 `/tmp/hw32_out.wave`，检查产物以 `WAVE` + 版本 4 开头，再用 `wave` 在 Ring-3 执行。驱动把 12 B 回执写入 `/tmp/hw32_rcpt`：魔数 `LIVE`（`0x4556494C`）、设备 id、签名 `(vid ^ did) | (mode << 16)`。
 2. **`fate_registry` 被动发现、纳入、闭环调优、故障自愈与零残留注销**：记录登记数与链接数，`fr_declare(932, 4, 3, 256, 1000)` 后状态应为 1；`fr_discover_and_enroll()` 后状态应为 2；上报用量并推进一轮 `fr_fate_loop_tick`，预算应增大；`fr_mark_fault(932, 7)` 后再推进一轮，状态应为 4（自愈），健康值恢复 1000，错误码清 0；`fr_deregister(932)` 返回 1，登记数与链接数回到初始值，`fr_find(932)` 为负。
 3. **`mmu_core` + `space.wave` + `fate_domain` / `rights` 隔离与权限边界**：
    - `mmu_core`：内核代码 PDE 为仅内核（P=1、U=0）；用户槽 1 桥接 PTE 为用户只读（`app_bridge_ro(1)`）；保护页 PTE 未映射（P=0）。
@@ -204,7 +204,7 @@ RENDBENCH hash_ultra=1269139899 hash_noblur=1504786897 hash_fast=351077632 hash_
 |---|---|---|
 | `unk` | 1 | 在设备表中找到真实的未知 PCI 设备（`edu` `1234:11e8`），未走合成回退 |
 | `scan` | 1 | `val_adapt_scan(0)` 处理了该未知设备 |
-| `src` | 1019 | 自动生成的 Wave v2 驱动源码为 1,019 B |
+| `src` | 1019 | 自动生成的 Wave v0.1.0-alpha.1 驱动源码为 1,019 B |
 | `cc` | 0 | 端内 `/wavec.wave` 编译成功 |
 | `run` | 0 | 生成的驱动在 Ring-3 运行并正常退出 |
 | `live` | 1 | 12 B 回执魔数为 `LIVE` |
