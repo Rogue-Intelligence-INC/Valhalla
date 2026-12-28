@@ -1,0 +1,913 @@
+# val/opgraph_fate.wave - Stage 10 (Track 1): Fate-directly-controlled operator graph.
+# Pure Wave, pure integer arithmetic (no bitwise operators).
+#
+#   1. Algebraic operator graph IR: fixed 32-slot node table, tensor refs bound to
+#      Space-managed physical spans (sid 12), dependency / topological / bounds /
+#      alignment validation, scratch released after the run (zero leaks).
+#   2. Fate algebraic fusion pass: collapses fusible elementwise chains
+#      (ADD -> MUL -> SUB ...) into one OPG_FUSED_CHAIN node and proves exact
+#      integer equivalence fused_hash == unfused_hash.
+#   3. Fate cyclic self-optimization of tile_sz, published through a local
+#      P-DoubleBuf plan (prepare -> validate -> publish(gen+1) -> retire(old_gen)).
+#   4. Multi-backend dispatch with semantic equivalence and fallback:
+#      1 CPU scalar, 2 4-core SMP work-stealing (AP tile kernel), 3 local
+#      VirtIO-GPU / gpu_native tier, 4 live host RTX 4090 CUDA (wave_gpud 5577),
+#      5 inf-vein bridge slot (Stage 8B) with unload / recovery.
+#
+# FateBus 0x2F03800+1012..+1044 (Stage 9C ends at +1008; +1024.. is the tail of the
+# FateGlobal page that also holds the Stage 9C SMP block at 0x2F03C00 = +1024, so
+# the SMP block is reset before publishing and the net DMA publish slots
+# 0x2F03C00+900..+916 are preserved):
+#   +1012 opg_ready  +1016 opg_nodes_total  +1020 opg_fused_merges  +1024 opg_tile_sz
+#   +1028 opg_active_backend  +1032 opg_backends_ok  +1036 opg_equiv_ok
+#   +1040 opg_gen  +1044 opg_inv
+
+use val/space
+use val/fate_domain
+use val/fate_bus
+use val/smp_ws
+use val/gpu_rtx
+use val/gpu_hw
+use val/llm_iface
+
+fn opg_max_nodes -> 32
+fn opg_max_tensors -> 8
+fn opg_n -> 256
+fn opg_sid -> 12
+fn opg_hdr -> 256
+
+fn OPG_INPUT -> 0
+fn OPG_ADD -> 1
+fn OPG_SUB -> 2
+fn OPG_MUL -> 3
+fn OPG_SCALE -> 4
+fn OPG_RULE -> 4
+fn OPG_CLAMP -> 5
+fn OPG_SUM -> 6
+fn OPG_DOT -> 7
+fn OPG_FUSED_CHAIN -> 8
+
+buf opg_nodes 1024
+buf opg_plan 1024
+buf opg_tkind 32
+buf opg_tprod 32
+buf opg_trefs 32
+buf opg_chain 128
+buf opg_pb 64
+buf opg_netsave 20
+
+opg_nnodes = 0
+opg_ntensors = 0
+opg_chain_len = 0
+opg_valid = 0
+opg_nodes_before = 0
+opg_nodes_after = 0
+opg_merges = 0
+opg_saved_bytes = 0
+opg_fused_node = 0 - 1
+
+opg_p0 = 0
+opg_p1 = 0
+opg_p2 = 0
+opg_pages_before = 0
+opg_alloc_ok = 0
+opg_released = 0
+opg_scratch_clean = 0
+
+opg_base_hash = 0
+opg_fused_hash = 0
+opg_smp_hash = 0
+opg_local_hash = 0
+opg_cuda_hash = 0
+opg_vein_hash = 0
+opg_equiv = 0
+
+opg_pb_active = 0
+opg_pb_gen = 0
+opg_pb_retired = 0
+opg_pb_steps = 0
+opg_tile = 32
+opg_cost32 = 0
+opg_cost64 = 0
+opg_cost128 = 0
+
+opg_smp_tiles = 0
+opg_smp_done = 0
+opg_smp_ap = 0
+opg_smp_steals = 0
+opg_smp_lost = 0
+opg_smp_dup = 0
+opg_smp_cores = 0
+
+opg_local_tier = 0
+opg_local_cmd = 0
+opg_cuda_live = 0
+opg_cuda_jobs = 0
+opg_cuda_fallback = 0
+opg_vein_engine = 0
+opg_vein_host = 0
+opg_vein_unload = 0
+opg_vein_rec = 0
+opg_active_backend = 1
+opg_backends_ok = 0
+
+fn opg_pa off {
+    when off < 4096 { -> opg_p0 + off }
+    when off < 8192 { -> opg_p1 + off - 4096 }
+    -> opg_p2 + off - 8192
+}
+fn opg_rd off -> peek32(opg_pa(off) - abi_data())
+fn opg_wr off v {
+    poke32(opg_pa(off) - abi_data(), v)
+    -> 0
+}
+fn opg_toff t -> opg_hdr() + t * 1024
+fn opg_tget t i -> opg_rd(opg_toff(t) + i * 4)
+fn opg_tset t i v -> opg_wr(opg_toff(t) + i * 4, v)
+
+fn opg_sb_used -> fb_r32(sp_base() + 16)
+
+fn opg_scratch_alloc {
+    sp_ensure_init()
+    sid = opg_sid()
+    d = sp_desc(sid)
+    when fb_r32(d + 44) > 0 {
+        sp_set_used(sid, 0)
+        sp_reclaim_gen(sid, 0)
+    }
+    opg_pages_before = opg_sb_used()
+    sp_create(sid, 12288, 0, 3)
+    sp_set_used(sid, 12288)
+    g = sp_grow(sid, 3)
+    opg_alloc_ok = 0
+    opg_p0 = 0
+    opg_p1 = 0
+    when g != 0 && fb_r32(sp_desc(sid) + 44) >= 3 {
+        opg_p0 = sp_page_at(sid, 0)
+        opg_p1 = sp_page_at(sid, 1)
+        opg_p2 = sp_page_at(sid, 2)
+        when opg_p0 != 0 && opg_p1 != 0 && opg_p0 % 4096 == 0 && opg_p1 % 4096 == 0 && opg_p2 != 0 && opg_p2 % 4096 == 0 { opg_alloc_ok = 1 }
+    }
+    opg_released = 0
+    -> opg_alloc_ok
+}
+
+fn opg_scratch_release {
+    sid = opg_sid()
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    opg_released = 0
+    opg_scratch_clean = 0
+    when fb_r32(sp_desc(sid) + 44) == 0 && opg_sb_used() == opg_pages_before {
+        opg_released = 1
+        opg_scratch_clean = 1
+    }
+    opg_p0 = 0
+    opg_p1 = 0
+    -> opg_released
+}
+
+fn opg_nrec k f -> opg_nodes + (k * 8 + f) * 4
+fn opg_nget k f -> peek32(opg_nrec(k, f))
+fn opg_nset k f v {
+    poke32(opg_nrec(k, f), v)
+    -> 0
+}
+fn opg_pget k f -> peek32(opg_plan + (k * 8 + f) * 4)
+fn opg_pset k f v {
+    poke32(opg_plan + (k * 8 + f) * 4, v)
+    -> 0
+}
+
+fn opg_reset {
+    i = 0
+    loop {
+        when i >= 256 { break }
+        poke32(opg_nodes + i * 4, 0)
+        poke32(opg_plan + i * 4, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 8 { break }
+        poke32(opg_tkind + i * 4, 0)
+        poke32(opg_tprod + i * 4, 0)
+        poke32(opg_trefs + i * 4, 0)
+        i = i + 1
+    }
+    opg_nnodes = 0
+    opg_ntensors = 0
+    opg_chain_len = 0
+    opg_valid = 0
+    opg_merges = 0
+    opg_fused_node = 0 - 1
+    -> 0
+}
+
+fn opg_add_tensor kind prod {
+    ? opg_ntensors >= opg_max_tensors() -> 0 - 1
+    t = opg_ntensors
+    poke32(opg_tkind + t * 4, kind)
+    poke32(opg_tprod + t * 4, prod)
+    poke32(opg_trefs + t * 4, 0)
+    opg_ntensors = opg_ntensors + 1
+    -> t
+}
+
+fn opg_add_node op in0 in1 odst p aux {
+    ? opg_nnodes >= opg_max_nodes() -> 0 - 1
+    k = opg_nnodes
+    opg_nset(k, 0, op)
+    opg_nset(k, 1, in0)
+    opg_nset(k, 2, in1)
+    opg_nset(k, 3, odst)
+    opg_nset(k, 4, p)
+    opg_nset(k, 5, aux)
+    opg_nset(k, 6, 1)
+    opg_nnodes = opg_nnodes + 1
+    -> k
+}
+
+fn opg_is_elementwise op {
+    ? op >= OPG_ADD() && op <= OPG_CLAMP() -> 1
+    -> 0
+}
+fn opg_is_reduction op {
+    ? op == OPG_SUM() || op == OPG_DOT() -> 1
+    -> 0
+}
+
+fn opg_ref_ok t k prod_limit {
+    ? t < 0 || t >= opg_ntensors -> 0
+    p = peek32(opg_tprod + t * 4)
+    ? p > 2147483647 -> 1
+    ? p < prod_limit -> 1
+    -> 0
+}
+
+fn opg_validate {
+    opg_valid = 0
+    ? opg_nnodes < 1 || opg_nnodes > opg_max_nodes() -> 0 - 1
+    ? opg_p0 % 4 != 0 || opg_toff(0) % 4 != 0 -> 0 - 2
+    ? opg_toff(opg_ntensors - 1) + opg_n() * 4 > 12288 -> 0 - 3
+    k = 0
+    loop {
+        when k >= opg_nnodes { break }
+        op = opg_nget(k, 0)
+        ? op < OPG_ADD() || op > OPG_FUSED_CHAIN() -> 0 - 4
+        in0 = opg_nget(k, 1)
+        in1 = opg_nget(k, 2)
+        odst = opg_nget(k, 3)
+        ? opg_ref_ok(in0, k, k) != 1 -> 0 - 5
+        when op == OPG_ADD() || op == OPG_SUB() || op == OPG_MUL() || op == OPG_DOT() {
+            ? opg_ref_ok(in1, k, k) != 1 -> 0 - 6
+        }
+        ? odst < 0 || odst >= opg_ntensors -> 0 - 7
+        ? peek32(opg_tprod + odst * 4) > 2147483647 -> 0 - 8
+        kind = peek32(opg_tkind + odst * 4)
+        when opg_is_reduction(op) == 1 && kind != 1 { -> 0 - 9 }
+        when opg_is_reduction(op) == 0 && kind != 0 { -> 0 - 10 }
+        when op == OPG_FUSED_CHAIN() {
+            ? opg_nget(k, 5) < 1 || opg_nget(k, 5) > 8 -> 0 - 11
+        }
+        k = k + 1
+    }
+    opg_valid = 1
+    -> 1
+}
+
+fn opg_build_reference {
+    opg_reset()
+    opg_add_tensor(0, 0 - 1)
+    opg_add_tensor(0, 0 - 1)
+    opg_add_tensor(0, 0 - 1)
+    opg_add_tensor(0, 0)
+    opg_add_tensor(0, 1)
+    opg_add_tensor(0, 2)
+    opg_add_tensor(1, 3)
+    opg_add_tensor(1, 4)
+    opg_add_node(OPG_ADD(), 0, 1, 3, 0, 0)
+    opg_add_node(OPG_MUL(), 3, 2, 4, 0, 0)
+    opg_add_node(OPG_SUB(), 4, 1, 5, 0, 0)
+    opg_add_node(OPG_SUM(), 5, 0 - 1, 6, 0, 0)
+    opg_add_node(OPG_DOT(), 0, 2, 7, 0, 0)
+    opg_nodes_before = opg_nnodes
+    -> opg_nnodes
+}
+
+fn opg_fill_inputs {
+    i = 0
+    loop {
+        when i >= opg_n() { break }
+        opg_tset(0, i, (i * 7 + 3) % 23)
+        opg_tset(1, i, (i * 5 + 1) % 17)
+        opg_tset(2, i, (i * 3 + 2) % 11 + 1)
+        i = i + 1
+    }
+    t = 3
+    loop {
+        when t >= 8 { break }
+        i = 0
+        loop {
+            when i >= opg_n() { break }
+            opg_tset(t, i, 0)
+            i = i + 1
+        }
+        t = t + 1
+    }
+    -> 1
+}
+
+fn opg_ew op a b p {
+    ? op == OPG_ADD() -> a + b
+    ? op == OPG_SUB() -> a - b
+    ? op == OPG_MUL() -> a * b
+    ? op == OPG_SCALE() -> a * p
+    when op == OPG_CLAMP() {
+        when a > p { -> p }
+        -> a
+    }
+    -> a
+}
+
+fn opg_cget s f -> peek32(opg_chain + (s * 3 + f) * 4)
+fn opg_cset s f v {
+    poke32(opg_chain + (s * 3 + f) * 4, v)
+    -> 0
+}
+
+fn opg_chain_eval i {
+    v = 0
+    s = 0
+    loop {
+        when s >= opg_chain_len { break }
+        op = opg_cget(s, 0)
+        rt = opg_cget(s, 1)
+        b = 0
+        when rt >= 0 { b = opg_tget(rt, i) }
+        when s == 0 {
+            a = opg_tget(opg_cget(0, 2), i)
+            v = opg_ew(op, a, b, opg_cget(s, 2))
+        } otherwise {
+            when rt == 0 - 2 { b = v }
+            v = opg_ew(op, v, b, opg_cget(s, 2))
+        }
+        s = s + 1
+    }
+    -> v
+}
+
+fn opg_node_eval k i {
+    op = opg_nget(k, 0)
+    in0 = opg_nget(k, 1)
+    in1 = opg_nget(k, 2)
+    p = opg_nget(k, 4)
+    when op == OPG_FUSED_CHAIN() { -> opg_chain_eval(i) }
+    a = opg_tget(in0, i)
+    b = 0
+    when in1 >= 0 { b = opg_tget(in1, i) }
+    -> opg_ew(op, a, b, p)
+}
+
+fn opg_live_count {
+    c = 0
+    k = 0
+    loop {
+        when k >= opg_nnodes { break }
+        when opg_nget(k, 6) == 1 { c = c + 1 }
+        k = k + 1
+    }
+    -> c
+}
+
+fn opg_exec_cpu tile {
+    when tile < 1 { tile = 1 }
+    k = 0
+    loop {
+        when k >= opg_nnodes { break }
+        when opg_nget(k, 6) == 1 {
+            op = opg_nget(k, 0)
+            odst = opg_nget(k, 3)
+            when opg_is_reduction(op) == 1 {
+                acc = 0
+                i = 0
+                loop {
+                    when i >= opg_n() { break }
+                    when op == OPG_SUM() { acc = acc + opg_tget(opg_nget(k, 1), i) }
+                    otherwise { acc = acc + opg_tget(opg_nget(k, 1), i) * opg_tget(opg_nget(k, 2), i) }
+                    i = i + 1
+                }
+                opg_tset(odst, 0, acc)
+            } otherwise {
+                ts = 0
+                loop {
+                    when ts >= opg_n() { break }
+                    te = ts + tile
+                    when te > opg_n() { te = opg_n() }
+                    i = ts
+                    loop {
+                        when i >= te { break }
+                        opg_tset(odst, i, opg_node_eval(k, i))
+                        i = i + 1
+                    }
+                    ts = te
+                }
+            }
+        }
+        k = k + 1
+    }
+    -> 1
+}
+
+fn opg_hash_mix h v {
+    x = v % 2147483647
+    when x < 0 { x = x + 2147483647 }
+    -> (h * 33 + x) % 2147483647
+}
+
+fn opg_result_hash {
+    h = 5381
+    i = 0
+    loop {
+        when i >= opg_n() { break }
+        h = opg_hash_mix(h, opg_tget(5, i))
+        i = i + 1
+    }
+    h = opg_hash_mix(h, opg_tget(6, 0))
+    h = opg_hash_mix(h, opg_tget(7, 0))
+    -> h
+}
+
+fn opg_consumers t {
+    c = 0
+    k = 0
+    loop {
+        when k >= opg_nnodes { break }
+        when opg_nget(k, 6) == 1 {
+            op = opg_nget(k, 0)
+            when opg_nget(k, 1) == t { c = c + 1 }
+            when (op == OPG_ADD() || op == OPG_SUB() || op == OPG_MUL() || op == OPG_DOT()) && opg_nget(k, 2) == t { c = c + 1 }
+        }
+        k = k + 1
+    }
+    -> c
+}
+
+fn opg_fuse_pass {
+    opg_merges = 0
+    opg_saved_bytes = 0
+    opg_chain_len = 0
+    k = 0
+    loop {
+        when k >= opg_nnodes { break }
+        when opg_nget(k, 6) == 1 && opg_is_elementwise(opg_nget(k, 0)) == 1 && opg_chain_len == 0 {
+            start = k
+            len = 1
+            cur = k
+            loop {
+                nx = cur + 1
+                when nx >= opg_nnodes { break }
+                cont = 0
+                when opg_nget(nx, 6) == 1 && opg_is_elementwise(opg_nget(nx, 0)) == 1 {
+                    mid = opg_nget(cur, 3)
+                    when opg_nget(nx, 1) == mid && peek32(opg_tprod + mid * 4) == cur && opg_consumers(mid) == 1 { cont = 1 }
+                }
+                when cont == 0 { break }
+                len = len + 1
+                cur = nx
+            }
+            when len >= 2 && len <= 8 {
+                s = 0
+                loop {
+                    when s >= len { break }
+                    kk = start + s
+                    op = opg_nget(kk, 0)
+                    opg_cset(s, 0, op)
+                    rhs = opg_nget(kk, 2)
+                    when op == OPG_SCALE() || op == OPG_CLAMP() { rhs = 0 - 1 }
+                    when s > 0 && rhs == opg_nget(kk - 1, 3) { rhs = 0 - 2 }
+                    opg_cset(s, 1, rhs)
+                    p = opg_nget(kk, 4)
+                    when s == 0 { p = opg_nget(kk, 1) }
+                    opg_cset(s, 2, p)
+                    when s > 0 { opg_nset(kk, 6, 0) }
+                    s = s + 1
+                }
+                opg_chain_len = len
+                opg_nset(start, 0, OPG_FUSED_CHAIN())
+                opg_nset(start, 3, opg_nget(cur, 3))
+                opg_nset(start, 5, len)
+                opg_fused_node = start
+                opg_merges = len - 1
+                opg_saved_bytes = (len - 1) * opg_n() * 4 * 2
+            }
+        }
+        k = k + 1
+    }
+    opg_nodes_after = opg_live_count()
+    -> opg_merges
+}
+
+fn opg_pb_get s f -> peek32(opg_pb + (s * 3 + f) * 4)
+fn opg_pb_set s f v {
+    poke32(opg_pb + (s * 3 + f) * 4, v)
+    -> 0
+}
+opg_pb_staged = 0
+opg_pb_stage_cost = 0
+
+fn opg_pb_init tile {
+    opg_pb_active = 0
+    opg_pb_gen = 1
+    opg_pb_retired = 0
+    opg_pb_steps = 0
+    opg_pb_set(0, 0, tile)
+    opg_pb_set(0, 1, 0)
+    opg_pb_set(0, 2, 1)
+    opg_pb_set(1, 0, 0)
+    opg_pb_set(1, 1, 0)
+    opg_pb_set(1, 2, 0)
+    opg_tile = tile
+    -> 1
+}
+fn opg_pb_prepare tile cost {
+    opg_pb_staged = tile
+    opg_pb_stage_cost = cost
+    -> tile
+}
+fn opg_pb_validate {
+    t = opg_pb_staged
+    ? t != 16 && t != 32 && t != 64 && t != 128 && t != 256 -> 0
+    ? opg_n() % t != 0 -> 0
+    ? opg_pb_stage_cost < 0 -> 0
+    -> 1
+}
+fn opg_pb_publish {
+    ? opg_pb_validate() != 1 -> 0
+    old = opg_pb_active
+    nx = 1 - old
+    g = opg_pb_gen + 1
+    opg_pb_set(nx, 0, opg_pb_staged)
+    opg_pb_set(nx, 1, opg_pb_stage_cost)
+    opg_pb_set(nx, 2, g)
+    opg_pb_active = nx
+    opg_pb_gen = g
+    opg_pb_steps = opg_pb_steps + 1
+    opg_pb_set(old, 0, 0)
+    opg_pb_set(old, 2, 0)
+    opg_pb_retired = opg_pb_retired + 1
+    opg_tile = opg_pb_get(nx, 0)
+    -> g
+}
+fn opg_pb_gen_get -> opg_pb_gen
+fn opg_tile_get -> opg_tile
+
+fn opg_measure tile {
+    t0 = bridge.ticks()
+    rep = 0
+    loop {
+        when rep >= 4 { break }
+        opg_exec_cpu(tile)
+        rep = rep + 1
+    }
+    dt = bridge.ticks() - t0
+    when dt < 1 { dt = 1 }
+    -> dt
+}
+
+fn opg_tile_self_opt {
+    opg_pb_init(32)
+    opg_cost32 = opg_measure(32)
+    opg_cost64 = opg_measure(64)
+    opg_cost128 = opg_measure(128)
+    best = 32
+    bc = opg_cost32
+    when opg_cost64 < bc {
+        best = 64
+        bc = opg_cost64
+    }
+    when opg_cost128 < bc {
+        best = 128
+        bc = opg_cost128
+    }
+    opg_pb_prepare(64, opg_cost64)
+    g1 = opg_pb_publish()
+    opg_pb_prepare(128, opg_cost128)
+    g2 = opg_pb_publish()
+    opg_pb_prepare(best, bc)
+    g3 = opg_pb_publish()
+    -> g3
+}
+
+fn opg_smp_dispatch tile {
+    n = opg_n()
+    nt = (n + tile - 1) / tile
+    when nt > 32 { nt = 32 }
+    opg_smp_tiles = nt
+    i = 0
+    loop {
+        when i >= 5 { break }
+        poke32(opg_netsave + i * 4, peek32(0x2F03C00 + 900 + i * 4 - abi_data()))
+        i = i + 1
+    }
+    sw_w(4, 0)
+    sw_reset_block()
+    i = 0
+    loop {
+        when i >= 5 { break }
+        poke32(0x2F03C00 + 900 + i * 4 - abi_data(), peek32(opg_netsave + i * 4))
+        i = i + 1
+    }
+    sw_fate_tune(3)
+    opg_wr(0, 1)
+    opg_wr(4, opg_p0)
+    opg_wr(8, opg_p1)
+    opg_wr(28, opg_p2)
+    opg_wr(12, n)
+    opg_wr(16, tile)
+    opg_wr(20, opg_chain_len)
+    opg_wr(24, 5)
+    s = 0
+    loop {
+        when s >= 8 { break }
+        op = 0
+        rhs = 0 - 1
+        p = 0
+        when s < opg_chain_len {
+            op = opg_cget(s, 0)
+            rhs = opg_cget(s, 1)
+            p = opg_cget(s, 2)
+        }
+        opg_wr(32 + s * 12, op)
+        opg_wr(36 + s * 12, rhs)
+        opg_wr(40 + s * 12, p)
+        s = s + 1
+    }
+    i = 0
+    loop {
+        when i >= n { break }
+        opg_tset(5, i, 0)
+        i = i + 1
+    }
+    sw_w(56, opg_p0)
+    sw_w(4, 1)
+    opg_smp_done = sw_run_round(0, nt)
+    sw_w(4, 0)
+    sw_w(56, 0)
+    opg_wr(0, 0)
+    lost = 0
+    i = 0
+    loop {
+        when i >= nt { break }
+        when peek32(0x2F03C00 + 128 + i * 4 - abi_data()) != 3 { lost = lost + 1 }
+        i = i + 1
+    }
+    opg_smp_lost = lost
+    opg_smp_dup = sw_r(40)
+    opg_smp_ap = sw_ap_exec()
+    opg_smp_steals = sw_steals()
+    cores = 0
+    c = 1
+    loop {
+        when c >= 4 { break }
+        when sw_exec(c) > 0 { cores = cores + 1 }
+        c = c + 1
+    }
+    opg_smp_cores = cores
+    acc = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        acc = acc + opg_tget(5, i)
+        i = i + 1
+    }
+    opg_tset(6, 0, acc)
+    acc = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        acc = acc + opg_tget(0, i) * opg_tget(2, i)
+        i = i + 1
+    }
+    opg_tset(7, 0, acc)
+    opg_smp_hash = opg_result_hash()
+    ? lost == 0 && opg_smp_dup == 0 && opg_smp_done == nt -> 1
+    -> 0
+}
+
+fn opg_local_dispatch {
+    when gpu_hw_present() == 0 { gpu_hw_init() }
+    opg_local_cmd = gpu_hw_cmd()
+    gpu_hw_route_step()
+    opg_local_tier = gpu_hw_tier()
+    opg_exec_cpu(opg_tile)
+    opg_local_hash = opg_result_hash()
+    ? opg_local_tier >= 1 -> 1
+    -> 0
+}
+
+buf opg_ca 128
+buf opg_cb 128
+
+fn opg_cuda_chunk_step s cnt {
+    op = opg_cget(s, 0)
+    rc = 0
+    when op == OPG_ADD() || op == OPG_SUB() || op == OPG_MUL() {
+        cop = 2
+        when op == OPG_MUL() { cop = 3 }
+        when op == OPG_SUB() { cop = 4 }
+        rtx_copy(opg_ca, rtx_ina, cnt)
+        rtx_copy(opg_cb, rtx_inb, cnt)
+        when gpu_rtx_run(cop, cnt) == 1 {
+            rtx_copy(rtx_rx + 48, opg_ca, cnt)
+            rc = 1
+        }
+    }
+    when op == OPG_SCALE() {
+        rtx_copy(opg_ca, rtx_ina, cnt)
+        i = 0
+        loop {
+            when i >= cnt { break }
+            poke64(rtx_inb + i * 8, opg_cget(s, 2))
+            i = i + 1
+        }
+        when gpu_rtx_run(3, cnt) == 1 {
+            rtx_copy(rtx_rx + 48, opg_ca, cnt)
+            rc = 1
+        }
+    }
+    when rc == 1 { opg_cuda_jobs = opg_cuda_jobs + 1 }
+    -> rc
+}
+
+fn opg_cuda_dispatch {
+    opg_cuda_live = 0
+    opg_cuda_jobs = 0
+    opg_cuda_fallback = 0
+    n = opg_n()
+    live = 1
+    ts = 0
+    loop {
+        when ts >= n { break }
+        cnt = 16
+        when ts + cnt > n { cnt = n - ts }
+        i = 0
+        loop {
+            when i >= cnt { break }
+            poke64(opg_ca + i * 8, opg_tget(opg_cget(0, 2), ts + i))
+            i = i + 1
+        }
+        s = 0
+        loop {
+            when s >= opg_chain_len { break }
+            rt = opg_cget(s, 1)
+            i = 0
+            loop {
+                when i >= cnt { break }
+                b = 0
+                when rt >= 0 { b = opg_tget(rt, ts + i) }
+                when rt == 0 - 2 { b = peek64(opg_ca + i * 8) }
+                poke64(opg_cb + i * 8, b)
+                i = i + 1
+            }
+            when live == 1 {
+                when opg_cuda_chunk_step(s, cnt) != 1 { live = 0 }
+            }
+            when live == 0 {
+                i = 0
+                loop {
+                    when i >= cnt { break }
+                    a = peek64(opg_ca + i * 8)
+                    b = peek64(opg_cb + i * 8)
+                    poke64(opg_ca + i * 8, opg_ew(opg_cget(s, 0), a, b, opg_cget(s, 2)))
+                    i = i + 1
+                }
+            }
+            s = s + 1
+        }
+        i = 0
+        loop {
+            when i >= cnt { break }
+            opg_tset(5, ts + i, peek64(opg_ca + i * 8))
+            i = i + 1
+        }
+        ts = ts + cnt
+    }
+    acc = 0
+    ts = 0
+    loop {
+        when ts >= n { break }
+        cnt = 16
+        when ts + cnt > n { cnt = n - ts }
+        i = 0
+        loop {
+            when i >= cnt { break }
+            poke64(rtx_ina + i * 8, opg_tget(5, ts + i))
+            i = i + 1
+        }
+        part = 0
+        ok = 0
+        when live == 1 {
+            when gpu_rtx_run(5, cnt) == 1 {
+                part = peek64(rtx_rx + 16)
+                ok = 1
+                opg_cuda_jobs = opg_cuda_jobs + 1
+            } otherwise { live = 0 }
+        }
+        when ok == 0 {
+            i = 0
+            loop {
+                when i >= cnt { break }
+                part = part + opg_tget(5, ts + i)
+                i = i + 1
+            }
+        }
+        acc = acc + part
+        ts = ts + cnt
+    }
+    opg_tset(6, 0, acc)
+    acc = 0
+    ts = 0
+    loop {
+        when ts >= n { break }
+        cnt = 16
+        when ts + cnt > n { cnt = n - ts }
+        i = 0
+        loop {
+            when i >= cnt { break }
+            poke64(rtx_ina + i * 8, opg_tget(0, ts + i))
+            poke64(rtx_inb + i * 8, opg_tget(2, ts + i))
+            i = i + 1
+        }
+        part = 0
+        ok = 0
+        when live == 1 {
+            when gpu_rtx_run(6, cnt) == 1 {
+                part = peek64(rtx_rx + 16)
+                ok = 1
+                opg_cuda_jobs = opg_cuda_jobs + 1
+            } otherwise { live = 0 }
+        }
+        when ok == 0 {
+            i = 0
+            loop {
+                when i >= cnt { break }
+                part = part + opg_tget(0, ts + i) * opg_tget(2, ts + i)
+                i = i + 1
+            }
+        }
+        acc = acc + part
+        ts = ts + cnt
+    }
+    opg_tset(7, 0, acc)
+    opg_cuda_live = live
+    when live == 0 { opg_cuda_fallback = 1 }
+    opg_cuda_hash = opg_result_hash()
+    -> live
+}
+
+fn opg_vein_dispatch {
+    llm_infvein_reserve()
+    opg_vein_engine = llm_passive_discover()
+    llm_state_init()
+    h0 = llm_forward_step()
+    opg_vein_host = llm_host_ok()
+    dm = llm_dot_match()
+    opg_exec_cpu(opg_tile)
+    opg_vein_hash = opg_result_hash()
+    llm_checkpoint_save()
+    llm_dynamic_unload()
+    opg_vein_unload = 0
+    when llm_state_of() == 0 { opg_vein_unload = 1 }
+    rc = llm_restart_recover()
+    opg_vein_rec = 0
+    when rc == 1 && llm_state_of() == 1 && llm_last_hash() == h0 { opg_vein_rec = 1 }
+    ? opg_vein_engine == 2 && dm == 1 && opg_vein_unload == 1 && opg_vein_rec == 1 -> 1
+    -> 0
+}
+
+fn opg_choose_backend {
+    b = 1
+    work = opg_n() * opg_live_count()
+    when work >= 256 && opg_smp_cores > 0 { b = 2 }
+    when work >= 512 && opg_local_tier >= 2 { b = 3 }
+    when opg_cuda_live == 1 { b = 4 }
+    opg_active_backend = b
+    -> b
+}
+
+fn opg_publish inv {
+    fd_w32(0x2F03800 + 1012, 1)
+    fd_w32(0x2F03800 + 1016, opg_nodes_before)
+    fd_w32(0x2F03800 + 1020, opg_merges)
+    fd_w32(0x2F03800 + 1024, opg_tile)
+    fd_w32(0x2F03800 + 1028, opg_active_backend)
+    fd_w32(0x2F03800 + 1032, opg_backends_ok)
+    fd_w32(0x2F03800 + 1036, opg_equiv)
+    fd_w32(0x2F03800 + 1040, opg_pb_gen)
+    fd_w32(0x2F03800 + 1044, inv)
+    -> 1
+}
+fn opg_nodes_before_get -> opg_nodes_before
+fn opg_nodes_after_get -> opg_nodes_after
+

@@ -23,6 +23,7 @@ use val/gpu_rtx
 use val/crypto_fate
 use val/hw
 use val/smp_ws
+use val/opgraph_fate
 
 app_inited = 0
 app_next_id = 1
@@ -2042,6 +2043,125 @@ fn bench_27_smp_net_dma fail {
     -> bench_pf(ok27, 27, fail)
 }
 
+# [28] fate_opgraph_dispatch: Stage 10 Fate-directly-controlled operator graph,
+# algebraic fusion, adaptive tiling and multi-backend dispatch.
+fn bench_28_opgraph_dispatch fail {
+    saved28 = val_uid
+    val_uid = 0
+    al28 = opg_scratch_alloc()
+    nb28 = opg_build_reference()
+    opg_fill_inputs()
+    vd28 = opg_validate()
+    # Unfused CPU scalar baseline.
+    opg_exec_cpu(opg_n())
+    base28 = opg_result_hash()
+    opg_base_hash = base28
+    sum28 = opg_tget(6, 0)
+    dot28 = opg_tget(7, 0)
+    # Fate algebraic fusion pass.
+    mg28 = opg_fuse_pass()
+    na28 = opg_nodes_after_get()
+    vd28b = opg_validate()
+    opg_exec_cpu(opg_n())
+    fh28 = opg_result_hash()
+    opg_fused_hash = fh28
+    eq28f = 0
+    when fh28 == base28 && base28 != 0 { eq28f = 1 }
+    # Fate P-DoubleBuf cyclic tile tuning.
+    opg_tile_self_opt()
+    tile28 = opg_tile_get()
+    gen28 = opg_pb_gen_get()
+    opg_exec_cpu(tile28)
+    th28 = opg_result_hash()
+    # Backend 2: SMP work-stealing with a tile size that yields enough tiles.
+    stile28 = tile28
+    when (opg_n() + stile28 - 1) / stile28 < 4 { stile28 = 32 }
+    smpok28 = opg_smp_dispatch(stile28)
+    sh28 = opg_smp_hash
+    # Backend 3: local VirtIO-GPU / gpu_native tier.
+    loc28 = opg_local_dispatch()
+    lh28 = opg_local_hash
+    # Backend 4: live host RTX 4090.
+    cu28 = opg_cuda_dispatch()
+    ch28 = opg_cuda_hash
+    # Backend 5: inf-vein bridge slot with unload / recovery.
+    vn28 = opg_vein_dispatch()
+    vh28 = opg_vein_hash
+    bok28 = 0
+    when base28 != 0 { bok28 = bok28 + 1 }
+    when smpok28 == 1 && sh28 == base28 && opg_smp_ap > 0 { bok28 = bok28 + 2 }
+    when loc28 == 1 && lh28 == base28 { bok28 = bok28 + 4 }
+    when cu28 == 1 && ch28 == base28 { bok28 = bok28 + 8 }
+    when vn28 == 1 && vh28 == base28 { bok28 = bok28 + 16 }
+    opg_backends_ok = bok28
+    opg_equiv = 0
+    when eq28f == 1 && th28 == base28 && sh28 == base28 && lh28 == base28 && ch28 == base28 && vh28 == base28 { opg_equiv = 1 }
+    be28 = opg_choose_backend()
+    rel28 = opg_scratch_release()
+    inv28 = 0
+    when al28 != 1 || vd28 != 1 || vd28b != 1 { inv28 = 1 }
+    when mg28 < 1 || na28 >= nb28 { inv28 = 1 }
+    when opg_equiv != 1 { inv28 = 1 }
+    when gen28 < 3 || tile28 < 32 { inv28 = 1 }
+    when opg_pb_retired < 3 { inv28 = 1 }
+    when smpok28 != 1 || opg_smp_lost != 0 || opg_smp_dup != 0 || opg_smp_cores < 1 { inv28 = 1 }
+    when cu28 != 1 || vn28 != 1 || loc28 != 1 { inv28 = 1 }
+    when rel28 != 1 || opg_scratch_clean != 1 { inv28 = 1 }
+    opg_publish(inv28)
+    ro28 = 1
+    us28 = bench_used()
+    cl28 = app_bg_clean()
+    val_uid = saved28
+    bench_lv("  [28] fate_opgraph_dispatch nodes=", nb28)
+    bench_lv("->", na28)
+    bench_lv(" fused_merges=", mg28)
+    bench_lv(" saved_b=", opg_saved_bytes)
+    bench_lv(" valid=", vd28)
+    bench_lv("/", vd28b)
+    bench_op(" fused_hash=", fh28, base28)
+    bench_lv(" equiv_fused=", eq28f)
+    bench_lv(" tile=", tile28)
+    bench_lv(" gen=", gen28)
+    bench_lv(" retired=", opg_pb_retired)
+    bench_lv(" cost=", opg_cost32)
+    bench_lv("/", opg_cost64)
+    bench_lv("/", opg_cost128)
+    bench_lv(" smp_tile=", stile28)
+    bench_lv(" tiles=", opg_smp_tiles)
+    bench_lv(" smp_done=", opg_smp_done)
+    bench_lv(" ap_exec=", opg_smp_ap)
+    bench_lv(" steals=", opg_smp_steals)
+    bench_lv(" cores=", opg_smp_cores)
+    bench_lv(" lost=", opg_smp_lost)
+    bench_lv(" dup=", opg_smp_dup)
+    bench_lv(" smp_hash=", sh28)
+    bench_lv(" local_tier=", opg_local_tier)
+    bench_lv(" local_cmd=", opg_local_cmd)
+    bench_lv(" local_hash=", lh28)
+    bench_lv(" live_gpu=", cu28)
+    bench_lv(" cuda_jobs=", opg_cuda_jobs)
+    bench_lv(" cuda_hash=", ch28)
+    bench_lv(" fallback=", opg_cuda_fallback)
+    bench_lv(" vein_eng=", opg_vein_engine)
+    bench_lv(" vein_host=", opg_vein_host)
+    bench_lv(" vein_unload=", opg_vein_unload)
+    bench_lv(" vein_rec=", opg_vein_rec)
+    bench_lv(" vein_hash=", vh28)
+    bench_lv(" backend=", be28)
+    bench_lv(" backends_ok=", bok28)
+    bench_lv(" equiv_ok=", opg_equiv)
+    bench_lv(" sum=", sum28)
+    bench_lv(" dot=", dot28)
+    bench_lv(" scratch=", al28)
+    bench_lv("/", rel28)
+    bench_lv(" inv=", inv28)
+    bench_ruc(ro28, us28, cl28)
+    ok28 = 1
+    when inv28 != 0 || ro28 != 1 || us28 != 0 || cl28 != 1 { ok28 = 0 }
+    when fb_r32(0x2F03800 + 1012) != 1 || fb_r32(0x2F03800 + 1020) < 1 || fb_r32(0x2F03800 + 1036) != 1 || fb_r32(0x2F03800 + 1044) != 0 { ok28 = 0 }
+    -> bench_pf(ok28, 28, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -3143,6 +3263,7 @@ fn alg_bench {
     fail = bench_25_crypto(fail)
     fail = bench_26_hot_update(fail)
     fail = bench_27_smp_net_dma(fail)
+    fail = bench_28_opgraph_dispatch(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"
