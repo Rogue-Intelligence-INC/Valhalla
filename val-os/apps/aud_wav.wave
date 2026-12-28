@@ -1,0 +1,225 @@
+# /apps/aud_wav.wave - standalone VFS WAV decoder / resampler module.
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +116 grain, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=6,
+# +136 src_off, +140 src_len, +144 media_op (4 = self-generate 24 kHz stereo WAV on page 2, then decode).
+# Output: normalized 16-bit signed LE stereo 48000 Hz PCM at surf+0 (pages 0..1, max 2048 frames).
+# quality >= 3 and fast == 0: linear interpolation + soft-clip gain/balance + RMS/peak.
+# quality <= 2 or fast == 1: nearest-neighbor duplication only.
+
+fn rd16 a -> peek(a) + peek(a + 1) * 256
+fn rd32 a -> peek(a) + peek(a + 1) * 256 + peek(a + 2) * 65536 + peek(a + 3) * 16777216
+fn wr16 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+}
+fn wr32 a v {
+    poke(a, v % 256)
+    poke(a + 1, (v / 256) % 256)
+    poke(a + 2, (v / 65536) % 256)
+    poke(a + 3, (v / 16777216) % 256)
+}
+fn rds16 a {
+    v = rd16(a)
+    when v >= 32768 { v = v - 65536 }
+    -> v
+}
+fn wrs16 a v {
+    when v > 32767 { v = 32767 }
+    when v < 0 - 32768 { v = 0 - 32768 }
+    when v < 0 { v = v + 65536 }
+    wr16(a, v)
+}
+fn tag4 a c0 c1 c2 c3 -> peek(a) == c0 && peek(a + 1) == c1 && peek(a + 2) == c2 && peek(a + 3) == c3
+fn put4 a c0 c1 c2 c3 {
+    poke(a, c0)
+    poke(a + 1, c1)
+    poke(a + 2, c2)
+    poke(a + 3, c3)
+}
+fn absv v {
+    when v < 0 { v = 0 - v }
+    -> v
+}
+fn softclip v {
+    a = absv(v)
+    when a > 24000 {
+        a = 24000 + (a - 24000) / 4
+        when a > 32000 { a = 32000 }
+        when v < 0 { v = 0 - a } otherwise { v = a }
+    }
+    -> v
+}
+
+# Self-generated RIFF/WAVE on page 2: 512 frames, 16-bit stereo, 24000 Hz triangle/sawtooth.
+fn gen_wav dst {
+    k = 0
+    loop {
+        when k >= 4096 { break }
+        poke(dst + k, 0)
+        k = k + 1
+    }
+    put4(dst, 82, 73, 70, 70)
+    wr32(dst + 4, 36 + 2048)
+    put4(dst + 8, 87, 65, 86, 69)
+    put4(dst + 12, 102, 109, 116, 32)
+    wr32(dst + 16, 16)
+    wr16(dst + 20, 1)
+    wr16(dst + 22, 2)
+    wr32(dst + 24, 24000)
+    wr32(dst + 28, 96000)
+    wr16(dst + 32, 4)
+    wr16(dst + 34, 16)
+    put4(dst + 36, 100, 97, 116, 97)
+    wr32(dst + 40, 2048)
+    n = 0
+    loop {
+        when n >= 512 { break }
+        l = (n % 64) * 400 - 12800
+        rr = 12000 - (n % 48) * 500
+        wrs16(dst + 44 + n * 4, l)
+        wrs16(dst + 44 + n * 4 + 2, rr)
+        n = n + 1
+    }
+    -> 44 + 2048
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+src_off = peek32(cp + 136)
+src_len = peek32(cp + 140)
+mop = peek32(cp + 144)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+fmt = 0
+ops = 0
+out_frames = 0
+when magic == 1448232015 {
+    src = surf + src_off
+    when mop == 4 {
+        src_off = 8192
+        src = surf + 8192
+        src_len = gen_wav(src)
+    }
+    ok = 0
+    afmt = 0
+    ch = 0
+    rate = 0
+    bits = 0
+    doff = 0
+    dsize = 0
+    when src_len >= 44 && tag4(src, 82, 73, 70, 70) && tag4(src + 8, 87, 65, 86, 69) {
+        pos = 12
+        loop {
+            when pos + 8 > src_len { break }
+            csz = rd32(src + pos + 4)
+            when tag4(src + pos, 102, 109, 116, 32) && pos + 24 <= src_len {
+                afmt = rd16(src + pos + 8)
+                ch = rd16(src + pos + 10)
+                rate = rd32(src + pos + 12)
+                bits = rd16(src + pos + 22)
+            }
+            when tag4(src + pos, 100, 97, 116, 97) {
+                doff = pos + 8
+                dsize = csz
+            }
+            pos = pos + 8 + csz + csz % 2
+            when csz <= 0 && doff == 0 { break }
+        }
+        when afmt == 1 && (ch == 1 || ch == 2) && (bits == 8 || bits == 16) && rate > 0 && doff > 0 { ok = 1 }
+    }
+    when ok == 1 {
+        when doff + dsize > src_len { dsize = src_len - doff }
+        bps = bits / 8
+        sframes = dsize / (ch * bps)
+        dframes = sframes * 48000 / rate
+        when dframes > 2048 { dframes = 2048 }
+        hi = 0
+        when qual >= 3 && fast == 0 { hi = 1 }
+        i = 0
+        loop {
+            when i >= dframes { break }
+            num = i * rate
+            idx = num / 48000
+            frac = num % 48000
+            when idx >= sframes { idx = sframes - 1 }
+            idx1 = idx + 1
+            when idx1 >= sframes { idx1 = sframes - 1 }
+            c = 0
+            loop {
+                when c >= 2 { break }
+                sc = c
+                when ch == 1 { sc = 0 }
+                p0 = src + doff + (idx * ch + sc) * bps
+                p1 = src + doff + (idx1 * ch + sc) * bps
+                when bits == 16 {
+                    v0 = rds16(p0)
+                    v1 = rds16(p1)
+                } otherwise {
+                    v0 = (peek(p0) - 128) * 256
+                    v1 = (peek(p1) - 128) * 256
+                }
+                v = v0
+                when hi == 1 {
+                    v = v0 + (v1 - v0) * frac / 48000
+                    ops = ops + 3
+                }
+                wrs16(surf + i * 4 + c * 2, v)
+                ops = ops + 1
+                c = c + 1
+            }
+            i = i + 1
+        }
+        when hi == 1 {
+            # soft-clip gain (x15/16) + stereo balance pass
+            i = 0
+            loop {
+                when i >= dframes { break }
+                l = softclip(rds16(surf + i * 4) * 15 / 16)
+                rr = softclip(rds16(surf + i * 4 + 2) * 15 / 16)
+                wrs16(surf + i * 4, l)
+                wrs16(surf + i * 4 + 2, rr)
+                ops = ops + 4
+                i = i + 1
+            }
+            # RMS / peak energy
+            sumsq = 0
+            peak = 0
+            i = 0
+            loop {
+                when i >= dframes { break }
+                c = 0
+                loop {
+                    when c >= 2 { break }
+                    v = rds16(surf + i * 4 + c * 2)
+                    sumsq = sumsq + (v / 256) * (v / 256)
+                    a = absv(v)
+                    when a > peak { peak = a }
+                    ops = ops + 2
+                    c = c + 1
+                }
+                i = i + 1
+            }
+            rms = 0
+            when dframes > 0 { rms = sumsq / (dframes * 2) }
+            poke32(cp + 116, peak)
+        }
+        out_frames = dframes
+        when dframes > 0 { fmt = 6 }
+    }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + out_frames)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 40, 0)
+    poke32(cp + 44, 0)
+    poke32(cp + 48, out_frames)
+    poke32(cp + 52, rate)
+    poke32(cp + 56, ops * 2 + out_frames)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 92, peek32(cp + 72))
+    poke32(cp + 96, peek32(cp + 76))
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

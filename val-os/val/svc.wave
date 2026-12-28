@@ -3,6 +3,7 @@
 use val/hw
 use val/usb
 use val/audio
+use val/audio_hal
 use val/disk
 use val/iface
 use val/dev
@@ -21,6 +22,7 @@ fn val_svc_boot verbose {
         out u
     }
     a = val_audio_init()
+    audio_init()
     when verbose {
         out "AUDIO "
         out a == 0

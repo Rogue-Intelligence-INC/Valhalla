@@ -1,0 +1,125 @@
+
+use val/hw
+use val/dev
+use val/surface
+use val/space
+use val/fate_domain
+
+aud_present = 0
+aud_nam = 0
+aud_nabm = 0
+aud_dma_ok = 0
+aud_frames = 0
+aud_inited = 0
+
+fn aud_desc k -> 0x2F03800 + 604 + k * 4
+
+fn aud_publish {
+    fd_init()
+    fd_w32(aud_desc(0), aud_present)
+    fd_w32(aud_desc(1), aud_nam)
+    fd_w32(aud_desc(2), aud_nabm)
+    fd_w32(aud_desc(3), aud_dma_ok)
+    fd_w32(aud_desc(4), aud_frames)
+    -> 1
+}
+
+fn audio_init {
+    aud_present = 0
+    aud_nam = 0
+    aud_nabm = 0
+    aud_dma_ok = 0
+    aud_frames = 0
+    aud_inited = 1
+    when hw_bare() == 1 {
+        i = 0
+        loop {
+            when i >= dev_count() { break }
+            rec = dev_rec(i)
+            ids = peek32(rec + 4)
+            when ids % 65536 == 32902 && ids / 65536 == 9237 && aud_present == 0 {
+                loc = peek32(rec)
+                bus = loc / 65536
+                slot = (loc - bus * 65536) / 256
+                func = loc - bus * 65536 - slot * 256
+                hw_pci_enable(bus, slot, func)
+                bar0 = hw_pci_read(bus, slot, func, 16)
+                bar1 = hw_pci_read(bus, slot, func, 20)
+                when bar0 % 2 == 1 && bar1 % 2 == 1 {
+                    aud_nam = (bar0 / 4) * 4
+                    aud_nabm = (bar1 / 4) * 4
+                    aud_present = 1
+                }
+            }
+            i = i + 1
+        }
+    }
+    when aud_present == 1 {
+        gc = hw_inl(aud_nabm + 44)
+        when (gc / 2) % 2 == 0 { gc = gc + 2 }
+        hw_outl(aud_nabm + 44, gc)
+        hw_outw(aud_nam, 1)
+        hw_outw(aud_nam + 2, 0)
+        hw_outw(aud_nam + 24, 0)
+        ext = hw_inw(aud_nam + 40)
+        when ext % 2 == 1 {
+            ctl = hw_inw(aud_nam + 42)
+            when ctl % 2 == 0 { ctl = ctl + 1 }
+            hw_outw(aud_nam + 42, ctl)
+            hw_outw(aud_nam + 44, 48000)
+        }
+    }
+    aud_publish()
+    -> aud_present
+}
+
+fn aud_stop {
+    hw_outb(aud_nabm + 27, 0)
+    hw_outb(aud_nabm + 27, 2)
+    spins = 0
+    loop {
+        when (hw_inb(aud_nabm + 27) / 2) % 2 == 0 { break }
+        when spins >= 100000 { break }
+        spins = spins + 1
+    }
+    hw_outb(aud_nabm + 27, 0)
+    -> 1
+}
+
+fn audio_submit_space sh bytes {
+    when aud_inited == 0 { audio_init() }
+    aud_dma_ok = 0
+    aud_frames = 0
+    ? bytes < 4 -> 0
+    ? surf_backing_mode(sh) != 1 -> 0
+    pa = sp_page_at(peek32(surf_desc(sh) + 104), 0)
+    ? pa == 0 -> 0
+    samples = bytes / 2
+    when samples > 65534 { samples = 65534 }
+    aud_frames = bytes / 4
+    bd = 21188608
+    hw_w32(bd, pa)
+    hw_w32(bd + 4, samples)
+    hw_w32(bd + 8, pa)
+    hw_w32(bd + 12, samples + 16384)
+    when aud_present == 1 {
+        aud_stop()
+        hw_outl(aud_nabm + 16, bd)
+        hw_outb(aud_nabm + 21, 1)
+        hw_outb(aud_nabm + 27, 1)
+        back = hw_inl(aud_nabm + 16)
+        civ = hw_inb(aud_nabm + 20)
+        picb = hw_inw(aud_nabm + 24)
+        when back == bd && civ <= 1 && picb <= samples { aud_dma_ok = 1 }
+        aud_stop()
+    } otherwise {
+        when hw_r32(bd) == pa && hw_r32(bd + 4) == samples { aud_dma_ok = 1 }
+    }
+    aud_publish()
+    -> aud_present * 1000 + aud_dma_ok * 100 + aud_frames % 100
+}
+
+fn audio_status -> aud_present * 1000 + aud_dma_ok * 100 + aud_frames % 100
+fn aud_is_present -> aud_present
+fn aud_last_dma_ok -> aud_dma_ok
+fn aud_last_frames -> aud_frames

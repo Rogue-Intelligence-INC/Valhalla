@@ -15,6 +15,7 @@ use val/ime
 use val/alg_group
 use val/proc
 use val/fate_domain
+use val/audio_hal
 
 app_inited = 0
 app_next_id = 1
@@ -2521,6 +2522,64 @@ fn alg_bench {
     when ok13 == 1 { out " PASS\n" } otherwise {
         out " FAIL\n"
         when fail == 0 { fail = 13 }
+    }
+
+
+    sh14 = surf_create_dynamic(64, 48, 2, 0, 0)
+    img_go(sh14, "/apps/aud_wav.mf", 4)
+    f14 = app_last_mfmt
+    ohi14 = app_last_mops
+    ro14 = app_last_ro
+    a14 = surf_px_addr(sh14, 0)
+    s14a = peek(a14) + peek(a14 + 1) * 256
+    s14b = peek(a14 + 4) + peek(a14 + 5) * 256
+    nz14 = peek(a14 + 2) + peek(a14 + 6) + peek(a14 + 10)
+    sub14 = audio_submit_space(sh14, 4096)
+    ac14 = aud_is_present()
+    dm14 = aud_last_dma_ok()
+    q14_0 = fg_mod_hint_quality(1000)
+    q14_1 = fg_mod_bidir_feedback(1000, ohi14, 22000, 6)
+    img_go(sh14, "/apps/aud_wav.mf", 4)
+    olo14 = app_last_mops
+    flo14 = app_last_mfmt
+    ql14 = app_last_mqual
+    q14_2 = fg_mod_bidir_feedback(1000, olo14, 6000, 6)
+    ro14 = ro14 * app_last_ro
+    surf_free(sh14)
+    us14 = fg_domain_pages_used(1000) + surf_space_pages_total()
+    cl14 = app_bg_clean()
+    out "  [14] vfs_aud_wav ac97="
+    out ac14
+    out " dma="
+    out dm14
+    out " fmt="
+    out f14
+    out "/"
+    out flo14
+    out " q="
+    out q14_0
+    out "->"
+    out q14_1
+    out "->"
+    out q14_2
+    out " ops="
+    out ohi14
+    out "/"
+    out olo14
+    out " ro="
+    out ro14
+    out " used="
+    out us14
+    out " clean="
+    out cl14
+    ok14 = 1
+    when f14 != 6 || flo14 != 6 || ohi14 <= 0 || nz14 <= 0 || s14a == s14b { ok14 = 0 }
+    when dm14 != 1 || aud_last_frames() != 1024 { ok14 = 0 }
+    when q14_0 != 3 || q14_1 != 2 || q14_2 != 3 || ql14 != 2 || olo14 <= 0 || olo14 >= ohi14 { ok14 = 0 }
+    when ro14 != 1 || us14 != 0 || cl14 != 1 { ok14 = 0 }
+    when ok14 == 1 { out " PASS\n" } otherwise {
+        out " FAIL\n"
+        when fail == 0 { fail = 14 }
     }
 
     alg_status_print()
