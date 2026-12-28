@@ -4,6 +4,8 @@ Val-OS 是自己的独立操作系统，用 Wave 编写。它不是 Linux。系�
 
 Wave 语言与编译器在 [wave-stage0](https://github.com/Rogue-Intelligence-INC/wave-stage0)；两个仓库的角色、本地相邻仓库和原生模块引用约定见 [`docs/WAVE_PROJECT.md`](docs/WAVE_PROJECT.md)。本目录保存当前可运行的 Val OS。更早的 v5 说明留在 [`docs/README_legacy_v5.md`](docs/README_legacy_v5.md)。
 
+架构图、内核到架构技术文档、使用与开发说明书、模块清单、驱动自适应、安全与加密规范以及基准验收手册，见技术文档套件 [`docs/README.md`](docs/README.md)。
+
 ## 结构
 
 ```

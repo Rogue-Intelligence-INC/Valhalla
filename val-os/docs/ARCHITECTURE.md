@@ -1,0 +1,387 @@
+# Val-OS 完整架构图与系统总览
+
+> 代码基线：`Valhalla` 仓库 `val-os/`，提交 `ad33770`（`val-os: end-to-end unknown-hw adaptive + wavec + domain isolation closed-loop bench [32]`）；Wave 语言侧参考 `wave-stage0` 提交 `8aba3c8` 的 `docs/WAVE_V2_SPEC.md`。
+> 本文所有物理地址、ABI 偏移、模块名和函数名均直接取自 `bare/layout.wave`、`bare/image.wave`、`bare/stage2.wave` 与 `val/*.wave` 的源码或文件头注释。
+> 配套文档：逐层实现见 [`KERNEL_TO_ARCHITECTURE.md`](KERNEL_TO_ARCHITECTURE.md)，模块清单见 [`MODULE_INVENTORY.md`](MODULE_INVENTORY.md)。既有文档 [`FATE_ARCHITECTURE.md`](FATE_ARCHITECTURE.md)（P0–P5 + Phase A–C 里程碑）与 [`VALOS_ARCHITECTURE_SPEC.md`](VALOS_ARCHITECTURE_SPEC.md)（规范性契约）仍然有效；本文在其基础上补齐 Stage 1–11B 与 Wave v2 之后的现状。
+
+---
+
+## 1. 一句话定义
+
+Val-OS 是用 Wave 语言写成的独立操作系统（不是 Linux）。它以 Ring-0 的物理真相为根，用去中心化的 **FateBus** 作为协调面，用 **Fate-0 / Fate-1 / Fate-2** 三层闭环自优化统一治理 CPU、SMP、内存、DMA、设备、GPU/RTX 4090、显示、应用与加密；GPU 是可选加速器，没有 GPU 时语义完整保留。
+
+---
+
+## 2. 完整分层架构图
+
+```mermaid
+flowchart TB
+    subgraph HW["硬件 / 固件"]
+        BIOS["BIOS：INT 13h 读盘、INT 15h E820 → 0x5000..0x5FFF"]
+        PCI["PCI 设备：e1000 / rtl8139 / xHCI / AHCI / NVMe / AC97 / VirtIO-GPU / edu"]
+        HOST["宿主 RTX 4090：wave_gpud.exe TCP 5577（经 10.0.2.2）"]
+    end
+
+    subgraph BARE["bare/ 机器层"]
+        BOOT["boot.wave 启动扇区"]
+        S2["stage2.wave 读盘、E820、页表 0x90000、进长模式"]
+        START["start.wave / irq.wave / sys_entry.wave / proc.wave"]
+        AP["smp_tramp.wave / ap.wave / dynamic_frames.wave"]
+        WN["wave_native.wave / runtime_abi.wave 调用约定与服务表"]
+        LAY["layout.wave 物理分区与 Wave ABI 常量"]
+    end
+
+    subgraph F0["Fate-0：Ring-0 静态原生模块（21 个，编入 valkern.bin）"]
+        BC["boot_core / kernel_native / hw_native"]
+        MMU["mmu_core 每核页表与 CR3"]
+        SMP["smp_core + smp_ws 每核表、work-stealing"]
+        IRQ["cpu_core / irq_core IDT、GDT/TSS、PIC"]
+        PC["proc_core / fd_core / sys_core / ksvc_abi"]
+        TILE["tile_core / table_arena / fate_core"]
+        BLK["ata_core / blk_core / ps2_core"]
+        GN["gpu_native / gpu_cpu / gpu_transport / vfs_native"]
+    end
+
+    subgraph BUS["FateBus 共享物理契约窗口 0x2F00000..0x2FFFFFF"]
+        DIR["Directory 0x2F00000"]
+        HB["H-Block 0x2F01000 硬件真相"]
+        ORING["每核 O-Ring 0x2F10000"]
+        PDB["P-DoubleBuf 0x2F04000 四步发布"]
+        CERT["Cert-Block 0x2F08000 每域 64 B"]
+        DOM["fate_domain 0x2F03800 用户域表"]
+        REG["fate_registry 0x2F54800 模块注册表"]
+    end
+
+    subgraph F1["Fate-1：系统服务层（out/val.wave）"]
+        FG["fate_global fg_step 全局编排"]
+        SPACE["space 逻辑空间 / 物理实现 / d_eff"]
+        FOUR["四元：BlackHole / MeshBrain / MultiNova / BaseForce"]
+        VOY["voyager 有界探索与回滚"]
+        MATH["math / math_gpu / eq_lib / fate_algebra"]
+        COL["collapse 五阶段 W^X Wave Collapse"]
+        ALG["alg_group G0..G4 代数组"]
+        LF["layout_fate 动态 Space 缓冲与 ABI 布局"]
+        WAL["task_wal 持久化与自愈"]
+    end
+
+    subgraph COMP["计算图与加速后端"]
+        OPG["opgraph_fate 算子图 IR、融合、tile 调优"]
+        BE1["CPU 标量"]
+        BE2["SMP AP tile 内核"]
+        BE3["gpu_hw VirtIO-GPU"]
+        BE4["gpu_rtx 宿主 RTX 4090"]
+        BE5["llm_iface inf-vein 槽"]
+    end
+
+    subgraph DRV["自适应驱动 / DMA / 串行化"]
+        DEV["dev / iface / driver 类匹配与通用兜底"]
+        ADP["adapt 未知 PCI → 生成 Wave 驱动 → 端内编译 → 试运行"]
+        DMA["hw.wave 统一 DMA 池 0x1400000..0x1600000"]
+        FIFO["G3 SERIAL + FIFO 队列 sf_push / sf_drain"]
+        DD["usb / disk / net / wifi / audio / audio_hal / gpu"]
+    end
+
+    subgraph SEC["安全与双轨加密"]
+        RIGHTS["rights / cred / ksvc 权限"]
+        CRY["crypto_fate 双轨 + crypto_std RFC 实现"]
+        UPD["update VPKG v1 签名热更新"]
+    end
+
+    subgraph F2["Fate-2 与上层管线"]
+        FAPP["fate_app 门面"]
+        VFS["vfs / vol / store / fs VALVOL2"]
+        REND["surface / gfx2d / compositor / display_hal / disp_governor / rend3d / particle"]
+        IME["unicode / font / ime / clipboard"]
+        APP["app_runtime / app_pipeline 应用运行时"]
+        SH["shell / desk / wm / panel / web / office"]
+        WC["端内 /wavec.wave 自举编译器"]
+        LLM["llm_api / llm_ctrl D2 控制面"]
+    end
+
+    BIOS --> BOOT --> S2 --> START
+    S2 --> AP
+    LAY -.-> BARE
+    START --> F0
+    WN --> F0
+    PCI --> DEV
+    F0 --> BUS
+    BUS --> F1
+    SPACE --> FOUR
+    FG --> SPACE
+    FG --> VOY
+    FG --> COL
+    FG --> ALG
+    FG --> REG
+    MATH --> ALG
+    LF --> SPACE
+    OPG --> BE1
+    OPG --> BE2
+    OPG --> BE3
+    OPG --> BE4
+    OPG --> BE5
+    BE4 --> HOST
+    BE5 --> HOST
+    ALG --> OPG
+    DEV --> ADP
+    ADP --> COL
+    ADP --> WC
+    DD --> DMA --> FIFO
+    FIFO --> ALG
+    CRY --> UPD
+    UPD --> APP
+    F1 --> F2
+    FAPP --> REND
+    VFS --> APP
+    IME --> APP
+    APP --> OPG
+    SH --> APP
+    SH --> WC
+    LLM --> REG
+    RIGHTS --> APP
+```
+
+---
+
+## 3. 分层职责表
+
+| 层 | 位置 / 产物 | 职责 | 代表文件 |
+|---|---|---|---|
+| 引导与机器层 | `boot.bin`、`stage2.bin`、`valkern.bin` 前段 | BIOS 启动、E820、页表、模式切换、AP 跳板、寄存器帧、系统调用入口 | `bare/boot.wave`、`bare/stage2.wave`、`bare/start.wave`、`bare/irq.wave`、`bare/sys_entry.wave`、`bare/proc.wave`、`bare/smp_tramp.wave`、`bare/ap.wave`、`bare/dynamic_frames.wave`、`bare/wave_native.wave`、`bare/runtime_abi.wave`、`bare/layout.wave` |
+| Fate-0 | `valkern.bin`（21 个 `--static --native-entry` 模块） | 物理真相、页表、SMP、中断、进程、FD、Tile、块设备、GPU 槽协议、边界检查与安全回退 | `val/kernel_native.wave`、`val/mmu_core.wave`、`val/smp_core.wave`、`val/proc_core.wave` 等 |
+| FateBus | 物理窗口 `0x2F00000..0x2FFFFFF` | Directory、H-Block、O-Ring、P-DoubleBuf、Cert-Block，以及后续阶段追加的域表、遥测与注册表 | `val/fate_bus.wave` |
+| Fate-1 | `out/val.wave` | Space、四元、Mathematics、Voyager、Wave Collapse、全局编排、代数组、布局、持久化 | `val/fate_global.wave`、`val/space.wave`、`val/voyager.wave`、`val/collapse.wave`、`val/alg_group.wave`、`val/layout_fate.wave`、`val/task_wal.wave` |
+| Fate-2 | `out/val.wave` | 应用层门面、模块注册、服务监督、显示与桌面、shell | `val/fate_app.wave`、`val/svc_mgr.wave`、`val/mods.wave`、`val/compositor.wave`、`val/shell.wave` |
+| 服务镜像 | 卷上 `/vfs.wave`、`/ksvc.wave`、`/nsvc.wave`、`psvc` | VALVOL2、文件权限、网络会话、时间片与处理器选择 | `val/vfs.wave`、`val/ksvc.wave`、`val/nsvc.wave`、`val/psvc.wave` |
+| 端内编译器 | 卷上 `/wavec.wave` | Wave 自举编译器（Wave v2 的位运算、`const`、`mem.*`/`io.*`） | `wavec.wave` |
+
+`build.ps1` 以 `--static --native-entry` 编入内核的 21 个模块：`kernel_native`、`hw_native`、`gpu_native`、`vfs_native`、`gpu_cpu`、`gpu_transport`、`ksvc_abi`、`mmu_core`、`cpu_core`、`smp_core`、`irq_core`、`ata_core`、`ps2_core`、`blk_core`、`tile_core`、`table_arena`、`fate_core`、`fd_core`、`boot_core`、`proc_core`、`sys_core`。
+
+---
+
+## 4. Fate 闭环自优化与 P-DoubleBuf 四步发布
+
+### 4.1 全局闭环 `fg_step`
+
+`val/fate_global.wave` 的 `fg_step(reason)` 是 Fate-1 常驻编排的一步，按源码顺序执行：
+
+```mermaid
+flowchart TD
+    A["fg_step(reason)"] --> B["f0_self_optimize：Fate-0 局部安全调优"]
+    B --> C["fg_drain_all_orings：排空所有每核 O-Ring 观测"]
+    C --> D["m_self_optimize / gpu_fate_self_opt / llm_fate_step"]
+    D --> E["gpu_hw_route_step / gpu_rtx_route_step：后端路由"]
+    E --> F["fg_topo_self_opt：域拓扑阈值自优化"]
+    F --> G["由 gb+136/140/144 求 live_i / live_e / live_r（夹在 100..1000）"]
+    G --> H["sp_solve_four_elements(0, i, e, r) + sp_sync_cert"]
+    H --> I["vg_explore(0)：Voyager 有界探索"]
+    I --> J{"Voyager 代际变化？"}
+    J -- 是 --> K["wc_collapse(1, 0)：W^X 重新专门化"]
+    J -- 否 --> L
+    K --> L["fg_publish_global_policy(deff, alive)：P-DoubleBuf 四步发布"]
+    L --> M["fa_self_optimize：Fate-2 自优化"]
+    M --> N["fr_discover_and_enroll + fr_fate_loop_tick"]
+    N --> O["net_fate_adapt_tick / fr_harvest_all / disp_gov_sync / lf_step(3)"]
+    O --> P["空闲时 sp_offload_idle(2) / sp_ensure_resident(1)"]
+    P --> Q["fg_sync_cert"]
+```
+
+### 4.2 P-DoubleBuf 四步发布协议
+
+`val/fate_bus.wave` 在 `fb_p_base() = 0x2F04000` 实现 `prepare → validate → publish → retire`。策略槽地址为 `fb_p_slot_addr(idx) = 0x2F04000 + 256 + idx * 4096`，每个槽保存 `gen, i_m, e_m, r_m, mode, lim, flags, checksum`。
+
+```mermaid
+sequenceDiagram
+    participant F as Fate-1 策略生产者
+    participant P as P-DoubleBuf 0x2F04000
+    participant H as H-Block 0x2F01000
+    participant R as 读者（fb_policy_read_begin/end）
+    F->>P: fb_policy_prepare(i,e,r,mode,lim,flags)
+    Note over P: 若 pb+32（待退休旧代）非 0 则拒绝并计失败 pb+44
+    Note over P: 写入非活动槽 1-act，next_gen = pb+8 + 1，状态 pb+24 = 1
+    F->>P: fb_policy_validate()
+    P->>H: 读取 h_lim = H-Block+48
+    Note over P: 校验 gen、i/e/r ∈ [0,1000]、mode ∈ [0,7]、lim > 0、lim ≤ h_lim、校验和
+    alt 校验失败
+        P-->>F: 返回 0，状态清 0，不翻转活动槽
+    else 校验通过
+        Note over P: 状态 pb+24 = 2
+        F->>P: fb_policy_publish(expected_gen)
+        Note over P: 要求状态为 2 且 expected_gen = old_gen + 1
+        Note over P: 记录旧代 pb+32 与当时读者数 pb+40，翻转活动槽 pb+4，pb+8 = 新代
+        R->>P: fb_policy_read_begin() 读者计数 pb+28 + 1
+        R->>P: fb_policy_read_end() 读者计数 - 1
+        F->>P: fb_policy_retire(old_gen)
+        Note over P: 仅当 pb+40 == 0 且 pb+28 == 0（无读者）才清零旧槽
+    end
+```
+
+同一四步模式在其他层复用：`opgraph_fate.wave` 的 tile 调优与 Stage 11A 后端选择使用本地 P-DoubleBuf 计划；`update.wave` 的热更新流程为 `fetch/stage → prepare → validate（摘要 + 签名 + 防降级）→ publish(gen+1) → 保留上一代供回滚`。
+
+---
+
+## 5. 物理内存、扩展 ABI 与 Fate 物理窗口
+
+### 5.1 物理分区（`bare/layout.wave`）
+
+| 常量 | 值 | 含义 |
+|---|---|---|
+| `TABLE_ARENA_BASE` / `TABLE_ARENA_END` | `0x2400000` / `0x2800000` | 动态表内存区（`table_arena.wave`） |
+| `SMP_ARENA_BASE` / `SMP_ARENA_END` | `0x2800000` / `0x2C00000` | SMP 每核区 |
+| `MMU_POOL_BASE` / `MMU_POOL_END` | `0x2C00000` / `0x2F00000` | 按需页分配池 |
+| `PROCESS_AREA_BASE` | `0x4000000` | 进程区起点 |
+| `PROCESS_REGION_STRIDE` | `0x400000` | 每进程槽步长（= `abi_region() * 2`） |
+
+### 5.2 Wave ABI 常量（`bare/layout.wave`）
+
+| 函数 | 值 | 含义 |
+|---|---|---|
+| `abi_code()` | `0x401000` | Wave 代码段虚拟基址 |
+| `abi_data()` | `0xE00000` | Wave 线性数据窗口基址（扩展后的 ABI；`wavec.wave` 同样以 `0xE00000` 为线性内存基址） |
+| `abi_linear()` | `0x100000` | 线性窗口大小（1 MiB） |
+| `abi_region()` | `4096 * 512 = 0x200000` | 一个页目录项覆盖的 2 MiB |
+| `abi_origin()` | `0x400000` | 代码区所在 2 MiB 区域起点 |
+| `abi_stack_region()` | `0x1000000` | 栈区域 |
+| `abi_stack_base/mid/top()` | `0x10D0000` / `0x10E0000` / `0x10F0000` | 栈基址、中点、栈顶 |
+| `abi_park_base()` | `0x5000000` | 停放区 |
+| `abi_version()` | `4` | Wave ABI 版本 |
+| `abi_ticks()` / `abi_hz()` / `abi_refresh()` | `0x3000` / `+4` / `+32` | 时钟槽 |
+| `abi_lang()` / `abi_dispatch()` | `0xDA000` / `+8` | 语言桥 |
+| `abi_user_bridge()` | `abi_data() - 4096` | 用户桥页 |
+| `abi_user_ctrl()` | `abi_user_bridge() - 4096` | 每进程私有 RW 控制页 |
+| `abi_user_surf()` | `abi_user_ctrl() - 30 * 4096` | 零拷贝用户 Surface 窗口（30 页） |
+| `abi_mbox_off()` / `abi_mbox_bytes()` | `0xE8000` / `448` | 服务邮箱（由旧 `0x3E000` 迁来） |
+| `abi_io_off()` / `abi_io_bytes()` | `0xEA000` / `4096` | `abi_io` 弹跳缓冲（由旧 `0x40000` 迁来） |
+| `abi_argv_off()` | `0xF0000` | 进程参数页 |
+| `abi_gpu_state_end()` | `0xE1000` | GPU 状态块 `0xE0000..0xE0120` 之后的边界 |
+| `abi_heap_limit()` | `0xCF000` | Tile 堆上限 |
+| `abi_bridge_mb()` | `0x204800 - abi_data()` | 桥接邮箱相对偏移 |
+
+### 5.3 引导装载地址（`bare/image.wave`、`bare/stage2.wave`）
+
+- `boot.bin` 以 `image(0x7C00, 16)` 生成，长度必须为 512 B。
+- `stage2.bin` 以 `image(0x8000, 16)` 生成，入口 `stage2_entry` 必须位于 `0x8040`。
+- 内核映像以 `image(0x200000, 64)` 生成；`stage2.wave` 把内核装到 `0x200000`，并用 `(abi_origin() - 0x200000) / 512` 限制内核扇区数，即内核必须在 `abi_origin() = 0x400000` 之前结束（上限 2 MiB）。`image.wave` 末尾同样检查 `position() > abi_origin()` 时报 `kernel overlaps Wave payload`。
+- 引导期页表根在 `0x90000`（`stage2.wave` 写入 `0x91003`）。
+- E820 原始表位于 `0x5000..0x5FFF`，魔数 `0x45383230`。
+
+> 与既有文档的差异：`docs/FATE_ARCHITECTURE.md` 与 `docs/VALOS_ARCHITECTURE_SPEC.md` 记录的是 ABI 扩展（提交 `93d63ba` “Expand Wave ABI to 10 MiB 2 MiB-aligned window”）之前的内核装载地址 `0x20000` 与 448 KiB 上限。当前代码已改为 `0x200000` 装载、上限 2 MiB，本文以当前代码为准。
+
+### 5.4 物理内存总览图
+
+```mermaid
+flowchart LR
+    subgraph LOW["低址区"]
+        E820["0x5000..0x5FFF E820"]
+        PT["0x90000 引导页表根"]
+    end
+    subgraph KERN["内核映像"]
+        K["0x200000..  valkern.bin（上限到 0x400000）"]
+    end
+    subgraph WAVEABI["Wave ABI 窗口"]
+        CODE["0x401000 abi_code"]
+        DATA["0xE00000 abi_data 线性窗口 1 MiB"]
+        SLOT["数据窗口内：0xD8000 fate_page，0xD9000 tile_page，0xE8000 邮箱，0xEA000 abi_io，0xF0000 argv"]
+    end
+    subgraph DMA["架构统一 DMA 池"]
+        D["0x1400000..0x1600000（2 MiB），自顶向下 bump"]
+    end
+    subgraph ARENA["表 / SMP / MMU"]
+        T["0x2400000..0x2800000 TABLE_ARENA"]
+        S["0x2800000..0x2C00000 SMP_ARENA"]
+        M["0x2C00000..0x2F00000 MMU_POOL"]
+    end
+    subgraph FW["Fate 共享窗口"]
+        F["0x2F00000..0x2FFFFFF"]
+    end
+    subgraph PROC["进程区"]
+        P["0x4000000 起，每槽 0x400000"]
+    end
+    LOW --> KERN --> WAVEABI --> DMA --> ARENA --> FW --> PROC
+```
+
+### 5.5 FateBus / FateGlobal / FateRegistry 物理窗口分布
+
+| 物理范围 | 内容 | 所有者 |
+|---|---|---|
+| `0x2F00000..0x2F00FFF` | Directory Page（魔数 `0x46425553` “FBUS”，`+0x100` 起 APIC id → O-Ring 查找表） | `val/fate_bus.wave`（`fb_dir_base`） |
+| `0x2F01000..0x2F02FFF` | H-Block（8 KiB，硬件真相与规范化 E820） | `val/fate_bus.wave`（`fb_h_base`） |
+| `0x2F03000..0x2F03FFF` | FateGlobal 头与 64 个 O-Ring 游标（`0x2F03100..0x2F032FF`） | `val/fate_global.wave`（`fg_base`） |
+| `0x2F03300..0x2F033FF` | 算子图 / 应用管线遥测扩展：`+0..+32` Stage 10，`+36..+68` Stage 11A，`+72..+104` Stage 11B | `val/opgraph_fate.wave`（`opg_fb_base`）、`val/app_pipeline.wave` |
+| `0x2F03400..0x2F035FF` | Task WAL 状态（“TWAL”） | `val/task_wal.wave` |
+| `0x2F03600..0x2F037FF` | 自适应 / 自愈 / 重绑定状态（“FADP”） | `val/task_wal.wave` |
+| `0x2F03800..0x2F03BFF` | 用户域表：魔数 `0x46444F4D` “FDOM”，域描述符 `0x2F03820 + d*64`（最多 8 个），其后为拓扑计数与阈值（`+560` 初始 6000）；`+604..+620` audio_hal，`+624..+652` gpu_equiv，`+656..+692` llm_iface，`+696..+724` gpu_hw，`+728..+752` gpu_rtx，`+756..+796` layout_fate，`+800..+828` DMA 池，`+832..+864` Stage 8A，`+868..+900` Stage 8B，`+904..+936` crypto_fate，`+940..+972` update，`+976..+1008` smp_ws | `val/fate_domain.wave`（`fd_base`）及各阶段模块 |
+| `0x2F03C00..0x2F03FFF` | SMP work-stealing 共享块（魔数 `0x57535339`）与 nsvc 实时 DMA 发布（`+900..+916`） | `val/smp_core.wave`、`val/smp_ws.wave`、`val/net.wave` |
+| `0x2F04000..0x2F07FFF` | P-DoubleBuf（16 KiB） | `val/fate_bus.wave`（`fb_p_base`） |
+| `0x2F08000..0x2F0BFFF` | Cert-Block（16 KiB，每域 64 B，`fb_cert_entry(idx) = 0x2F08000 + 64 + idx*64`） | `val/fate_bus.wave`（`fb_cert_base`） |
+| `0x2F0C000..0x2F0DFFF` | Voyager（`0x2F0C080` 已验证参数组，`0x2F0C0C0` 候选组，`0x2F0C100..0x2F0C13F` 离线重放元数据） | `val/voyager.wave`、`val/task_wal.wave` |
+| `0x2F0E000..0x2F0EFFF` | Mathematics 状态、`0x2F0E400` FateAlgebraMeta（“FALG”）、`0x2F0E600` GPU 延迟环 | `val/math.wave`、`val/math_gpu.wave`、`val/fate_algebra.wave` |
+| `0x2F0F000..0x2F0FBFF` | Wave Collapse：目录 `0x2F0F000`（“WCOL”）、槽描述符 `0x2F0F100 + idx*128`、槽代码 `0x2F0F400 + idx*1024` | `val/collapse.wave` |
+| `0x2F0FC00..0x2F0FFFF` | Fate-2 门面（“FAPP”），`0x2F0FD80..0x2F0FDFF` UI 冻结元数据 | `val/fate_app.wave`、`val/task_wal.wave` |
+| `0x2F10000..0x2F4FFFF` | 每核 O-Ring（64 × 4 KiB） | `val/fate_bus.wave`（`fb_oring_base`） |
+| `0x2F50000..0x2F547FF` | Space 根（“SPAC”）、32 个逻辑空间描述符（`+0x100` 起，各 128 B）、256 个 extent（`+0x2000` 起，各 32 B）、卸载元数据 `0x2F54000..0x2F547FF` | `val/space.wave` |
+| `0x2F54800..0x2F557FF` | FateRegistry：头 `0x2F54800..0x2F5487F`（魔数 `0x46524547` “FREG”），30 个模块描述符 `0x2F54880 + idx*128` | `val/fate_registry.wave` |
+| `0x2F55800..0x2F55FFF` | 发现事件历史环（“FEVT”，32 B 头 + 24 × 80 B 记录） | `val/fate_registry.wave` |
+| `0x2F56000..0x2F5BFFF` | Virtio-Serial RX / TX virtqueue | `val/gpu_transport.wave` |
+| `0x2F5FF00..0x2F5FF3F` | vring 元数据 | `val/gpu_transport.wave` |
+| `0x2F60000..0x2FFFFFF` | Space 物理块后备池（640 KiB = 160 × 4 KiB） | `val/space.wave` |
+
+### 5.6 Wave 数据窗口内的动态布局
+
+`bare/layout.wave` 把服务邮箱和 `abi_io` 固定在 GPU 状态块之上、参数页之下，使从 `0x4000` 增长的静态 `buf` 与字符串池、以及到 `0xCF000` 为止的 Tile 堆都无法碰到它们：
+
+```
+数据窗口偏移（相对 abi_data = 0xE00000）
+0x04000  静态 buf + 字符串池起点
+   ...
+0xCF000  abi_heap_limit（Tile 堆上限）
+0xD8000  fate_page（fate_core 槽块）
+0xD9000  tile_page（tile_core 槽块）
+0xDA000  abi_lang
+0xE0000..0xE0120  GPU 状态块
+0xE1000  abi_gpu_state_end
+0xE8000  abi_mbox_off（448 B 服务邮箱）
+0xEA000  abi_io_off（4096 B 弹跳缓冲）
+0xF0000  abi_argv_off（进程参数页）
+```
+
+大块缓冲 `comp_fb`（65536 B）、`surf_color_pool`（65536 B）、`surf_z_pool`（16384 B）、`aud_pcm`（20480 B）、`http_rsp`（16384 B）、`part_pool`（12288 B）、`web_raw`（8192 B）由 `layout_fate.wave` 在首次使用时实现为 Space `sid 8` 的一段连续池块切片（合计 204800 B），从池顶向下申领，保证动态 Surface 仍能从低端取得连续页。
+
+---
+
+## 6. Wave v2 编译与端内自举流程
+
+```mermaid
+flowchart LR
+    SRC["Wave v2 源码：位运算、const、struct、mem.*/io.*、作用域 fate、opgroup"]
+    W0["wave0（wave-stage0 宿主编译器）"]
+    WC0["wavec.wave 源码"]
+    B1["B1 = wave0 编译 wavec.wave"]
+    B2["B2 = B1 编译 wavec.wave"]
+    FP{"B1 == B2 ?"}
+    IMG["build.ps1：wave0 wavec.wave → out/wavec_bare.wave"]
+    SEED["mkimg.wave 种子 /wavec.wave（权限 420）"]
+    GUEST["Val-OS 内：/wavec.wave src out"]
+    RUN["wave 运行输出镜像"]
+
+    SRC --> W0
+    WC0 --> W0 --> B1 --> B2 --> FP
+    FP -- "是：70,179 B，SHA256 4112e7f1…bfa41f" --> IMG
+    IMG --> SEED --> GUEST --> RUN
+```
+
+- **宿主自举不动点**：`wave-stage0` Phase 4（`ad5a072`）把 `wavec.wave` 同步到 `0xE00000` 线性基址，支持 `& | ^ << >>`、`const`、`mem.r8/w8/r32/w32/r64/w64` 与 `io.out/byte`；容量为 256 个函数、81,920 B 源码、2,048 个调用点。`B1` 与 `B2` 逐字节一致：70,179 B，SHA256 `4112e7f14479810920acc75eba45c96d2b8a91c142f14d395d02627699bfa41f`。
+- **自举端边界**：`struct`、作用域 `fate { ... }`、`opgroup` 目前只在 `wave0` 中实现，`wavec.wave` 尚未包含。
+- **Val-OS 端内编译**：`bare/mkimg.wave` 把 `out/wavec_bare.wave` 作为 `/wavec.wave` 放入卷。`val/proc_core.wave` 在执行名为 `wave0` 的程序时，把加载目标改为 `pr_read(state, 81)` 并把名字改写为 `wavec`，因此 shell 的 `compile src dst`（经 `vps_compile` → `syscall.exec4("wave0", src, "-o", dst)`）在裸机上实际由 `/wavec.wave` 完成；若第三参数为 `-o`，输出路径取第四参数。
+- **`[31] fate_wavec_selfhost`**：在 VFS 写入 79 B 的 Wave v2 源码 `/tmp/sh_src.wave`，以 `syscall.exec4("/wavec.wave", src, out, "")` 编译到 `/tmp/sh_out.wave`，检查输出以 `WAVE` + 版本 4 开头，再用 `wave` 运行，输出 `8 14 6 8 8`，最后删除临时文件。记录结果：`[31] fate_wavec_selfhost src= 79 wr= 0 cc= 0 out= 511 magic= 1 run= 0 mkdir= 0 inv= 0 ro= 1 used= 0 clean= 1 PASS`。
+
+---
+
+## 7. 与既有文档的关系
+
+| 既有文档 | 关系 |
+|---|---|
+| `docs/FATE_ARCHITECTURE.md` | P0–P5 + Phase A–C 的设计与里程碑记录；其 `[0x2F00000, 0x3000000)` 表未包含之后追加的 `0x2F03300` 遥测、`0x2F03800` 域表、`0x2F03C00` SMP 块与 `0x2F54800` 注册表，本文 §5.5 补齐 |
+| `docs/VALOS_ARCHITECTURE_SPEC.md` | 规范性公理与契约；其 §13 的“未提交扩展”所列模块现已入库 |
+| `docs/VALOS_ARCHITECTURE_EXPLAINER.md` | 面向评审的解读 |
+| `docs/ROUTE.md`、`docs/FEATURES.md` | 默认验证路线与功能清单 |
+| `docs/PURE_WAVE.md` | 原生 Wave 运行时与 C → Wave 模块映射 |
