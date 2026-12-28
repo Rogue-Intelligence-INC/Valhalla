@@ -2074,8 +2074,8 @@ fn bench_28_opgraph_dispatch fail {
     opg_exec_cpu(tile28)
     th28 = opg_result_hash()
     # Backend 2: SMP work-stealing with a tile size that yields enough tiles.
-    stile28 = tile28
-    when (opg_n() + stile28 - 1) / stile28 < 4 { stile28 = 32 }
+    # 16 tiles of 16 elements: enough tiles for all idle APs to share.
+    stile28 = 16
     smpok28 = opg_smp_dispatch(stile28)
     sh28 = opg_smp_hash
     # Backend 3: local VirtIO-GPU / gpu_native tier.
@@ -2104,10 +2104,17 @@ fn bench_28_opgraph_dispatch fail {
     when opg_equiv != 1 { inv28 = 1 }
     when gen28 < 3 || tile28 < 32 { inv28 = 1 }
     when opg_pb_retired < 3 { inv28 = 1 }
-    when smpok28 != 1 || opg_smp_lost != 0 || opg_smp_dup != 0 || opg_smp_cores < 1 { inv28 = 1 }
+    when smpok28 != 1 || opg_smp_lost != 0 || opg_smp_dup != 0 || opg_smp_cores < 2 { inv28 = 1 }
     when cu28 != 1 || vn28 != 1 || loc28 != 1 { inv28 = 1 }
     when rel28 != 1 || opg_scratch_clean != 1 { inv28 = 1 }
+    smpmagic28 = peek32(0x2F03C00 - abi_data())
+    smpdone28 = sw_r(16)
+    smpap28 = sw_r(32)
+    smpst28 = sw_r(28)
+    netq28 = peek32(0x2F03C00 + 900 - abi_data())
     opg_publish(inv28)
+    smpint28 = 0
+    when smpmagic28 == 1465082681 && peek32(0x2F03C00 - abi_data()) == smpmagic28 && sw_r(16) == smpdone28 && sw_r(32) == smpap28 && sw_r(28) == smpst28 && peek32(0x2F03C00 + 900 - abi_data()) == netq28 && sw_r(4) == 0 { smpint28 = 1 }
     ro28 = 1
     us28 = bench_used()
     cl28 = app_bg_clean()
@@ -2132,6 +2139,7 @@ fn bench_28_opgraph_dispatch fail {
     bench_lv(" ap_exec=", opg_smp_ap)
     bench_lv(" steals=", opg_smp_steals)
     bench_lv(" cores=", opg_smp_cores)
+    bench_lv(" smp_intact=", smpint28)
     bench_lv(" lost=", opg_smp_lost)
     bench_lv(" dup=", opg_smp_dup)
     bench_lv(" smp_hash=", sh28)
@@ -2158,7 +2166,7 @@ fn bench_28_opgraph_dispatch fail {
     bench_ruc(ro28, us28, cl28)
     ok28 = 1
     when inv28 != 0 || ro28 != 1 || us28 != 0 || cl28 != 1 { ok28 = 0 }
-    when fb_r32(0x2F03800 + 1012) != 1 || fb_r32(0x2F03800 + 1020) < 1 || fb_r32(0x2F03800 + 1036) != 1 || fb_r32(0x2F03800 + 1044) != 0 { ok28 = 0 }
+    when fb_r32(opg_fb_base()) != 1 || fb_r32(opg_fb_base() + 8) < 1 || fb_r32(opg_fb_base() + 24) != 1 || fb_r32(opg_fb_base() + 32) != 0 || smpint28 != 1 { ok28 = 0 }
     -> bench_pf(ok28, 28, fail)
 }
 

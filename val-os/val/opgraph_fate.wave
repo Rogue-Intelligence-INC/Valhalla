@@ -14,13 +14,13 @@
 #      VirtIO-GPU / gpu_native tier, 4 live host RTX 4090 CUDA (wave_gpud 5577),
 #      5 inf-vein bridge slot (Stage 8B) with unload / recovery.
 #
-# FateBus 0x2F03800+1012..+1044 (Stage 9C ends at +1008; +1024.. is the tail of the
-# FateGlobal page that also holds the Stage 9C SMP block at 0x2F03C00 = +1024, so
-# the SMP block is reset before publishing and the net DMA publish slots
-# 0x2F03C00+900..+916 are preserved):
-#   +1012 opg_ready  +1016 opg_nodes_total  +1020 opg_fused_merges  +1024 opg_tile_sz
-#   +1028 opg_active_backend  +1032 opg_backends_ok  +1036 opg_equiv_ok
-#   +1040 opg_gen  +1044 opg_inv
+# FateBus extension 0x2F03300+0..+32: free 256 B window 0x2F03300..0x2F033FF of the
+# FateGlobal page, after the 64 Fate-1 O-Ring cursors (0x2F03100..0x2F032FF) and before
+# Task WAL (0x2F03400). Stage 9C SMP / nsvc live DMA block 0x2F03C00..0x2F03FFF is never
+# written by Stage 10 telemetry (0x2F03800+1024 == 0x2F03C00 would overlap it):
+#   +0 opg_ready  +4 opg_nodes_total  +8 opg_fused_merges  +12 opg_tile_sz
+#   +16 opg_active_backend  +20 opg_backends_ok  +24 opg_equiv_ok
+#   +28 opg_gen  +32 opg_inv
 
 use val/space
 use val/fate_domain
@@ -30,6 +30,7 @@ use val/gpu_rtx
 use val/gpu_hw
 use val/llm_iface
 
+fn opg_fb_base -> 0x2F03300
 fn opg_max_nodes -> 32
 fn opg_max_tensors -> 8
 fn opg_n -> 256
@@ -619,6 +620,9 @@ fn opg_smp_dispatch tile {
         i = i + 1
     }
     sw_fate_tune(3)
+    # grain 1: each steal takes one tile so idle APs keep stealing in turn.
+    sw_grain = 1
+    sw_w(20, 1)
     opg_wr(0, 1)
     opg_wr(4, opg_p0)
     opg_wr(8, opg_p1)
@@ -897,15 +901,15 @@ fn opg_choose_backend {
 }
 
 fn opg_publish inv {
-    fd_w32(0x2F03800 + 1012, 1)
-    fd_w32(0x2F03800 + 1016, opg_nodes_before)
-    fd_w32(0x2F03800 + 1020, opg_merges)
-    fd_w32(0x2F03800 + 1024, opg_tile)
-    fd_w32(0x2F03800 + 1028, opg_active_backend)
-    fd_w32(0x2F03800 + 1032, opg_backends_ok)
-    fd_w32(0x2F03800 + 1036, opg_equiv)
-    fd_w32(0x2F03800 + 1040, opg_pb_gen)
-    fd_w32(0x2F03800 + 1044, inv)
+    fd_w32(opg_fb_base(), 1)
+    fd_w32(opg_fb_base() + 4, opg_nodes_before)
+    fd_w32(opg_fb_base() + 8, opg_merges)
+    fd_w32(opg_fb_base() + 12, opg_tile)
+    fd_w32(opg_fb_base() + 16, opg_active_backend)
+    fd_w32(opg_fb_base() + 20, opg_backends_ok)
+    fd_w32(opg_fb_base() + 24, opg_equiv)
+    fd_w32(opg_fb_base() + 28, opg_pb_gen)
+    fd_w32(opg_fb_base() + 32, inv)
     -> 1
 }
 fn opg_nodes_before_get -> opg_nodes_before

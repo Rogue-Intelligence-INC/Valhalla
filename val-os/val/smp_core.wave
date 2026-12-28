@@ -883,5 +883,13 @@ fn ws_op_tile id {
         acc = (acc * 33 + x) % 2147483647
         i = i + 1
     }
+    # Per-tile scheduling weight (does not change the tile result).
+    w = (id * 2654435761 + 12345) % 1000000007
+    k = 0
+    loop {
+        when k >= 3000 { break }
+        w = (w * 31 + id + k) % 1000000007
+        k = k + 1
+    }
     -> acc
 }
