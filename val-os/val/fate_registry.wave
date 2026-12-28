@@ -815,17 +815,7 @@ fn fr_set_caps mod_id topic_id perm_level verbs_ptr {
     -> 1
 }
 
-fn fr_topic_of mod_id {
-    idx = fr_find(mod_id)
-    ? idx < 0 -> 0
-    -> fb_r32(fr_desc(idx) + 92)
-}
 
-fn fr_perm_of mod_id {
-    idx = fr_find(mod_id)
-    ? idx < 0 -> 0
-    -> fb_r32(fr_desc(idx) + 96)
-}
 
 fn fr_domain_of mod_id {
     idx = fr_find(mod_id)
@@ -985,10 +975,6 @@ fn fr_emit_discovery_buf kind detail_ptr {
 
 fn fr_emit_discovery kind detail_ptr -> fr_emit_discovery_buf(kind, detail_ptr)
 
-fn fr_evt_count {
-    fr_evt_ensure()
-    -> fb_r32(fr_evt_base() + 8)
-}
 
 fn fr_events_print {
     fr_evt_ensure()

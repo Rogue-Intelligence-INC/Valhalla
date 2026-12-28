@@ -47,12 +47,6 @@ fn clip_get dst max {
     -> n
 }
 
-fn clip_status {
-    clip_register()
-    out "Clipboard len="
-    out clip_len
-    out "\n"
-}
 
 # The login boundary clears session text; max payload stays bounded.
 fn clip_module op arg1 arg2 dst cap {

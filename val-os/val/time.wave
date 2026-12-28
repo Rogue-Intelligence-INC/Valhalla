@@ -42,11 +42,6 @@ fn time_now_utc {
     -> time_utc_epoch + (time_seconds() - time_sync_epoch)
 }
 
-fn time_now_local {
-    t = time_now_utc()
-    when t == 0 { -> 0 }
-    -> t + time_tz_min * 60
-}
 
 fn time_set_tz minutes {
     ? time_register() < 0 || rights_can(9) == 0 -> 0 - 1

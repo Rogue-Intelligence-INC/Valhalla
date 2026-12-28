@@ -163,23 +163,7 @@ fn font_load_vfs path {
     -> loaded
 }
 
-fn font_set_mode m {
-    font_init()
-    font_mode = m
-    -> m
-}
 
-fn font_status {
-    font_init()
-    out "Font mode="
-    out font_mode
-    out " ascii=1 cjk="
-    out font_cjk_cnt
-    out " ext="
-    out font_ext_cnt
-    out "
-"
-}
 
 fn font_cjk_find cp {
     font_init()

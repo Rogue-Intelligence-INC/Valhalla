@@ -32,7 +32,6 @@ fn http_mod_init {
 }
 
 fn http_status -> http_last_status
-fn http_resp_len -> http_last_resp_len
 fn http_body_ptr resp_buf -> resp_buf + http_last_body_off
 
 fn http_str_to_buf s dst cap {

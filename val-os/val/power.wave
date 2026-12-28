@@ -18,16 +18,6 @@ fn power_register {
     -> 1
 }
 
-fn power_status {
-    power_register()
-    out "Power state="
-    out power_state
-    out " last="
-    out power_last_action
-    out " acpi="
-    out hw_bare()
-    out "\n"
-}
 
 fn power_halt {
     ? power_register() < 0 || rights_can(5) == 0 -> 0 - 1
@@ -45,19 +35,8 @@ fn power_reboot {
     -> rc
 }
 
-fn power_acpi_shutdown {
-    # No certified ACPI S5 backend yet.
-    -> 0 - 2
-}
 
-fn power_sleep {
-    # Sleep/wake require a real PM transition and resume path.
-    -> 0 - 2
-}
 
-fn power_wake {
-    -> 0 - 2
-}
 
 # Uniform service entry. op=0 is read-only; unsafe operations remain absent.
 fn power_module op arg1 arg2 dst cap {

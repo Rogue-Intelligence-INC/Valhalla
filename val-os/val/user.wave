@@ -58,15 +58,6 @@ fn vuser_read dst {
     -> n
 }
 
-fn vuser_len a {
-    i = 0
-    loop {
-        ? peek(a + i) == 0 -> i
-        i = i + 1
-        ? i > 90 -> i
-    }
-    -> i
-}
 
 fn vuser_eq a b {
     i = 0

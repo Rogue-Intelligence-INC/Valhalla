@@ -915,13 +915,6 @@ fn vol_get path dst cap {
     -> n
 }
 
-fn vol_size path {
-    vol_boot()
-    i = vol_find(path)
-    ? i < 0 -> 0 - 1
-    vol_load_ct(i)
-    -> vol_u32(28)
-}
 
 fn vol_organize {
     vol_boot()

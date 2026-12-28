@@ -114,7 +114,6 @@ fn ime_register {
     -> 1
 }
 
-fn ime_init -> ime_register()
 
 fn ime_ulex_clear {
     ime_ulex_cnt = 0
@@ -278,11 +277,6 @@ fn ime_set_mode m {
     -> m
 }
 
-fn ime_toggle_mode {
-    ime_register()
-    when ime_mode == 0 { -> ime_set_mode(1) }
-    -> ime_set_mode(0)
-}
 
 fn ime_mode_get { -> ime_mode }
 
@@ -434,7 +428,6 @@ fn ime_putc c {
     -> ime_len
 }
 
-fn ime_put c -> ime_putc(c)
 
 fn ime_feed_key key {
     ime_register()

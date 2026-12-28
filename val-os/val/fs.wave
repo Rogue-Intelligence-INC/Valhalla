@@ -34,16 +34,6 @@ fn vfs_num n {
     putchar(48 + n - (n / 10) * 10)
 }
 
-fn vfs_putn addr {
-    i = 0
-    loop {
-        c = peek(addr + i)
-        ? c == 0 -> i
-        putchar(c)
-        i = i + 1
-    }
-    -> i
-}
 
 fn vfs_join dir name dst {
     i = 0
@@ -76,14 +66,6 @@ fn vfs_join dir name dst {
     -> i
 }
 
-fn vfs_skip_dot name {
-    ? peek(name) != 46 -> 0
-    ? peek(name + 1) == 0 -> 1
-    when peek(name + 1) == 46 {
-        ? peek(name + 2) == 0 -> 1
-    }
-    -> 0
-}
 
 fn vfs_open path flags {
     ? vfs_bare() -> syscall.open(path, flags, 420)

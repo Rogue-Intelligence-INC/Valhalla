@@ -6,7 +6,6 @@ use val/dev
 buf dsk_sec 512
 buf dsk_st 128
 
-fn dsk_ahci { -> peek32(dsk_st) }
 fn dsk_set_ahci v { poke32(dsk_st, v) }
 fn dsk_abar { -> peek64(dsk_st + 8) }
 fn dsk_set_abar v { poke64(dsk_st + 8, v) }
@@ -54,9 +53,7 @@ dsk_set_iocq_phase(1)
 dsk_set_cid(1)
 dsk_set_scan(0)
 
-fn dsk_ports { -> peek32(dsk_st + 80) }
 fn dsk_set_ports v { poke32(dsk_st + 80, v) }
-fn dsk_nvmes { -> peek32(dsk_st + 84) }
 fn dsk_set_nvmes v { poke32(dsk_st + 84, v) }
 fn dsk_aux_kind { -> peek32(dsk_st + 88) }
 fn dsk_set_aux_kind v { poke32(dsk_st + 88, v) }

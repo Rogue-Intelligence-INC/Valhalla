@@ -18,7 +18,6 @@ fn update_init {
     -> 1
 }
 
-fn update_register -> update_init()
 
 fn update_reset {
     update_state = 0
@@ -70,17 +69,6 @@ fn update_rollback {
     -> update_version
 }
 
-fn update_status {
-    update_init()
-    out "Update state="
-    out update_state
-    out " slot="
-    out update_slot
-    out " ver="
-    out update_version
-    out "
-"
-}
 
 fn update_module op arg1 arg2 dst cap {
     ? update_init() < 0 -> 0 - 1

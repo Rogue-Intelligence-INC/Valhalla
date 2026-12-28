@@ -113,11 +113,6 @@ fn alg_score gid {
     -> peek32(alg_desc(gid) + 44)
 }
 
-fn alg_residual gid {
-    alg_init()
-    ? gid < 0 || gid >= 8 -> 0
-    -> peek32(alg_desc(gid) + 32)
-}
 
 fn alg_inv_depth gid {
     alg_init()

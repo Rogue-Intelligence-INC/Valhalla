@@ -40,7 +40,6 @@ llm_vein_calls = 0
 llm_vein_ok = 0
 llm_last_rc = 0
 
-fn llm_provider_is_vein -> llm_provider
 
 fn llm_set_defaults {
     lc_put_str(llm_host, 0, 64, "10.0.2.2")
@@ -365,19 +364,6 @@ fn llm_inf_vein_call payload out_buf cap {
     -> p2
 }
 
-fn inf_vein_status {
-    llm_init()
-    out "inf-vein calls="
-    out llm_vein_calls
-    out " ok="
-    out llm_vein_ok
-    out " state="
-    fr_print_state(fr_state_of(8))
-    out " topic=sys.infvein path="
-    lc_out_buf(llm_vein_path)
-    out "\n"
-    -> 0
-}
 
 fn llm_status_print {
     llm_init()

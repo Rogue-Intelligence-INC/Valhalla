@@ -1,0 +1,162 @@
+# val/gpu_rtx.wave - lean host RTX 4090 offload bridge via wave_gpud.exe (TCP 10.0.2.2:5577).
+# FateBus 0x2F03800+728..752 (Stage 6B owns +696..724): +728 rtx_present, +732 rtx_ok,
+# +736 rtx_cmds, +740 rtx_resp_hash, +744 rtx_tier (0=CPU 1=tile-equiv 2=VirtIO-GPU 3=Host RTX 4090),
+# +748 rtx_lat_ema, +752 rtx_gen.
+# Transport reuses the nsvc TCP mailbox syscalls (56 connect, 57 send, 58 recv, 59 close, 63 fetch).
+# One persistent connection is kept open and reused for every job (wave_gpud serves many jobs per connection).
+# Job: WAVEGPUJ op=2 (ADD i64) n=16; reply: WAVEGPUR(48) + 16 x i64 computed on the host CUDA GPU.
+use val/fate_domain
+use val/gpu_hw
+use val/gpu_equiv
+
+buf rtx_rx 256
+buf rtx_magic 8
+rtx_present = 0
+rtx_ok = 0
+rtx_cmds = 0
+rtx_hash = 0
+rtx_tier = 0
+rtx_ema = 0
+rtx_gen = 0
+rtx_slot = 0 - 1
+
+fn rtx_publish {
+    fd_init()
+    fd_w32(49298136, rtx_present)
+    fd_w32(49298140, rtx_ok)
+    fd_w32(49298144, rtx_cmds)
+    fd_w32(49298148, rtx_hash)
+    fd_w32(49298152, rtx_tier)
+    fd_w32(49298156, rtx_ema)
+    fd_w32(49298160, rtx_gen)
+    -> 1
+}
+fn rtx_recv slot need {
+    got = 0
+    tries = 0
+    loop {
+        when got >= need || tries >= 8 { break }
+        rc = syscall.hw(58, slot, 3000)
+        when rc <= 0 { tries = 8 } otherwise {
+            syscall.hw(63, slot, 0)
+            i = 0
+            loop {
+                when i >= rc || got >= 256 { break }
+                poke(rtx_rx + got, peek(262144 + i))
+                got = got + 1
+                i = i + 1
+            }
+        }
+        tries = tries + 1
+    }
+    -> got
+}
+fn rtx_drop slot {
+    when slot >= 0 { syscall.hw(59, slot, 0) }
+    rtx_slot = 0 - 1
+    -> 0
+}
+# One real ADD job on the host GPU over the persistent connection.
+# Returns 1 only when the CUDA worker reports ok+used.
+fn gpu_rtx_job {
+    slot = rtx_slot
+    when slot < 0 { slot = syscall.hw(56, 167772674, 5577) }
+    ? slot < 0 -> 0 - 1
+    rtx_present = 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        poke(262144 + i, peek(rtx_magic + i))
+        i = i + 1
+    }
+    poke32(262152, 2)
+    poke32(262156, 16)
+    poke32(262160, 256)
+    poke32(262164, 0)
+    poke64(262168, 0)
+    poke64(262176, 0)
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(262184 + i * 8, i * 3 + 1)
+        poke64(262312 + i * 8, i * 5 + 2)
+        i = i + 1
+    }
+    t0 = bridge.ticks()
+    got = 0
+    when syscall.hw(57, slot, 296) == 296 { got = rtx_recv(slot, 176) }
+    lat = bridge.ticks() - t0
+    when lat < 0 { lat = 0 }
+    when rtx_ema == 0 { rtx_ema = lat } otherwise { rtx_ema = (rtx_ema * 3 + lat) / 4 }
+    when got < 176 {
+        rtx_drop(slot)
+        -> 0
+    }
+    rtx_slot = slot
+    rtx_cmds = rtx_cmds + 1
+    ? peek64(rtx_rx) != 0x5255504745564157 || peek32(rtx_rx + 8) != 1 || peek32(rtx_rx + 12) != 1 -> 0
+    h = 5381
+    i = 0
+    loop {
+        when i >= 16 { break }
+        h = (h * 33 + peek64(rtx_rx + 48 + i * 8) % 2147483647) % 2147483647
+        i = i + 1
+    }
+    rtx_hash = h
+    -> 1
+}
+# Passive probe + offload. A stale persistent connection is dropped and retried once.
+fn gpu_rtx_offload {
+    rtx_ok = 0
+    ? syscall.hw(50, 0, 0) < 0 -> 0
+    rc = gpu_rtx_job()
+    when rc < 0 && rtx_slot < 0 {
+        rtx_present = 0
+    }
+    when rc == 0 && rtx_slot < 0 { rc = gpu_rtx_job() }
+    when rc == 1 { rtx_ok = 1 }
+    gpu_rtx_route_step()
+    -> rtx_ok
+}
+fn gpu_rtx_init {
+    poke64(rtx_magic, 0x4A55504745564157)
+    rtx_present = 0
+    rtx_ok = 0
+    rtx_cmds = 0
+    rtx_hash = 0
+    rtx_tier = 0
+    rtx_slot = 0 - 1
+    gpu_rtx_offload()
+    -> rtx_present
+}
+# Passive Fate routing: promote to host RTX 4090 when live and responsive, else VirtIO-GPU / tile / CPU.
+fn gpu_rtx_route_step {
+    old = rtx_tier
+    rtx_tier = 0
+    when gpu_is_present() == 1 { rtx_tier = 1 }
+    when gpu_hw_tier() == 2 { rtx_tier = 2 }
+    when rtx_present == 1 && rtx_ok == 1 { rtx_tier = 3 }
+    when rtx_tier != old { rtx_gen = rtx_gen + 1 }
+    rtx_publish()
+    -> rtx_tier
+}
+# Copy the 16 x i64 RTX results (linear dst) for the userland Space module.
+fn gpu_rtx_export dst {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        v = 0
+        when rtx_ok == 1 { v = peek64(rtx_rx + 48 + i * 8) }
+        poke64(dst + i * 8, v)
+        i = i + 1
+    }
+    -> rtx_ok
+}
+fn gpu_rtx_present -> rtx_present
+fn gpu_rtx_ok -> rtx_ok
+fn gpu_rtx_cmds -> rtx_cmds
+fn gpu_rtx_hash -> rtx_hash
+fn gpu_rtx_tier -> rtx_tier
+fn gpu_rtx_ema -> rtx_ema
+fn gpu_rtx_gen -> rtx_gen
+

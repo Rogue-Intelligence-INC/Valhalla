@@ -119,7 +119,6 @@ fn audio_submit_space sh bytes {
     -> aud_present * 1000 + aud_dma_ok * 100 + aud_frames % 100
 }
 
-fn audio_status -> aud_present * 1000 + aud_dma_ok * 100 + aud_frames % 100
 fn aud_is_present -> aud_present
 fn aud_last_dma_ok -> aud_dma_ok
 fn aud_last_frames -> aud_frames

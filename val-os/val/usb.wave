@@ -39,7 +39,6 @@ fn usb_ndev { -> peek32(usb_st + 60) }
 fn usb_set_ndev v { poke32(usb_st + 60, v) }
 fn usb_kbd_slot { -> peek32(usb_st + 64) }
 fn usb_set_kbd_slot v { poke32(usb_st + 64, v) }
-fn usb_kbd_dci { -> peek32(usb_st + 68) }
 fn usb_set_kbd_dci v { poke32(usb_st + 68, v) }
 fn usb_mouse_slot { -> peek32(usb_st + 72) }
 fn usb_set_mouse_slot v { poke32(usb_st + 72, v) }
@@ -644,9 +643,6 @@ fn val_usb_slot(i) ? i < 0 -> 0
 fn val_usb_slot(i) ? i >= usb_ndev() -> 0
 fn val_usb_slot(i) -> usb_slot[i]
 
-fn val_usb_bt_slot {
-    -> usb_bt_slot()
-}
 
 fn usb_bt_cmd b0 b1 b2 {
     slot = usb_bt_slot()

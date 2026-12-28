@@ -72,19 +72,6 @@ fn fat_probe_bpb b n {
     -> ftype
 }
 
-fn fat_status {
-    fat_init()
-    out "FAT type="
-    out fat_type
-    out " bps="
-    out fat_bps
-    out " spc="
-    out fat_spc
-    out " data_lba="
-    out fat_data_lba
-    out "
-"
-}
 
 fn fat_module op arg1 arg2 dst cap {
     ? fat_init() < 0 -> 0 - 1

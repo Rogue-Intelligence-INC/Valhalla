@@ -3,11 +3,11 @@ use layout
 # opening the output so a missing file cannot truncate a working image.
 buf sector 512
 buf directory 512
-buf nodes 16896
+buf nodes 17920
 buf contents 65536
 buf zeros 65536
-buf sizes 512
-buf paths 512
+buf sizes 1024
+buf paths 1024
 buf in_boot 256
 buf in_stage 256
 buf in_kernel 256
@@ -105,7 +105,7 @@ fn literal_copy dst text start {
     }
 }
 fn remember path n allocated {
-    when file_count >= 64 { stop(19) }
+    when file_count >= 80 { stop(19) }
     poke32(sizes + file_count * 8, n)
     poke32(sizes + file_count * 8 + 4, allocated)
     poke64(paths + file_count * 8, path)
@@ -121,7 +121,7 @@ fn service path {
     remember(path, n, blocks(n))
 }
 fn node path kind mode {
-    when node_count >= 64 || len(path) >= 128 { stop(20) }
+    when node_count >= 68 || len(path) >= 128 { stop(20) }
     ptr = nodes + 512 + node_count * 256
     node_count = node_count + 1
     poke32(ptr, 1)
@@ -202,12 +202,12 @@ service("out/nsvc.wave")
 service("out/psvc.wave")
 services = file_count
 poke32(directory + 8, services)
-heap_lba = data_start + 33
+heap_lba = data_start + 35
 literal_copy(nodes, "VALVOL02", 0)
 poke32(nodes + 8, 2)
-poke32(nodes + 12, 64)
+poke32(nodes + 12, 68)
 poke32(nodes + 16, 256)
-poke32(nodes + 416, 64)
+poke32(nodes + 416, 68)
 node("/", 2, 493)
 node("/out", 2, 493)
 node("/gates", 2, 493)
@@ -252,6 +252,8 @@ seed("out/llm_bridge_run.wave", "/apps/llm_bridge.wave", 420)
 seed("apps/llm_bridge.mf", "/apps/llm_bridge.mf", 420)
 seed("out/gpu_hw_run.wave", "/apps/gpu_hw.wave", 420)
 seed("apps/gpu_hw.mf", "/apps/gpu_hw.mf", 420)
+seed("out/gpu_4090_run.wave", "/apps/gpu_4090.wave", 420)
+seed("apps/gpu_4090.mf", "/apps/gpu_4090.mf", 420)
 seed("out/touch.wave", "/tools/touch.wave", 493)
 seed("out/head.wave", "/tools/head.wave", 493)
 seed("out/tail.wave", "/tools/tail.wave", 493)
@@ -297,7 +299,7 @@ copy_input(in_kernel, 0, kernel_n, blocks(kernel_n) * 512)
 copy_input(in_wave, 16, payload_n, (pack_lba - wave_lba) * 512)
 write_all(directory, 512)
 write_files(0, services)
-write_all(nodes, 16896)
+write_all(nodes, 17920)
 write_files(services, file_count)
 padding((data_start + volume_sectors - heap_lba) * 512)
 syscall.close(image_fd)

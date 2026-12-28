@@ -17,7 +17,6 @@ fn cred_init {
     -> 1
 }
 
-fn cred_register -> cred_init()
 
 fn cred_clear {
     i = 0
@@ -138,13 +137,6 @@ fn cred_del kptr {
     -> 1
 }
 
-fn cred_status {
-    cred_init()
-    out "Cred active="
-    out cred_count()
-    out "/8
-"
-}
 
 fn cred_module op arg1 arg2 dst cap {
     ? cred_init() < 0 -> 0 - 1

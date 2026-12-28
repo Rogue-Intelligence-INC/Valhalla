@@ -49,10 +49,6 @@ when peek32(net_st + 40) != 1313821745 {
 }
 when peek64(net_st + 48) == 0 { poke64(net_st + 48, 0x1220000) }
 
-fn net_put16 b off v {
-    b[off] = v - (v / 256) * 256
-    b[off + 1] = v / 256
-}
 
 fn net_put16be b off v {
     b[off] = v / 256
@@ -99,16 +95,7 @@ fn net_zero b n {
     }
 }
 
-fn net_copy dst src n {
-    i = 0
-    loop {
-        when i >= n { break }
-        dst[i] = src[i]
-        i = i + 1
-    }
-}
 
-fn net_nics { -> peek32(net_st + 44) }
 fn net_set_nics v { poke32(net_st + 44, v) }
 fn net_qbase { -> peek64(net_st + 48) }
 fn net_set_qbase v { poke64(net_st + 48, v) }

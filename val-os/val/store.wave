@@ -545,23 +545,8 @@ fn store_touch path kind {
     -> peek64(slot + 32)
 }
 
-fn store_pool_of path {
-    i = store_find_path(path)
-    ? i < 0 -> 0 - 1
-    -> peek64(store_slot_addr(i) + 32)
-}
 
-fn store_medium_of path {
-    i = store_find_path(path)
-    ? i < 0 -> 0
-    -> peek64(store_slot_addr(i) + 72)
-}
 
-fn store_importance_of path {
-    i = store_find_path(path)
-    ? i < 0 -> 0
-    -> peek64(store_slot_addr(i) + 64)
-}
 
 fn val_store_status {
     out store_n

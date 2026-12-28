@@ -19,6 +19,7 @@ use val/audio_hal
 use val/gpu_equiv
 use val/llm_iface
 use val/gpu_hw
+use val/gpu_rtx
 
 app_inited = 0
 app_next_id = 1
@@ -2465,6 +2466,44 @@ fn alg_bench {
     when hc19 == 0 || hc19 != hh19 || f19 != 15 || f19b != 15 || olo19 <= 0 || olo19 >= ohi19 { ok19 = 0 }
     when q19_0 != 3 || q19_1 != 2 || q19_2 != 3 || ro19 != 1 || us19 != 0 || cl19 != 1 { ok19 = 0 }
     fail = bench_pf(ok19, 19, fail)
+
+    sh20 = surf_create_dynamic(64, 48, 2, 0, 0)
+    gpu_rtx_offload()
+    tier20 = gpu_rtx_tier()
+    gpu_rtx_export(surf_px_addr(sh20, 8192))
+    img_go(sh20, "/apps/gpu_4090.mf", 8)
+    f20 = app_last_mfmt
+    ohi20 = app_last_mops
+    ro20 = app_last_ro
+    hr20 = peek32(surf_px_addr(sh20, 4096))
+    hc20 = peek32(surf_px_addr(sh20, 4100))
+    q20_0 = fg_mod_hint_quality(1000)
+    q20_1 = fg_mod_bidir_feedback(1000, ohi20, 22000, 16)
+    gpu_rtx_export(surf_px_addr(sh20, 8192))
+    img_go(sh20, "/apps/gpu_4090.mf", 8)
+    olo20 = app_last_mops
+    f20b = app_last_mfmt
+    q20_2 = fg_mod_bidir_feedback(1000, olo20, 6000, 16)
+    ro20 = ro20 * app_last_ro
+    surf_free(sh20)
+    us20 = bench_used()
+    cl20 = app_bg_clean()
+    bench_lv("  [20] fate_rtx_offload rtx=", gpu_rtx_present())
+    bench_lv(" ok=", gpu_rtx_ok())
+    bench_lv(" cmds=", gpu_rtx_cmds())
+    bench_op(" h=", hc20, hr20)
+    bench_lv(" tier=", tier20)
+    bench_lv(" gen=", gpu_rtx_gen())
+    bench_lv(" lat=", gpu_rtx_ema())
+    bench_op(" fmt=", f20, f20b)
+    bench_q(q20_0, q20_1, q20_2)
+    bench_ops(ohi20, olo20)
+    bench_ruc(ro20, us20, cl20)
+    ok20 = 1
+    when gpu_rtx_present() != 1 || gpu_rtx_ok() != 1 || gpu_rtx_cmds() < 1 || tier20 != 3 || gpu_rtx_gen() < 1 { ok20 = 0 }
+    when hc20 == 0 || hc20 != hr20 || hr20 != gpu_rtx_hash() || f20 != 16 || f20b != 16 || olo20 <= 0 || olo20 >= ohi20 { ok20 = 0 }
+    when q20_0 != 3 || q20_1 != 2 || q20_2 != 3 || ro20 != 1 || us20 != 0 || cl20 != 1 { ok20 = 0 }
+    fail = bench_pf(ok20, 20, fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

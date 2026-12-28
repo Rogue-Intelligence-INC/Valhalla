@@ -83,13 +83,6 @@ fn remote_close slot {
     -> 1
 }
 
-fn remote_status {
-    remote_init()
-    out "Remote sessions="
-    out remote_active_count()
-    out "/4
-"
-}
 
 fn remote_module op arg1 arg2 dst cap {
     ? remote_init() < 0 -> 0 - 1

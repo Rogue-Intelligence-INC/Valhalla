@@ -37,11 +37,6 @@ fn comp_init {
     -> 1
 }
 
-fn comp_set_backdrop color {
-    comp_backdrop_color = 255 * 16777216 + (color % 16777216)
-    comp_force_full = 1
-    -> 1
-}
 
 fn comp_add_win sid role z title {
     comp_init()
@@ -104,11 +99,6 @@ fn comp_set_fx_cap wid cap {
     -> 1
 }
 
-fn comp_win_fx_cap wid {
-    comp_init()
-    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0 - 1
-    -> peek32(comp_desc(wid) + 96)
-}
 
 fn comp_set_ipc_topic wid topic_id {
     comp_init()

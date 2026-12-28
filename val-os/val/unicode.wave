@@ -57,9 +57,6 @@ fn utf8_encode cp dst {
     -> 4
 }
 
-fn utf8_next addr {
-    -> addr + utf8_len(peek(addr))
-}
 
 fn utf8_cp_count addr limit {
     i = 0

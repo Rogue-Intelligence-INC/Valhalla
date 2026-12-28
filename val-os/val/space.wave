@@ -741,9 +741,3 @@ fn sp_ensure_resident sid {
     -> 0
 }
 
-fn sp_touch sid {
-    sp_ensure_resident(sid)
-    om = sp_offload_meta(sid)
-    fb_w64(om + 0, fb_r64(sp_base() + 112))
-    -> 1
-}

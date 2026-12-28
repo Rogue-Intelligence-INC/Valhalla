@@ -16,7 +16,6 @@ fn px_a c -> (c / 16777216) % 256
 fn px_r c -> (c / 65536) % 256
 fn px_g c -> (c / 256) % 256
 fn px_b c -> c % 256
-fn px_rgb24 c -> c % 16777216
 
 # Fast integer Porter-Duff src-over blend: (src * a + dst * (255 - a) + 128) / 256
 fn px_blend_over dst src alpha {
@@ -393,7 +392,6 @@ fn surf_w id -> peek32(surf_desc(id) + 16)
 fn surf_h id -> peek32(surf_desc(id) + 20)
 fn surf_x id -> peek32(surf_desc(id) + 8)
 fn surf_y id -> peek32(surf_desc(id) + 12)
-fn surf_has_z id -> peek32(surf_desc(id) + 28)
 
 fn surf_px_addr id byte_off {
     d = surf_desc(id)

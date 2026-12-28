@@ -178,21 +178,9 @@ fn hw_u32le b off {
     -> b[off] + b[off + 1] * 256 + b[off + 2] * 65536 + b[off + 3] * 16777216
 }
 
-fn hw_g32 b off {
-    -> peek32(b + off)
-}
 
-fn hw_s32 b off v {
-    poke32(b + off, v)
-}
 
-fn hw_g64 b off {
-    -> peek64(b + off)
-}
 
-fn hw_s64 b off v {
-    poke64(b + off, v)
-}
 
 # Architecture-managed DMA pool (0x1436000..0x143FFFF). Drivers ask for pages;
 # the pool owns the physical range and hands out aligned bases.
@@ -214,8 +202,6 @@ fn dma_alloc_pages n {
 
 # Unified address views. Accessors take a physical base plus byte offset.
 fn dma_lin phys -> phys - abi_data()
-fn dma_r8 phys off -> hw_r8(phys + off)
-fn dma_w8 phys off v { -> hw_w8(phys + off, v) }
 fn dma_r16 phys off -> hw_r8(phys + off) + hw_r8(phys + off + 1) * 256
 fn dma_w16 phys off v {
     hw_w8(phys + off, v % 256)
@@ -225,11 +211,6 @@ fn dma_w16 phys off v {
 fn dma_r32 phys off -> hw_r32(phys + off)
 fn dma_w32 phys off v { -> hw_w32(phys + off, v) }
 fn dma_w64 phys off v { -> hw_w64(phys + off, v) }
-fn dma_lr32 phys off -> peek32(dma_lin(phys) + off)
-fn dma_lw32 phys off v {
-    poke32(dma_lin(phys) + off, v)
-    -> 1
-}
 fn dma_zero phys n { -> hw_zero(phys, n) }
 
 # Generic split virtqueue. One managed queue is enough for the controlq bridge.
@@ -242,7 +223,6 @@ fq_seen = 0
 fn fq_desc_phys -> fq_desc
 fn fq_avail_phys -> fq_avail
 fn fq_used_phys -> fq_used
-fn fq_size -> fq_sz
 
 fn fq_create phys qsz {
     ? phys == 0 || qsz < 2 -> 0

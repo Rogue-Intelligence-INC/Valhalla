@@ -293,11 +293,6 @@ fn lc_allowed_log target action {
     -> 0
 }
 
-fn lc_is target action t a {
-    ? lc_buf_eq_str(target, t) != 1 -> 0
-    ? lc_buf_eq_str(action, a) != 1 -> 0
-    -> 1
-}
 
 fn lc_arg_int arg {
     v = 0
