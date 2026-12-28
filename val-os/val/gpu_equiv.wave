@@ -1,0 +1,107 @@
+# val/gpu_equiv.wave - compact CPU/GPU operator semantic-equivalence layer.
+# Passive PCI display/GPU (class 3) discovery, published into FateBus at 0x2F03800+624..652
+# (audio_hal owns +604..620): +624 present, +628 vendor*65536+dev, +632 backend_mode,
+# +636 route_thresh, +640 equiv_gen, +644 cpu_ema, +648 gpu_ema.
+use val/hw
+use val/math
+use val/dev
+use val/surface
+use val/fate_domain
+use val/fate_bus
+
+gpu_present = 0
+gpu_vdev = 0
+gpu_mode = 0
+gpu_thresh = 512
+gpu_gen = 0
+gpu_cpu_ema = 0
+gpu_gpu_ema = 0
+
+fn gpu_publish {
+    fd_init()
+    fd_w32(49298032, gpu_present)
+    fd_w32(49298036, gpu_vdev)
+    fd_w32(49298040, gpu_mode)
+    fd_w32(49298044, gpu_thresh)
+    fd_w32(49298048, gpu_gen)
+    fd_w32(49298052, gpu_cpu_ema)
+    fd_w32(49298056, gpu_gpu_ema)
+    -> 1
+}
+fn gpu_equiv_init {
+    gpu_present = 0
+    gpu_thresh = 512
+    i = 0
+    loop {
+        when i >= dev_count() || hw_bare() == 0 { break }
+        ids = peek32(dev_rec(i) + 4)
+        when peek32(dev_rec(i) + 8) / 16777216 == 3 && gpu_present == 0 {
+            gpu_present = 1
+            gpu_vdev = (ids % 65536) * 65536 + ids / 65536
+        }
+        i = i + 1
+    }
+    gpu_publish()
+    -> gpu_present
+}
+fn gpu_is_present -> gpu_present
+fn gpu_route_thresh -> gpu_thresh
+fn gpu_equiv_gen -> gpu_gen
+fn gpu_px sh i -> surf_px_addr(sh, ((i / 32) * surf_w(sh) + i % 32) * 4)
+fn gpu_c8 v {
+    when v > 255 { v = 255 }
+    -> v
+}
+# Gain-Bias: (r,g,b) -> (clamp(r+12), clamp(g+8), clamp(b+4)), alpha kept.
+fn gpu_affine_px p {
+    c = peek32(p)
+    poke32(p, (c / 16777216) * 16777216 + gpu_c8((c / 65536) % 256 + 12) * 65536 + gpu_c8((c / 256) % 256 + 8) * 256 + gpu_c8(c % 256 + 4))
+    -> 1
+}
+fn gpu_op_run op sh backend {
+    ? op != 1 || sh < 0 -> 0
+    i = 0
+    loop {
+        when i >= 512 { break }
+        k = i
+        when backend == 1 { k = ((i / 16) / 8) * 128 + ((i % 16) / 4) * 32 + ((i / 16) % 8) * 4 + i % 4 }
+        gpu_affine_px(gpu_px(sh, k))
+        i = i + 1
+    }
+    gpu_mode = backend
+    h = 5381
+    i = 0
+    loop {
+        when i >= 512 { break }
+        h = (h * 33 + peek32(gpu_px(sh, i)) % 16777216) % 2147483647
+        i = i + 1
+    }
+    gpu_publish()
+    -> h
+}
+fn gpu_fate_choose work_px {
+    when gpu_present == 1 && work_px >= gpu_thresh { -> 1 }
+    -> 0
+}
+fn gpu_fate_self_opt {
+    when gpu_cpu_ema > 0 && gpu_gpu_ema > 0 {
+        old = gpu_thresh
+        when gpu_gpu_ema < gpu_cpu_ema { gpu_thresh = gpu_thresh - 64 }
+        when gpu_cpu_ema < gpu_gpu_ema { gpu_thresh = gpu_thresh + 64 }
+        gpu_thresh = m_clamp(gpu_thresh, 128, 4096)
+        when gpu_thresh != old { gpu_gen = gpu_gen + 1 }
+    }
+    gpu_publish()
+    -> gpu_thresh
+}
+fn gpu_fate_feedback backend cost_us {
+    when cost_us < 0 { cost_us = 0 }
+    e = gpu_cpu_ema
+    when backend == 1 { e = gpu_gpu_ema }
+    when e == 0 { e = cost_us } otherwise { e = (e * 3 + cost_us) / 4 }
+    when backend == 1 { gpu_gpu_ema = e } otherwise { gpu_cpu_ema = e }
+    apic = fb_h_core_apic(0)
+    when apic < 0 { apic = 0 }
+    fb_oring_push(apic, 14, backend, cost_us, gpu_thresh)
+    -> gpu_fate_self_opt()
+}

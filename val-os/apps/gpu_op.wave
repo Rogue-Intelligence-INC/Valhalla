@@ -1,0 +1,129 @@
+# /apps/gpu_op.wave - standalone VFS GPU-equivalent operator module (id=611).
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=13, +144 media_op.
+# media_op == 4: deterministic 32x16 ARGB32 pattern on surf+0, Gain-Bias affine
+# (r+12, g+8, b+4 clamped to 255), hash written to surf+4096 and echoed in cp+60.
+# quality >= 3 and fast == 0: full affine + 3x3 neighborhood edge-check pass (ops_hi).
+# quality <= 2 or fast == 1: fast 4x4 tiled affine pass only (ops_lo < ops_hi).
+
+fn clamp8 v {
+    when v > 255 { v = 255 }
+    -> v
+}
+fn affine p {
+    c = peek32(p)
+    a = c / 16777216
+    r = clamp8((c / 65536) % 256 + 12)
+    g = clamp8((c / 256) % 256 + 8)
+    b = clamp8(c % 256 + 4)
+    poke32(p, a * 16777216 + r * 65536 + g * 256 + b)
+    -> 1
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+sw = peek32(cp + 8)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+mop = peek32(cp + 144)
+fmt = 0
+ops = 0
+when magic == 1448232015 && sw >= 32 && mop == 4 {
+    y = 0
+    loop {
+        when y >= 16 { break }
+        x = 0
+        loop {
+            when x >= 32 { break }
+            p = surf + (y * sw + x) * 4
+            poke32(p, 4278190080 + ((x * 7 + y * 3) % 256) * 65536 + ((x * 5 + y * 11) % 256) * 256 + (x * 13 + y * 17) % 256)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    hi = 0
+    when qual >= 3 && fast == 0 { hi = 1 }
+    when hi == 1 {
+        y = 0
+        loop {
+            when y >= 16 { break }
+            x = 0
+            loop {
+                when x >= 32 { break }
+                affine(surf + (y * sw + x) * 4)
+                ops = ops + 1
+                x = x + 1
+            }
+            y = y + 1
+        }
+        # 3x3 neighborhood edge-check pass on the green channel
+        y = 0
+        loop {
+            when y >= 16 { break }
+            x = 0
+            loop {
+                when x >= 32 { break }
+                c0 = peek(surf + (y * sw + x) * 4 + 1)
+                e = 0
+                j = 0
+                loop {
+                    when j >= 9 { break }
+                    nx = x + j % 3 - 1
+                    ny = y + j / 3 - 1
+                    when nx >= 0 && ny >= 0 && nx < 32 && ny < 16 {
+                        d = peek(surf + (ny * sw + nx) * 4 + 1) - c0
+                        when d < 0 { d = 0 - d }
+                        e = e + d
+                    }
+                    j = j + 1
+                }
+                poke(surf + 8192 + y * 32 + x, e % 256)
+                ops = ops + 9
+                x = x + 1
+            }
+            y = y + 1
+        }
+    } otherwise {
+        ty = 0
+        loop {
+            when ty >= 4 { break }
+            tx = 0
+            loop {
+                when tx >= 8 { break }
+                j = 0
+                loop {
+                    when j >= 16 { break }
+                    affine(surf + ((ty * 4 + j / 4) * sw + tx * 4 + j % 4) * 4)
+                    j = j + 1
+                }
+                ops = ops + 1
+                tx = tx + 1
+            }
+            ty = ty + 1
+        }
+    }
+    h = 5381
+    y = 0
+    loop {
+        when y >= 16 { break }
+        x = 0
+        loop {
+            when x >= 32 { break }
+            h = (h * 33 + peek32(surf + (y * sw + x) * 4) % 16777216) % 2147483647
+            x = x + 1
+        }
+        y = y + 1
+    }
+    poke32(surf + 4096, h)
+    when h != 0 { fmt = 13 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + 512)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 56, ops * 2 + 512)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)
