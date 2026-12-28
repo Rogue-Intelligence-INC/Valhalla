@@ -297,6 +297,26 @@ Val-OS v0.1.0-alpha.4 全量验证：`build.ps1` 零报错，产物 `out/val.wav
 
 ---
 
+
+### 6.8 `[36] fate_valpkg_collapse` 与 `[37] fate_chronicle_timetravel`（Val-OS v0.1.0-alpha.5）
+
+1. **`[36] fate_valpkg_collapse`**：将 32-op Wave 语义 IR 软件包写入 `ValFS Q-Unit`，首次按基线画像（`var=1`）坍缩执行耗时 `446` ticks；同画像二次调用直接命中 `ValFS` 与产物缓存（`hit=1`）；当硬件/Fate 画像演进至高阶融合档位（`var=3`）时自动触发重坍缩（`recol=1`）、通过 4 步 `P-DoubleBuf` 与 W^X 封存（`wx=1`），耗时降至 `16` ticks（**降幅 96.4%**），输出哈希与未坍缩语义 IR 逐比特一致（`match=1`），全程保持 `l3_off=1`，卸载零残留（`inv=0 ro=1 used=0 clean=1`）。
+2. **`[37] fate_chronicle_timetravel`**：跨 `ValFS`（CoW 超级块 + `Q-Unit`）、`FateBus`/`fate_bidir` 策略与 `Space` 自适应维度建立 `f0`/`f1` 两个因果检查点（`frames=2`），随后注入存储载荷与超级块篡改 + 退化策略 + `Space` 维度漂移三域复合故障；执行 `chronicle_rollback(f0)` 通过 `Cert-Block` 摘要校验（`cert_ok=1`）一次性原子恢复三域状态（`fs_ok=1 policy_ok=1 space_ok=1 rb=1`），并验证 `chronicle_forward_replay(f1)` 前向重放（`replay=1`）与零残留卸载（`inv=0 ro=1 used=0 clean=1`）。
+
+实测结果（Val-OS v0.1.0-alpha.5 全量 5 组基准复跑）：
+
+```text
+[33] fate_bidir_driver_opt edu=1 fdrv=1 fact=120 st_t=99 ad_t=27 gain%=72 tail=2->2 dsw=3 usw=3 l3_off=1 l3_g=4 l3_v=89 rb=1 inv=0 ro=1 used=0 clean=1 PASS
+[34] fate_compat_module pre_off=1 ld=1 reg=1 dom=1 base_t=256 opt_t=29 gain%=88 hash=2124096319 match=1 sw=2 rej=3 post_off=1 dereg=1 inv=0 ro=1 used=0 clean=1 PASS
+[35] fate_space_valfs d_eff=808->1022->3426 rank=1->3->6->1 up=5 dn=5 span=2 rem_iso=1 rem_ok=1 fat32=1 cow_rb=1 idx=1 fused=1 gpu=1 alpha=38->6 base_t=241 opt_t=71 match=1 inv=0 ro=1 used=0 clean=1 PASS
+[36] fate_valpkg_collapse var=1->3 hit=1 recol=1 wx=1 l3_off=1 base_t=446 opt_t=16 match=1 inv=0 ro=1 used=0 clean=1 PASS
+[37] fate_chronicle_timetravel frames=2 rb=1 replay=1 fs_ok=1 policy_ok=1 space_ok=1 cert_ok=1 inv=0 ro=1 used=0 clean=1 PASS
+```
+
+Val-OS v0.1.0-alpha.5 全量验证：`build.ps1` 零报错，产物 `out/val.wave` 为 3,993,660 B，`out/valkern.bin` 为 588,896 B，`out/valos.img` 为 41,383,424 B。QEMU 配置为 `-accel tcg,thread=multi -m 256M -vga std -smp 4`、AC97、`virtio-gpu-pci`、`qemu-xhci`、`edu`、e1000 用户网络，宿主 `wave_gpud.exe` 在 5577 监听供客户机经 `10.0.2.2:5577` 访问，宿主更新服务在 5580 监听。结果：`RENDBENCH`（`pixels_full=7200`、`hash_ultra=1269139899`）、`APPBENCH PASS`、`IMEBENCH PASS`、`MODBENCH PASS`、`ALGBENCH PASS`，`[1]`–`[37]` 全部 PASS；`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`。
+
+---
+
 ## 7. 结束汇总
 
 `algbench` 在 `[26]` 之后打印代数组状态。保存记录中的内容：

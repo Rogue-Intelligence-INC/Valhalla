@@ -16,8 +16,15 @@ use val/space
 use val/fate_registry
 
 fn fbd_base -> 0x2F5C000
-fn fbd_intent_slot idx -> 0x2F5C100 + idx * 64
-fn fbd_hw_slot idx -> 0x2F5C300 + idx * 64
+fn fbd_max_slots -> 16
+fn fbd_intent_slot idx {
+    ? idx < 8 -> 0x2F5C100 + idx * 64
+    -> 0x2F5C900 + (idx - 8) * 64
+}
+fn fbd_hw_slot idx {
+    ? idx < 8 -> 0x2F5C300 + idx * 64
+    -> 0x2F5CB00 + (idx - 8) * 64
+}
 
 fn fbd_ensure_init {
     fb_ensure_init()
@@ -54,7 +61,7 @@ fn fbd_ensure_init {
 
 fn fbd_publish_intent slot mod_id intent_kind burst_size frame_pressure serial_demand weight {
     fbd_ensure_init()
-    ? slot < 0 || slot >= 8 -> 0
+    ? slot < 0 || slot >= fbd_max_slots() -> 0
     bb = fbd_base()
     s = fbd_intent_slot(slot)
     fb_w32(s + 0, 1)
@@ -73,7 +80,7 @@ fn fbd_publish_intent slot mod_id intent_kind burst_size frame_pressure serial_d
 
 fn fbd_clear_intent slot {
     fbd_ensure_init()
-    ? slot < 0 || slot >= 8 -> 0
+    ? slot < 0 || slot >= fbd_max_slots() -> 0
     s = fbd_intent_slot(slot)
     fb_w32(s + 0, 0)
     fb_w32(s + 8, 0)
@@ -85,7 +92,7 @@ fn fbd_clear_intent slot {
 
 fn fbd_report_hw slot dev_id avg_ticks tail_ticks queue_wm err_rate throughput_ops {
     fbd_ensure_init()
-    ? slot < 0 || slot >= 8 -> 0
+    ? slot < 0 || slot >= fbd_max_slots() -> 0
     bb = fbd_base()
     s = fbd_hw_slot(slot)
     fb_w32(s + 0, 1)
@@ -101,7 +108,7 @@ fn fbd_report_hw slot dev_id avg_ticks tail_ticks queue_wm err_rate throughput_o
 
 fn fbd_clear_hw slot {
     fbd_ensure_init()
-    ? slot < 0 || slot >= 8 -> 0
+    ? slot < 0 || slot >= fbd_max_slots() -> 0
     s = fbd_hw_slot(slot)
     fb_w32(s + 0, 0)
     fb_w32(s + 8, 0)
@@ -124,7 +131,7 @@ fn fbd_step {
     max_ser = 0
     i = 0
     loop {
-        when i >= 8 { break }
+        when i >= fbd_max_slots() { break }
         s = fbd_intent_slot(i)
         when fb_r32(s + 0) != 0 {
             ik = fb_r32(s + 8)
@@ -150,7 +157,7 @@ fn fbd_step {
     max_tail = 0
     i = 0
     loop {
-        when i >= 8 { break }
+        when i >= fbd_max_slots() { break }
         s = fbd_hw_slot(i)
         when fb_r32(s + 0) != 0 {
             tt = fb_r32(s + 12)
@@ -364,7 +371,7 @@ fn fbd_reset_dynamic {
     fbd_ensure_init()
     i = 0
     loop {
-        when i >= 8 { break }
+        when i >= fbd_max_slots() { break }
         fbd_clear_intent(i)
         fbd_clear_hw(i)
         i = i + 1

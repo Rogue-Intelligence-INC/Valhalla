@@ -3476,6 +3476,185 @@ fn alg_bench_35_valfs fail {
     -> bench_pf(ok35, 35, fail)
 }
 
+
+fn alg_bench_36_valpkg fail {
+    cnt_pre = fr_count()
+    l3_off = 0
+    when fr_l3_enabled() == 0 { l3_off = 1 }
+
+    vm_ok = valfs_mount()
+    p_a = valfs_pool_attach(0, valfs_pool_fixed(), 16, 0)
+    vp_ok = valpkg_mount()
+    reg_ok = 0
+    when fr_find(valpkg_mod_id()) >= 0 && fr_state_of(valpkg_mod_id()) >= 2 { reg_ok = 1 }
+
+    # Phase 1: Ingest Wave semantic IR package (32 affine ops) into ValFS Q-Unit
+    pkg_h = valpkg_ingest(0, 1337, 32, 3, 1, 0)
+    ref_h = fb_r32(valpkg_pkg_desc(0) + 44)
+
+    # Phase 2: Initial baseline collapse (tier 1: unrolled scalar) & execute
+    sig1 = valpkg_hw_sig(1)
+    gen1 = 1
+    h1 = valpkg_exec(0, sig1, gen1, 1, 40)
+    base_t = valpkg_last_ticks()
+    v1 = valpkg_last_variant()
+
+    # Phase 3: Repeat invocation -> ValFS + Artifact Cache hit (no re-collapse)
+    hits_before = valpkg_cache_hits()
+    h2 = valpkg_exec(0, sig1, gen1, 1, 40)
+    hits_after = valpkg_cache_hits()
+    hit_ok = 0
+    when hits_after == hits_before + 1 && h2 == ref_h { hit_ok = 1 }
+
+    # Phase 4: Hardware/Fate profile shift (tier 3: wide algebraic collapse) -> auto re-collapse
+    sig2 = valpkg_hw_sig(3)
+    gen2 = 2
+    h3 = valpkg_exec(0, sig2, gen2, 2, 40)
+    opt_t = valpkg_last_ticks()
+    v2 = valpkg_last_variant()
+    recol = valpkg_recollapses()
+    wx_ok = 0
+    when valpkg_wx_seals() >= 2 && valpkg_pbuf_commits() >= 2 { wx_ok = 1 }
+
+    match_ok = 0
+    when ref_h > 0 && h1 == ref_h && h2 == ref_h && h3 == ref_h { match_ok = 1 }
+    fast_ok = 0
+    when opt_t < base_t { fast_ok = 1 }
+
+    # Phase 5: Clean LIFO teardown
+    vp_un = valpkg_unmount()
+    vm_un = valfs_unmount()
+    dereg_ok = 0
+    when fr_find(valpkg_mod_id()) < 0 && fr_find(valfs_mod_id()) < 0 && fr_count() == cnt_pre { dereg_ok = 1 }
+
+    inv36 = 0
+    when l3_off != 1 || vm_ok != 1 || p_a != 1 || vp_ok != 1 || reg_ok != 1 { inv36 = 1 }
+    when pkg_h == 0 || v1 != 1 || v2 != 3 || hit_ok != 1 || recol < 1 || wx_ok != 1 { inv36 = 1 }
+    when match_ok != 1 || fast_ok != 1 || vp_un != 1 || vm_un != 1 || dereg_ok != 1 { inv36 = 1 }
+
+    ro36 = app_last_ro
+    us36 = bench_used()
+    cl36 = app_bg_clean()
+
+    bench_lv("  [36] fate_valpkg_collapse var=", v1)
+    bench_lv("->", v2)
+    bench_lv(" hit=", hit_ok)
+    bench_lv(" recol=", recol)
+    bench_lv(" wx=", wx_ok)
+    bench_lv(" l3_off=", l3_off)
+    bench_lv(" base_t=", base_t)
+    bench_lv(" opt_t=", opt_t)
+    bench_lv(" match=", match_ok)
+    bench_lv(" inv=", inv36)
+    bench_ruc(ro36, us36, cl36)
+
+    ok36 = 1
+    when inv36 != 0 || ro36 != 1 || us36 != 0 || cl36 != 1 { ok36 = 0 }
+    -> bench_pf(ok36, 36, fail)
+}
+
+fn alg_bench_37_chronicle fail {
+    cnt_pre = fr_count()
+    vm_ok = valfs_mount()
+    p_a = valfs_pool_attach(0, valfs_pool_fixed(), 16, 0)
+    ch_ok = chronicle_mount()
+    reg_ok = 0
+    when fr_find(chr_mod_id()) >= 0 && fr_state_of(chr_mod_id()) >= 2 { reg_ok = 1 }
+
+    # Phase 1: Establish clean baseline across ValFS + Space + Fate policy
+    pa5 = sp_page_at(valfs_sid(), 5)
+    i = 0
+    loop {
+        when i >= 24 { break }
+        fb_w32(pa5 + (i * 8 + 0) * 4, (i % 4) * 30)
+        fb_w32(pa5 + (i * 8 + 1) * 4, ((i / 4) % 3) * 30)
+        fb_w32(pa5 + (i * 8 + 2) * 4, (i / 12) * 30)
+        fb_w32(pa5 + (i * 8 + 3) * 4, 0)
+        fb_w32(pa5 + (i * 8 + 4) * 4, 0)
+        fb_w32(pa5 + (i * 8 + 5) * 4, 0)
+        i = i + 1
+    }
+    deff0 = sp_analyze_dim(valfs_sid(), pa5, 24, 6)
+    rank0 = valfs_basis_rank()
+
+    ph0 = valfs_path_hash64(501, 601)
+    qw0 = valfs_qunit_write(0, 1, ph0, 2, 4242, 1)
+    sb_gen0 = valfs_sb_gen()
+
+    bb = fbd_base()
+    fb_w32(bb + 12, 1)
+    fb_w32(bb + 16, 4)
+    fb_w32(bb + 20, 2)
+    fb_w32(bb + 24, 1)
+
+    # Checkpoint f0 (clean baseline)
+    f0 = chronicle_checkpoint(100)
+
+    # Phase 2: Second valid evolution -> checkpoint f1
+    ph1 = valfs_path_hash64(502, 602)
+    qw1 = valfs_qunit_write(1, 2, ph1, 2, 7777, 1)
+    fb_w32(bb + 12, 2)
+    fb_w32(bb + 16, 8)
+    f1 = chronicle_checkpoint(200)
+
+    # Phase 3: Inject compound multi-domain regression (FS corruption + bad policy + Space drift)
+    vpa0 = sp_page_at(valfs_sid(), 0)
+    fb_w32(vpa0 + 0, fb_r32(vpa0 + 0) + 99999)
+    valfs_cow_tamper_active()
+    fb_w32(bb + 12, 3)
+    fb_w32(bb + 16, 1)
+    fb_w32(valfs_base() + 32, 9999)
+    fb_w32(valfs_base() + 36, 15)
+
+    # Phase 4: Atomic causal rollback to f0
+    cert_ok = chronicle_verify_frame(f0)
+    rb_ok = chronicle_rollback(f0)
+    fs_ok = 0
+    when valfs_sb_gen() == sb_gen0 && valfs_qunit_read_hash(0) == qw0 && valfs_idx_get(ph0) == 0 { fs_ok = 1 }
+    pol_ok = 0
+    when fb_r32(bb + 12) == 1 && fb_r32(bb + 16) == 4 && fb_r32(bb + 20) == 2 { pol_ok = 1 }
+    sp_ok = 0
+    when valfs_deff() == deff0 && valfs_basis_rank() == rank0 { sp_ok = 1 }
+
+    # Phase 5: Forward-replay to f1
+    rep_rc = chronicle_forward_replay(f1)
+    rep_ok = 0
+    when rep_rc == 1 && valfs_qunit_read_hash(1) == qw1 && fb_r32(bb + 12) == 2 && fb_r32(bb + 16) == 8 { rep_ok = 1 }
+
+    rbs = chr_rollbacks()
+    reps = chr_replays()
+
+    # Phase 6: Clean LIFO teardown
+    ch_un = chronicle_unmount()
+    vm_un = valfs_unmount()
+    dereg_ok = 0
+    when fr_find(chr_mod_id()) < 0 && fr_find(valfs_mod_id()) < 0 && fr_count() == cnt_pre { dereg_ok = 1 }
+
+    inv37 = 0
+    when vm_ok != 1 || p_a != 1 || ch_ok != 1 || reg_ok != 1 { inv37 = 1 }
+    when f0 != 0 || f1 != 1 || qw0 == 0 || qw1 == 0 { inv37 = 1 }
+    when cert_ok != 1 || rb_ok != 1 || fs_ok != 1 || pol_ok != 1 || sp_ok != 1 || rep_ok != 1 { inv37 = 1 }
+    when rbs < 1 || reps < 1 || ch_un != 1 || vm_un != 1 || dereg_ok != 1 { inv37 = 1 }
+
+    ro37 = app_last_ro
+    us37 = bench_used()
+    cl37 = app_bg_clean()
+
+    bench_lv("  [37] fate_chronicle_timetravel frames=", 2)
+    bench_lv(" rb=", rbs)
+    bench_lv(" replay=", rep_ok)
+    bench_lv(" fs_ok=", fs_ok)
+    bench_lv(" policy_ok=", pol_ok)
+    bench_lv(" space_ok=", sp_ok)
+    bench_lv(" cert_ok=", cert_ok)
+    bench_lv(" inv=", inv37)
+    bench_ruc(ro37, us37, cl37)
+
+    ok37 = 1
+    when inv37 != 0 || ro37 != 1 || us37 != 0 || cl37 != 1 { ok37 = 0 }
+    -> bench_pf(ok37, 37, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -4588,6 +4767,8 @@ fn alg_bench {
     fail = alg_bench_bidir_driver_opt(fail)
     fail = alg_bench_34_compat(fail)
     fail = alg_bench_35_valfs(fail)
+    fail = alg_bench_36_valpkg(fail)
+    fail = alg_bench_37_chronicle(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

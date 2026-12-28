@@ -173,6 +173,8 @@
 | `val/disp_governor.wave` | 230 | 显示资源调度（id 9、10） | — | `eq_lib`, `fate_registry`, `display_hal` |
 | `val/compat.wave` | 629 | 可插拔外来指令/ABI 兼容模块（id 13，默认未加载；Mode 0/1 Fate 双向加速与沙箱隔离） | `0x2F5D000..0x2F5DFFF` + Space `sid=15` | `fate_bus`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `rights`, `alg_group` |
 | `val/valfs.wave` | 685 | 自适应维度 Space 引擎 + 两层四元原生文件系统 ValFS + Fate 纯代数 CPU+GPU 融合检索（id 14） | `0x2F5E000..0x2F5EFFF` + Space `sid=16` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `gpu_rtx`, `smp_ws` |
+| `val/valpkg.wave` | 516 | Wave 语义包与按硬件/Fate 画像就地坍缩存储 ValPkg（id 15，4 步 P-DoubleBuf + W^X + ValFS 缓存） | `0x2F5F000..0x2F5F7FF` + Space `sid=17` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs` |
+| `val/chronicle.wave` | 384 | 全局因果快照与按世代时间旅行引擎 Fate Chronicle（id 16，ValFS+FateBus+Space+Cert-Block 原子回滚） | `0x2F5F800..0x2F5FEFF` + Space `sid=18` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs` |
 | `val/vec_proj.wave` | 7 | Space 向量到视口投影 | — | — |
 | `val/rend3d.wave` | 249 | 三维管线 | — | `surface`, `disp_governor`, `math_gpu` |
 | `val/particle.wave` | 196 | 三维粒子系统 | part_pool 动态缓冲 | `surface`, `rend3d`, `disp_governor` |
@@ -218,6 +220,6 @@
 | `val/module_specs/unicode.json` | unicode | 40 | 9 | `val/unicode.wave` |
 | `val/module_specs/update.json` | update | 37 | 3 | `val/update.wave` |
 
-其他被动登记的模块 id（源码中的 `fr_declare` 调用）：1 NET 与 2 HTTP（`http.wave`）、3 SVC（`svc_mgr.wave`）、4 TIMER（`timer_svc.wave`）、5 LOG（`syslog.wave`）、6 IPC（`ipc_bus.wave`）、7 与 8（`llm_api.wave`）、9 与 10 DISP（`disp_governor.wave`）、11 APP（`app_runtime.wave`）、12（`alg_group.wave`）、13（`compat.wave`，默认未加载按需注册）、14（`valfs.wave`，自适应维度 Space 与 ValFS）、41（`rights.wave`）。kind 代码：1 NET、2 HTTP、3 SVC、4 TIMER、5 LOG、6 IPC、7 FS、8 APP；显示类模块使用 kind 9。
+其他被动登记的模块 id（源码中的 `fr_declare` 调用）：1 NET 与 2 HTTP（`http.wave`）、3 SVC（`svc_mgr.wave`）、4 TIMER（`timer_svc.wave`）、5 LOG（`syslog.wave`）、6 IPC（`ipc_bus.wave`）、7 与 8（`llm_api.wave`）、9 与 10 DISP（`disp_governor.wave`）、11 APP（`app_runtime.wave`）、12（`alg_group.wave`）、13（`compat.wave`，默认未加载按需注册）、14（`valfs.wave`，自适应维度 Space 与 ValFS）、15（`valpkg.wave`，Wave 语义包就地坍缩）、16（`chronicle.wave`，全局因果快照与时间旅行）、41（`rights.wave`）。kind 代码：1 NET、2 HTTP、3 SVC、4 TIMER、5 LOG、6 IPC、7 FS、8 APP；显示类模块使用 kind 9。
 
 其他目录：`apps/`（14 个应用 `.wave` 及对应 `.mf` 清单）、`tools/`（19 个 shell 工具）、`gates/`（示例程序与测试文件）、`checks/`（`check.ps1` 的分模块检查脚本）、`gpu-bridge/`（宿主 GPU 桥接脚本）、`archive/legacy/`（更早的实验镜像与源码，不属于现行系统）。

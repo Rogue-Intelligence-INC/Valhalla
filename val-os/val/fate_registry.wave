@@ -713,6 +713,14 @@ fn fr_mod_name_out mod_id {
         out "valfs"
         -> 0
     }
+    when mod_id == 15 {
+        out "valpkg"
+        -> 0
+    }
+    when mod_id == 16 {
+        out "chronicle"
+        -> 0
+    }
     out "mod"
     out mod_id
     -> 0
@@ -733,6 +741,8 @@ fn fr_name_put mod_id dst pos cap {
     when mod_id == 12 { -> lc_put_str(dst, pos, cap, "alg_group") }
     when mod_id == 13 { -> lc_put_str(dst, pos, cap, "compat") }
     when mod_id == 14 { -> lc_put_str(dst, pos, cap, "valfs") }
+    when mod_id == 15 { -> lc_put_str(dst, pos, cap, "valpkg") }
+    when mod_id == 16 { -> lc_put_str(dst, pos, cap, "chronicle") }
     pos = lc_put_str(dst, pos, cap, "mod")
     -> lc_put_int(dst, pos, cap, mod_id)
 }

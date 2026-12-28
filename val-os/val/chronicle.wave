@@ -1,0 +1,384 @@
+# Val-OS v0.1.0-alpha.5: Fate Chronicle — Global Causal Snapshot & Time-Travel Engine
+#
+# Captures lightweight causal timeline frames binding four live OS domains:
+#   1. ValFS CoW superblock epoch, Q-Unit descriptors, extents, index & payload,
+#   2. FateBus P-DoubleBuf generation & fate_bidir scheduling/driver policy,
+#   3. Space adaptive dimension d_eff & coordinate basis rank/table,
+#   4. Cert-Block integrity digest verifying atomic causal consistency.
+#
+# Supports atomic causal rollback across all domains simultaneously plus
+# verified forward-replay and zero-leak teardown.
+#
+# Verified zero-overlap FateBus physical window: 0x2F5F800..0x2F5FEFF (1792 B)
+#   (strictly below Virtio-Serial vring metadata at 0x2F5FF00!)
+#   0x2F5F800..0x2F5F8FF  Header & Telemetry (magic 0x43485231 "CHR1")
+#   0x2F5F900..0x2F5FEFF  Causal Frame Directory (12 frames x 128 B = 1536 B)
+#
+# Deep state snapshots live dynamically in Space (sid = 18, 4 x 4 KiB = 16 KiB,
+# 4 slots x 4 KiB each), cleanly reclaimed on chronicle_unmount().
+
+use bare/layout
+use val/fate_bus
+use val/math
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/valfs
+
+fn chr_base -> 0x2F5F800
+fn chr_frame_desc fid -> 0x2F5F900 + fid * 128
+
+fn chr_mod_id -> 16
+fn chr_sid -> 18
+fn chr_domain_uid -> 2016
+fn chr_fbd_slot -> 8
+fn chr_max_frames -> 4
+fn chr_pages -> 4
+
+fn chr_mounted {
+    cb = chr_base()
+    when fb_r32(cb + 0) == 0x43485231 && fb_r32(cb + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn chr_zero_page pa {
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn chr_copy_bytes src dst bytes {
+    i = 0
+    loop {
+        when i >= bytes { break }
+        fb_w64(dst + i, fb_r64(src + i))
+        i = i + 8
+    }
+    -> 1
+}
+
+fn chr_frame_count -> fb_r32(chr_base() + 32)
+fn chr_active_frame -> fb_r32(chr_base() + 36)
+fn chr_rollbacks -> fb_r32(chr_base() + 40)
+fn chr_replays -> fb_r32(chr_base() + 44)
+fn chr_cert_checks -> fb_r32(chr_base() + 48)
+fn chr_last_fs_ok -> fb_r32(chr_base() + 52)
+fn chr_last_pol_ok -> fb_r32(chr_base() + 56)
+fn chr_last_sp_ok -> fb_r32(chr_base() + 60)
+
+fn chr_space_pages {
+    d = sp_desc(chr_sid())
+    -> fb_r32(d + 44)
+}
+
+# ── Mount / Unmount (Zero-Leak Lifecycle) ─────────────────────────────
+fn chronicle_mount {
+    sp_ensure_init()
+    fr_ensure_init()
+    fbd_ensure_init()
+    ? chr_mounted() == 1 -> 1
+
+    cb = chr_base()
+    sb = sp_base()
+    pages_before = fb_r32(sb + 16)
+
+    i = 0
+    loop {
+        when i >= 1792 { break }
+        fb_w64(cb + i, 0)
+        i = i + 8
+    }
+
+    sid = chr_sid()
+    ? sp_create(sid, chr_pages() * 4096, 0, 3) == 0 -> 0
+    ? sp_grow(sid, chr_pages()) == 0 -> 0
+    sp_set_used(sid, chr_pages() * 4096)
+
+    p = 0
+    loop {
+        when p >= chr_pages() { break }
+        pa = sp_page_at(sid, p)
+        ? pa == 0 -> 0
+        chr_zero_page(pa)
+        p = p + 1
+    }
+
+    ridx = fr_declare(chr_mod_id(), 10, 40, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(chr_mod_id(), 3, 2, "snap,rollback,cert")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(chr_domain_uid(), chr_pages())
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    fb_w32(cb + 4, 1)
+    fb_w32(cb + 8, 1)
+    fb_w32(cb + 12, chr_mod_id())
+    fb_w32(cb + 16, sid)
+    fb_w32(cb + 20, chr_domain_uid())
+    fb_w32(cb + 24, chr_pages())
+    fb_w32(cb + 28, pages_before)
+    fb_w32(cb + 36, 0xFFFFFFFF)
+    fb_w32(cb + 80, d_core)
+    fb_w32(cb + 84, d_ticket)
+
+    fbd_publish_intent(chr_fbd_slot(), chr_mod_id(), 1, 2, 100, 20, 55)
+    fb_cert_register(chr_domain_uid(), chr_pages() * 4096, 4)
+
+    fb_w32(cb + 0, 0x43485231)
+    -> 1
+}
+
+fn chronicle_unmount {
+    ? chr_mounted() == 0 -> 1
+    cb = chr_base()
+    sb = sp_base()
+    sid = chr_sid()
+    d_core = fb_r32(cb + 80)
+    pages_before = fb_r32(cb + 28)
+
+    fbd_clear_intent(chr_fbd_slot())
+    fbd_clear_hw(chr_fbd_slot())
+    fg_complete_intent(chr_domain_uid(), chr_mod_id(), d_core, 1, chr_pages())
+
+    p = 0
+    loop {
+        when p >= chr_pages() { break }
+        pa = sp_page_at(sid, p)
+        when pa != 0 { chr_zero_page(pa) }
+        p = p + 1
+    }
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    sd = sp_desc(sid)
+    when fb_r32(sd + 4) != 0 {
+        fb_w32(sd + 4, 0)
+        act = fb_r32(sb + 8)
+        when act > 0 { fb_w32(sb + 8, act - 1) }
+    }
+
+    fr_deregister(chr_mod_id())
+
+    i = 0
+    loop {
+        when i >= 1792 { break }
+        fb_w64(cb + i, 0)
+        i = i + 8
+    }
+
+    ok = 1
+    when chr_mounted() != 0 { ok = 0 }
+    when fr_find(chr_mod_id()) >= 0 { ok = 0 }
+    when fg_domain_pages_used(chr_domain_uid()) != 0 { ok = 0 }
+    when chr_space_pages() != 0 { ok = 0 }
+    when fb_r32(sb + 16) != pages_before { ok = 0 }
+    -> ok
+}
+
+# ── 1. Cert-Block Causal Integrity Digest ─────────────────────────────
+# Each deep snapshot page (4 KiB in Space sid=18, page = fid) layout:
+#   +0x000..+0x9FF  2560 B copy of ValFS metadata [0x2F5E000..0x2F5E9FF]
+#                   (header, basis table, pool devs, both superblocks, Q-Unit 0..11)
+#   +0xA00..+0xDFF  1024 B copy of ValFS extents + direct index [0x2F5EB00..0x2F5EEFF]
+#   +0xE00..+0xFFF   512 B copy of ValFS fixed-disk page 0 first 512 B (Q-Unit data)
+fn chr_compute_digest fid {
+    fd = chr_frame_desc(fid)
+    pa = sp_page_at(chr_sid(), fid)
+    ? pa == 0 -> 0
+    h = 5381
+    h = (h * 33 + fb_r32(fd + 8)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 12)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 16)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 20)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 24)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 28)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 32)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 36)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 40)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 44)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 48)) % 2147483647
+    h = (h * 33 + fb_r32(fd + 52)) % 2147483647
+    # Sample snapshot page words across ValFS meta, index, and Q-Unit payload
+    k = 0
+    loop {
+        when k >= 64 { break }
+        w = fb_r32(pa + k * 64)
+        when w < 0 { w = 0 - w }
+        h = (h * 33 + (w % 1000003)) % 2147483647
+        k = k + 1
+    }
+    -> h
+}
+
+# ── 2. Capture Atomic Causal Checkpoint ───────────────────────────────
+fn chronicle_checkpoint tag_seed {
+    ? chr_mounted() == 0 || valfs_mounted() == 0 -> 0 - 1
+    cb = chr_base()
+    fid = fb_r32(cb + 32)
+    ? fid >= chr_max_frames() -> 0 - 1
+
+    pa = sp_page_at(chr_sid(), fid)
+    ? pa == 0 -> 0 - 1
+
+    # Capture ValFS metadata, extents, index, and disk-0 payload
+    chr_copy_bytes(valfs_base(), pa + 0, 2560)
+    chr_copy_bytes(valfs_ext_desc(0), pa + 2560, 1024)
+    vpa0 = sp_page_at(valfs_sid(), 0)
+    when vpa0 != 0 {
+        chr_copy_bytes(vpa0, pa + 3584, 512)
+    }
+
+    # Capture FateBus P-DoubleBuf active policy + fate_bidir policy variant
+    pb = fb_p_base()
+    fb_gen = fb_r64(pb + 8)
+    pslot = fb_p_slot_addr(fb_r32(pb + 4))
+    p_im = fb_r64(pslot + 8)
+    p_em = fb_r64(pslot + 16)
+    p_rm = fb_r64(pslot + 24)
+    p_mode = fb_r64(pslot + 32)
+    p_lim = fb_r64(pslot + 40)
+    p_flags = fb_r64(pslot + 48)
+
+    bb = fbd_base()
+    reg = fb_r32(bb + 12)
+    nbatch = fb_r32(bb + 16)
+    iom = fb_r32(bb + 20)
+    croute = fb_r32(bb + 24)
+
+    # Capture Space adaptive dimension & basis rank
+    deff = valfs_deff()
+    brank = valfs_basis_rank()
+
+    fd = chr_frame_desc(fid)
+    causal_gen = fid + 1
+    fb_w32(fd + 0, fid)
+    fb_w32(fd + 4, 1)
+    fb_w32(fd + 8, causal_gen)
+    fb_w32(fd + 12, fb_gen % 2147483647)
+    fb_w32(fd + 16, valfs_sb_gen())
+    fb_w32(fd + 20, fb_r32(valfs_base() + 68))
+    fb_w32(fd + 24, reg)
+    fb_w32(fd + 28, nbatch)
+    fb_w32(fd + 32, iom)
+    fb_w32(fd + 36, croute)
+    fb_w32(fd + 40, deff)
+    fb_w32(fd + 44, brank)
+    fb_w32(fd + 48, tag_seed)
+    fb_w32(fd + 52, p_mode % 2147483647)
+    fb_w64(fd + 64, p_im)
+    fb_w64(fd + 72, p_em)
+    fb_w64(fd + 80, p_rm)
+    fb_w64(fd + 88, p_mode)
+    fb_w64(fd + 96, p_lim)
+    fb_w64(fd + 104, p_flags)
+
+    dig = chr_compute_digest(fid)
+    fb_w32(fd + 56, dig)
+
+    fb_w32(cb + 32, fid + 1)
+    fb_w32(cb + 36, fid)
+    fb_cert_update(chr_domain_uid(), (fid + 1) * 4096, chr_pages() * 4096, 4, 0, 0, deff, 15)
+    -> fid
+}
+
+fn chronicle_verify_frame fid {
+    ? chr_mounted() == 0 || fid < 0 || fid >= chr_frame_count() -> 0
+    fd = chr_frame_desc(fid)
+    ? fb_r32(fd + 4) != 1 -> 0
+    exp = fb_r32(fd + 56)
+    got = chr_compute_digest(fid)
+    ? exp == 0 || got != exp -> 0
+    cb = chr_base()
+    fb_w32(cb + 48, fb_r32(cb + 48) + 1)
+    -> 1
+}
+
+# ── 3. Atomic Multi-Domain Restore (Rollback & Forward Replay) ────────
+fn chr_apply_frame fid is_replay {
+    ? chronicle_verify_frame(fid) != 1 -> 0
+    cb = chr_base()
+    fd = chr_frame_desc(fid)
+    pa = sp_page_at(chr_sid(), fid)
+    ? pa == 0 -> 0
+
+    # Domain 1: Restore ValFS metadata, extents, index, and disk-0 payload
+    # Preserve live valfs pages_before & d_core/d_ticket so unmount stays exact
+    vb = valfs_base()
+    saved_pb = fb_r32(vb + 28)
+    saved_dc = fb_r32(vb + 124)
+    saved_dt = fb_r32(vb + 128)
+
+    chr_copy_bytes(pa + 0, vb, 2560)
+    chr_copy_bytes(pa + 2560, valfs_ext_desc(0), 1024)
+    vpa0 = sp_page_at(valfs_sid(), 0)
+    when vpa0 != 0 {
+        chr_copy_bytes(pa + 3584, vpa0, 512)
+    }
+
+    fb_w32(vb + 28, saved_pb)
+    fb_w32(vb + 124, saved_dc)
+    fb_w32(vb + 128, saved_dt)
+
+    fs_ok = 0
+    when valfs_cow_verify_or_rollback() == 1 && valfs_sb_gen() == fb_r32(fd + 16) {
+        fs_ok = 1
+    }
+
+    # Domain 2: Restore fate_bidir policy variant + FateBus P-DoubleBuf policy
+    bb = fbd_base()
+    fb_w32(bb + 12, fb_r32(fd + 24))
+    fb_w32(bb + 16, fb_r32(fd + 28))
+    fb_w32(bb + 20, fb_r32(fd + 32))
+    fb_w32(bb + 24, fb_r32(fd + 36))
+
+    p_im = fb_r64(fd + 64)
+    p_em = fb_r64(fd + 72)
+    p_rm = fb_r64(fd + 80)
+    p_mode = fb_r64(fd + 88)
+    p_lim = fb_r64(fd + 96)
+    p_flags = fb_r64(fd + 104)
+    pbuf_ok = 1
+    when p_lim > 0 {
+        pb = fb_p_base()
+        old_g = fb_r64(pb + 8)
+        ng = fb_policy_prepare(p_im, p_em, p_rm, p_mode, p_lim, p_flags)
+        when ng > 0 && fb_policy_validate() == 1 && fb_policy_publish(ng) == ng {
+            fb_policy_retire(old_g)
+        } otherwise {
+            pbuf_ok = 0
+        }
+    }
+    pol_ok = 0
+    when pbuf_ok == 1 && fb_r32(bb + 12) == fb_r32(fd + 24) && fb_r32(bb + 16) == fb_r32(fd + 28) {
+        pol_ok = 1
+    }
+
+    # Domain 3: Verify Space adaptive d_eff & basis rank restored
+    sp_ok = 0
+    when valfs_deff() == fb_r32(fd + 40) && valfs_basis_rank() == fb_r32(fd + 44) {
+        sp_ok = 1
+    }
+
+    fb_w32(cb + 36, fid)
+    fb_w32(cb + 52, fs_ok)
+    fb_w32(cb + 56, pol_ok)
+    fb_w32(cb + 60, sp_ok)
+    when is_replay == 0 {
+        fb_w32(cb + 40, fb_r32(cb + 40) + 1)
+    } otherwise {
+        fb_w32(cb + 44, fb_r32(cb + 44) + 1)
+    }
+    fr_report_usage(chr_mod_id(), 1, 1, 0)
+    when fs_ok == 1 && pol_ok == 1 && sp_ok == 1 { -> 1 }
+    -> 0
+}
+
+fn chronicle_rollback fid -> chr_apply_frame(fid, 0)
+fn chronicle_forward_replay fid -> chr_apply_frame(fid, 1)

@@ -1,5 +1,7 @@
 # Val-OS 内核到架构深度技术文档
 
+> **v0.1.0-alpha.5 增补**：新增 `val/valpkg.wave`（`0x2F5F000..0x2F5F7FF`，`mod_id=15`，`Space sid=17`，`uid=2015`，`fbd_slot=7`）与 `val/chronicle.wave`（`0x2F5F800..0x2F5FEFF`，`mod_id=16`，`Space sid=18`，`uid=2016`，`fbd_slot=8`），并将 `fate_bidir` 在原 4 KiB 页内扩展至 16 槽，落地 Wave 语义包按硬件/Fate 画像就地坍缩缓存（`[36] fate_valpkg_collapse`）与跨 `ValFS`/`FateBus`/`Space` 的全局因果快照与时间旅行（`[37] fate_chronicle_timetravel`）。
+
 > **v0.1.0-alpha.4 增补**：新增 `val/valfs.wave`（`0x2F5E000..0x2F5EFFF`，`mod_id=14`，`Space sid=16`，`fate_domain uid=2014`）与 `m_log2_x1000`，将无硬编码自适应维度 `Space`（动态升维/降维）、两层四元原生文件系统 `ValFS`（`ValPool` 多盘条带 + 可移动盘自包含/FAT32 + `Q-Unit` 双缓冲 CoW）及 Fate 纯代数 CPU SMP + RTX 4090 融合检索纳入统一闭环，由 `[35] fate_space_valfs` 端到端验证。
 
 > **v0.1.0-alpha.3 增补**：核心底座（引导、`Space`、`Fate`、四元）保持纯 Wave，不增加“胶囊”容器层；外来指令与 ABI 兼容收口为默认未加载的可插拔系统模块 `val/compat.wave`（`0x2F5D000..0x2F5DFFF`，`Space sid=15`，`fate_domain uid=2013`），由 `[34] fate_compat_module` 端到端验证。

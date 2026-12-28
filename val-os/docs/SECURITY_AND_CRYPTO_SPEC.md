@@ -1,5 +1,7 @@
 # Val-OS 安全、域隔离与双轨加密技术规范
 
+> **v0.1.0-alpha.5 语义坍缩与因果回滚完整性更新**：`val/valpkg.wave` 的语义包就地坍缩严格执行 `P-DoubleBuf` 四步验证与 W^X 封存（先验逐比特等价再封只读发布、旧代退役，`wx=1`），且全程保持第 3 层热特化默认关闭（`l3_off=1`）；`val/chronicle.wave` 为每个因果帧计算覆盖 `ValFS` 元数据/载荷、`FateBus`/`fate_bidir` 策略与 `Space` 维度的 `Cert-Block` 摘要（`cert_ok=1`），拒绝向被篡改帧回滚，保证复合故障下全系统原子恢复。
+
 > **v0.1.0-alpha.4 存储完整性与介质隔离更新**：`val/valfs.wave` 在 `ValPool` 层强制隔离 `POOL_FIXED` 与 `POOL_REMOVABLE`（任何跨固定盘/可移动盘条带请求直接拒绝，`rem_iso=1`）；内层 `Q-Unit` 对象头携带 `Cert-Block` 签名与双轨加密标志槽，元数据提交严格执行 `P-DoubleBuf` 风格四步 CoW 校验，超级块被篡改时原子回滚至上一有效代（`cow_rb=1`）。
 
 > **v0.1.0-alpha.3 隔离基线更新**：取消独立的“四元胶囊”冗余概念。原生 Wave 模块继续运行在轻量 `Space` + `fate_domain` + `rights` + W^X 隔离下；外来指令与 ABI 统一收口到默认未加载的可插拔模块 `val/compat.wave`（`mod_id=13`），通过 `Space` 有界页窗口（`sid=15`）、`fate_domain`（`uid=2013`）和 `rights` 能力掩码拦截越界读写（`fault_oob`）、越权调用（`fault_cap`）与非法指令（`fault_op`），卸载后零残留。

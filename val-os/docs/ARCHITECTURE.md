@@ -253,6 +253,13 @@ sequenceDiagram
 - **Fate 纯代数异构双加速检索**：将 CPU 多核 SMP 与宿主 RTX 4090 CUDA（`gpu_rtx_run(6, 16)`）视为统一代数算力节点（零预设角色分工），按 `alpha` 动态切分 `Space` 内 `MeshBrain` 定长柱状连续分片并行执行，依实测耗时闭环收敛 `alpha`，经 `BlackHole` 归约输出逐比特等价哈希。
 - **FateBus 物理窗口**：`0x2F5E000..0x2F5EFFF`（4 KiB，零重叠），`mod_id=14`，`Space sid=16`（6 页 = 24 KiB，卸载时零残留回收），`fate_domain uid=2014`。
 
+
+### 4.6 Wave 语义包就地坍缩存储（`val/valpkg.wave`）与全局因果时间旅行（`val/chronicle.wave`，v0.1.0-alpha.5）
+
+- **`ValPkg`（`val/valpkg.wave`）**：以 Wave 语义 IR / 代数算子图形式在 `ValFS Q-Unit` 中持久化软件包（内容寻址哈希 + 依赖掩码 + 重写规则），按实时硬件与 Fate 计算画像 `(hw_sig, fate_gen)` 执行代数算子融合与就地坍缩（Variant 1 标量基线 -> Variant 2 4-op 融合 -> Variant 3 全链闭式坍缩）。严格遵循 `P-DoubleBuf` 四步提交（`prepare -> validate(逐比特等价) -> publish(gen+1) -> retire(old_gen)`）与 W^X 封存，命中 `(pkg_hash, hw_sig, fate_gen)` 直接从 `ValFS` 缓存加载，画像变化自动触发重坍缩并退役旧代；保持 `l3_off=1`。
+- **`Fate Chronicle`（`val/chronicle.wave`）**：以原子因果帧统一绑定 `ValFS` CoW 超级块/Q-Unit 元数据与载荷、`FateBus` `P-DoubleBuf` + `fate_bidir` 调度策略变体及 `Space` 自适应维度 `d_eff`/坐标基秩，并附加 `Cert-Block` 完整性摘要；当出现跨存储/策略/空间的复合故障回归时，一步原子回滚至目标因果世代，并支持经验证的前向重放。
+- **物理窗口与资源分配**：`val/fate_bidir.wave` 槽位在既有 `0x2F5C000..0x2F5CFFF` 页内向后兼容扩展为 16 槽（槽 8..15 位于 `0x2F5C900..0x2F5CCFF`）；`ValPkg` 占用 `0x2F5F000..0x2F5F7FF`（2 KiB，`mod_id=15`、`Space sid=17` 3 页、`uid=2015`、`fbd_slot=7`）；`Fate Chronicle` 占用 `0x2F5F800..0x2F5FEFF`（1792 B，严格位于 Virtio-Serial `0x2F5FF00` 之前，`mod_id=16`、`Space sid=18` 4 页、`uid=2016`、`fbd_slot=8`），两者均在卸载时零残留回收。
+
 ## 5. 物理内存、扩展 ABI 与 Fate 物理窗口
 
 ### 5.1 物理分区（`bare/layout.wave`）

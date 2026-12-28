@@ -1,0 +1,516 @@
+# Val-OS v0.1.0-alpha.5: ValPkg — Wave Semantic Package & On-Demand Collapse Store
+#
+# Stores software packages as Wave semantic IR / algebraic operator graphs
+# inside ValFS Q-Units (content-addressed hash, dependency mask, rewrite rules),
+# and collapses them on demand for the live hardware + Fate compute profile via
+# Fate's 4-step mp-DoubleBuf discipline (prepare -> validate -> publish -> retire)
+# and W^X artifact sealing. Respects l3_off=1 (Layer 3 hot-specialization stays
+# off by default).
+#
+# Verified zero-overlap FateBus physical window: 0x2F5F000..0x2F5F7FF (2 KiB)
+#   0x2F5F000..0x2F5F0FF  Header & Telemetry (magic 0x56504B31 "VPK1")
+#   0x2F5F100..0x2F5F3FF  Semantic Package Table (8 packages x 96 B)
+#   0x2F5F400..0x2F5F7FF  Collapsed Artifact Cache (8 artifacts x 128 B)
+#
+# Backing IR stream, double-buffered collapsed native plans, and evaluation
+# dataset live dynamically in Space (sid = 17, 3 x 4 KiB pages = 12 KiB),
+# cleanly reclaimed on valpkg_unmount().
+
+use bare/layout
+use val/fate_bus
+use val/math
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/valfs
+
+fn valpkg_base -> 0x2F5F000
+fn valpkg_pkg_desc pid -> 0x2F5F100 + pid * 96
+fn valpkg_art_desc aid -> 0x2F5F400 + aid * 128
+
+fn valpkg_mod_id -> 15
+fn valpkg_sid -> 17
+fn valpkg_domain_uid -> 2015
+fn valpkg_fbd_slot -> 7
+fn valpkg_max_pkgs -> 8
+fn valpkg_max_arts -> 8
+fn valpkg_pages -> 3
+fn valpkg_mod_prime -> 1000003
+
+fn valpkg_mounted {
+    vb = valpkg_base()
+    when fb_r32(vb + 0) == 0x56504B31 && fb_r32(vb + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn valpkg_zero_page pa {
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn valpkg_cache_hits -> fb_r32(valpkg_base() + 36)
+fn valpkg_cache_misses -> fb_r32(valpkg_base() + 40)
+fn valpkg_recollapses -> fb_r32(valpkg_base() + 44)
+fn valpkg_wx_seals -> fb_r32(valpkg_base() + 48)
+fn valpkg_pbuf_commits -> fb_r32(valpkg_base() + 52)
+fn valpkg_last_ticks -> fb_r32(valpkg_base() + 56)
+fn valpkg_last_hash -> fb_r32(valpkg_base() + 60)
+fn valpkg_last_variant -> fb_r32(valpkg_base() + 64)
+fn valpkg_active_hw_sig -> fb_r32(valpkg_base() + 68)
+fn valpkg_active_fate_gen -> fb_r32(valpkg_base() + 72)
+
+fn valpkg_space_pages {
+    d = sp_desc(valpkg_sid())
+    -> fb_r32(d + 44)
+}
+
+# ── Mount / Unmount (Zero-Leak Lifecycle) ─────────────────────────────
+fn valpkg_mount {
+    sp_ensure_init()
+    fr_ensure_init()
+    fbd_ensure_init()
+    ? valpkg_mounted() == 1 -> 1
+
+    vb = valpkg_base()
+    sb = sp_base()
+    pages_before = fb_r32(sb + 16)
+
+    i = 0
+    loop {
+        when i >= 2048 { break }
+        fb_w64(vb + i, 0)
+        i = i + 8
+    }
+
+    sid = valpkg_sid()
+    ? sp_create(sid, valpkg_pages() * 4096, 0, 3) == 0 -> 0
+    ? sp_grow(sid, valpkg_pages()) == 0 -> 0
+    sp_set_used(sid, valpkg_pages() * 4096)
+
+    mp = 0
+    loop {
+        when mp >= valpkg_pages() { break }
+        pa = sp_page_at(sid, mp)
+        ? pa == 0 -> 0
+        valpkg_zero_page(pa)
+        mp = mp + 1
+    }
+
+    ridx = fr_declare(valpkg_mod_id(), 9, 36, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(valpkg_mod_id(), 3, 2, "ir,collapse,cache")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(valpkg_domain_uid(), valpkg_pages())
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    fb_w32(vb + 4, 1)
+    fb_w32(vb + 8, 1)
+    fb_w32(vb + 12, valpkg_mod_id())
+    fb_w32(vb + 16, sid)
+    fb_w32(vb + 20, valpkg_domain_uid())
+    fb_w32(vb + 24, valpkg_pages())
+    fb_w32(vb + 28, pages_before)
+    fb_w32(vb + 80, d_core)
+    fb_w32(vb + 84, d_ticket)
+    fb_w32(vb + 88, 1)
+
+    fbd_publish_intent(valpkg_fbd_slot(), valpkg_mod_id(), 2, 8, 120, 40, 60)
+
+    # Publish magic last
+    fb_w32(vb + 0, 0x56504B31)
+    -> 1
+}
+
+fn valpkg_unmount {
+    ? valpkg_mounted() == 0 -> 1
+    vb = valpkg_base()
+    sb = sp_base()
+    sid = valpkg_sid()
+    d_core = fb_r32(vb + 80)
+    last_t = fb_r32(vb + 56)
+    pages_before = fb_r32(vb + 28)
+
+    fbd_clear_intent(valpkg_fbd_slot())
+    fbd_clear_hw(valpkg_fbd_slot())
+    fg_complete_intent(valpkg_domain_uid(), valpkg_mod_id(), d_core, last_t, valpkg_pages())
+
+    mp = 0
+    loop {
+        when mp >= valpkg_pages() { break }
+        pa = sp_page_at(sid, mp)
+        when pa != 0 { valpkg_zero_page(pa) }
+        mp = mp + 1
+    }
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    sd = sp_desc(sid)
+    when fb_r32(sd + 4) != 0 {
+        fb_w32(sd + 4, 0)
+        act = fb_r32(sb + 8)
+        when act > 0 { fb_w32(sb + 8, act - 1) }
+    }
+
+    fr_deregister(valpkg_mod_id())
+
+    i = 0
+    loop {
+        when i >= 2048 { break }
+        fb_w64(vb + i, 0)
+        i = i + 8
+    }
+
+    ok = 1
+    when valpkg_mounted() != 0 { ok = 0 }
+    when fr_find(valpkg_mod_id()) >= 0 { ok = 0 }
+    when fg_domain_pages_used(valpkg_domain_uid()) != 0 { ok = 0 }
+    when valpkg_space_pages() != 0 { ok = 0 }
+    when fb_r32(sb + 16) != pages_before { ok = 0 }
+    -> ok
+}
+
+# ── 1. Semantic IR Operator Graph & Reference Interpreter ─────────────
+# Each IR op is 16 B in Space page 0:
+#   +0  opcode (1 = AFFINE_STEP: x = (x * a + b) % mp)
+#   +4  coeff a (1..97)
+#   +8  coeff b (1..997)
+#   +12 rewrite_tag (1 = fuseable affine chain)
+fn valpkg_ir_addr pid idx {
+    pa0 = sp_page_at(valpkg_sid(), 0)
+    -> pa0 + pid * 512 + idx * 16
+}
+
+fn valpkg_plan_addr slot idx {
+    pa1 = sp_page_at(valpkg_sid(), 1)
+    -> pa1 + (slot % 2) * 2048 + idx * 16
+}
+
+fn valpkg_eval_ir_one pid x0 {
+    pd = valpkg_pkg_desc(pid)
+    n = fb_r32(pd + 12)
+    mp = valpkg_mod_prime()
+    x = x0 % mp
+    i = 0
+    loop {
+        when i >= n { break }
+        op = valpkg_ir_addr(pid, i)
+        a = fb_r32(op + 4)
+        b = fb_r32(op + 8)
+        x = (x * a + b) % mp
+        i = i + 1
+    }
+    -> x
+}
+
+fn valpkg_eval_ir_dataset pid n_elems {
+    pa2 = sp_page_at(valpkg_sid(), 2)
+    ? pa2 == 0 -> 0
+    h = 5381
+    i = 0
+    loop {
+        when i >= n_elems { break }
+        v = fb_r32(pa2 + i * 4)
+        y = valpkg_eval_ir_one(pid, v)
+        h = (h * 33 + y) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+
+fn valpkg_seed_dataset n_elems seed {
+    pa2 = sp_page_at(valpkg_sid(), 2)
+    ? pa2 == 0 || n_elems <= 0 || n_elems > 1024 -> 0
+    i = 0
+    loop {
+        when i >= n_elems { break }
+        v = (seed + i * 193 + 31) % valpkg_mod_prime()
+        fb_w32(pa2 + i * 4, v)
+        i = i + 1
+    }
+    -> 1
+}
+
+# Ingest a semantic Wave IR package and persist it into a ValFS Q-Unit.
+fn valpkg_ingest pid seed ir_ops dep_mask rewrite_flags valfs_qid {
+    ? valpkg_mounted() == 0 || valfs_mounted() == 0 -> 0
+    ? pid < 0 || pid >= valpkg_max_pkgs() || ir_ops <= 0 || ir_ops > 32 -> 0
+
+    mp = valpkg_mod_prime()
+    ph = 5381
+    i = 0
+    loop {
+        when i >= ir_ops { break }
+        a = 3 + ((seed + i * 17) % 59)
+        b = 11 + ((seed + i * 37) % 733)
+        op = valpkg_ir_addr(pid, i)
+        fb_w32(op + 0, 1)
+        fb_w32(op + 4, a)
+        fb_w32(op + 8, b)
+        fb_w32(op + 12, rewrite_flags)
+        ph = (ph * 33 + a) % 2147483647
+        ph = (ph * 33 + b) % 2147483647
+        i = i + 1
+    }
+    ph = (ph * 33 + dep_mask) % 2147483647
+
+    path_h64 = valfs_path_hash64(9000 + pid, ph % 100000)
+    qw = valfs_qunit_write(valfs_qid, 1, path_h64, 2, ph % 100000, 1)
+    ? qw == 0 -> 0
+
+    pd = valpkg_pkg_desc(pid)
+    fb_w32(pd + 0, pid)
+    fb_w32(pd + 4, 1)
+    fb_w32(pd + 8, ph)
+    fb_w32(pd + 12, ir_ops)
+    fb_w32(pd + 16, valfs_qid)
+    fb_w32(pd + 20, dep_mask)
+    fb_w32(pd + 24, rewrite_flags)
+    fb_w64(pd + 32, path_h64)
+    fb_w32(pd + 40, qw)
+
+    valpkg_seed_dataset(64, seed + 55)
+    ref_h = valpkg_eval_ir_dataset(pid, 64)
+    fb_w32(pd + 44, ref_h)
+
+    vb = valpkg_base()
+    fb_w32(vb + 32, fb_r32(vb + 32) + 1)
+    -> ph
+}
+
+# ── 2. Hardware + Fate Profile Signature ──────────────────────────────
+# Combines live hardware CPU count, Fate bidirectional regime, compute route,
+# and GPU availability into a deterministic hw_sig.
+fn valpkg_hw_sig tier_hint {
+    cpus = fb_h_online_cpus()
+    when cpus < 1 { cpus = 1 }
+    reg = fbd_regime()
+    route = fbd_sw_compute_route()
+    gpu_on = valfs_gpu_online()
+    -> cpus * 1000 + tier_hint * 100 + reg * 10 + route + gpu_on * 10000
+}
+
+fn valpkg_find_cached pkg_hash hw_sig fate_gen {
+    i = 0
+    loop {
+        when i >= valpkg_max_arts() { break }
+        ad = valpkg_art_desc(i)
+        when fb_r32(ad + 4) == 1 && fb_r32(ad + 8) == 3 {
+            when fb_r32(ad + 16) == pkg_hash && fb_r32(ad + 20) == hw_sig && fb_r32(ad + 24) == fate_gen {
+                -> i
+            }
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn valpkg_find_active_for_pkg pid {
+    i = 0
+    loop {
+        when i >= valpkg_max_arts() { break }
+        ad = valpkg_art_desc(i)
+        when fb_r32(ad + 4) == 1 && fb_r32(ad + 8) == 3 && fb_r32(ad + 12) == pid {
+            -> i
+        }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn valpkg_alloc_art_slot {
+    i = 0
+    loop {
+        when i >= valpkg_max_arts() { break }
+        ad = valpkg_art_desc(i)
+        when fb_r32(ad + 4) == 0 || fb_r32(ad + 8) == 4 { -> i }
+        i = i + 1
+    }
+    -> 0
+}
+
+# ── 3. Algebraic Collapse Engine (4-Step mp-DoubleBuf + W^X) ───────────
+# Variant 1 (baseline): 1:1 unrolled lowered ops (stride 1, no algebraic fusion)
+# Variant 2 (SMP/SIMD): algebraic 4-op affine chain fusion
+# Variant 3 (Wide-Fused): full algebraic 32-op chain collapse to 1 single
+#   closed-form affine operator (A_total, B_total) mod mp — strictly bit-exact!
+fn valpkg_eval_plan_dataset slot plan_len n_elems {
+    pa2 = sp_page_at(valpkg_sid(), 2)
+    ? pa2 == 0 -> 0
+    mp = valpkg_mod_prime()
+    h = 5381
+    i = 0
+    loop {
+        when i >= n_elems { break }
+        x = fb_r32(pa2 + i * 4) % mp
+        k = 0
+        loop {
+            when k >= plan_len { break }
+            po = valpkg_plan_addr(slot, k)
+            a = fb_r32(po + 4)
+            b = fb_r32(po + 8)
+            x = (x * a + b) % mp
+            k = k + 1
+        }
+        h = (h * 33 + x) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+
+fn valpkg_collapse pid hw_sig fate_gen valfs_art_qid {
+    ? valpkg_mounted() == 0 || valfs_mounted() == 0 -> 0 - 1
+    ? pid < 0 || pid >= valpkg_max_pkgs() -> 0 - 1
+    pd = valpkg_pkg_desc(pid)
+    ? fb_r32(pd + 4) != 1 -> 0 - 1
+
+    vb = valpkg_base()
+    pkg_hash = fb_r32(pd + 8)
+    ir_ops = fb_r32(pd + 12)
+    ref_h = fb_r32(pd + 44)
+    mp = valpkg_mod_prime()
+
+    # Fast path: ValFS + Artifact Cache hit
+    hit_aid = valpkg_find_cached(pkg_hash, hw_sig, fate_gen)
+    when hit_aid >= 0 {
+        had = valpkg_art_desc(hit_aid)
+        ah64 = fb_r64(had + 40)
+        aqid = fb_r32(had + 32)
+        when valfs_idx_get(ah64) == aqid && valfs_qunit_read_hash(aqid) == fb_r32(had + 48) {
+            fb_w32(vb + 36, fb_r32(vb + 36) + 1)
+            fb_w32(vb + 64, fb_r32(had + 28))
+            fb_w32(vb + 68, hw_sig)
+            fb_w32(vb + 72, fate_gen)
+            -> hit_aid
+        }
+    }
+
+    fb_w32(vb + 40, fb_r32(vb + 40) + 1)
+
+    # Choose algebraic collapse variant from hw_sig / fate_gen
+    tier = (hw_sig / 100) % 10
+    variant = 1
+    group_sz = 1
+    when tier == 2 {
+        variant = 2
+        group_sz = 4
+    }
+    when tier >= 3 {
+        variant = 3
+        group_sz = ir_ops
+    }
+
+    old_aid = valpkg_find_active_for_pkg(pid)
+    cur_slot = fb_r32(vb + 76)
+    nxt_slot = 1 - (cur_slot % 2)
+    new_aid = valpkg_alloc_art_slot()
+    ad = valpkg_art_desc(new_aid)
+
+    # Step 1: PREPARE (W=1, X=0 in inactive double-buffer slot)
+    fb_w32(ad + 0, new_aid)
+    fb_w32(ad + 4, 1)
+    fb_w32(ad + 8, 1)
+    fb_w32(ad + 64, 0)
+
+    plan_len = 0
+    plan_chk = 5381
+    idx = 0
+    loop {
+        when idx >= ir_ops { break }
+        fa = 1
+        fb_c = 0
+        g = 0
+        loop {
+            when g >= group_sz || idx + g >= ir_ops { break }
+            op = valpkg_ir_addr(pid, idx + g)
+            a = fb_r32(op + 4)
+            b = fb_r32(op + 8)
+            fa = (fa * a) % mp
+            fb_c = (fb_c * a + b) % mp
+            g = g + 1
+        }
+        po = valpkg_plan_addr(nxt_slot, plan_len)
+        fb_w32(po + 0, variant)
+        fb_w32(po + 4, fa)
+        fb_w32(po + 8, fb_c)
+        fb_w32(po + 12, g)
+        plan_chk = (plan_chk * 33 + fa) % 2147483647
+        plan_chk = (plan_chk * 33 + fb_c) % 2147483647
+        plan_len = plan_len + 1
+        idx = idx + g
+    }
+
+    # Step 2: VALIDATE (bit-exact semantic equivalence + W^X seal)
+    res_h = valpkg_eval_plan_dataset(nxt_slot, plan_len, 64)
+    ? res_h != ref_h -> 0 - 1
+    fb_w32(ad + 8, 2)
+    fb_w32(ad + 64, 1)
+    fb_w32(vb + 48, fb_r32(vb + 48) + 1)
+
+    # Step 3: PUBLISH (persist to ValFS Q-Unit + advance generation)
+    art_path64 = valfs_path_hash64(9500 + pid * 16 + variant, (hw_sig + fate_gen) % 100000)
+    aqw = valfs_qunit_write(valfs_art_qid, 2, art_path64, 1, plan_chk % 100000, 1)
+    ? aqw == 0 -> 0 - 1
+
+    fb_w32(ad + 12, pid)
+    fb_w32(ad + 16, pkg_hash)
+    fb_w32(ad + 20, hw_sig)
+    fb_w32(ad + 24, fate_gen)
+    fb_w32(ad + 28, variant)
+    fb_w32(ad + 32, valfs_art_qid)
+    fb_w64(ad + 40, art_path64)
+    fb_w32(ad + 48, aqw)
+    fb_w32(ad + 52, plan_len)
+    fb_w32(ad + 56, res_h)
+    fb_w32(ad + 60, nxt_slot)
+    fb_w32(ad + 8, 3)
+
+    fb_w32(vb + 76, nxt_slot)
+    fb_w32(vb + 52, fb_r32(vb + 52) + 1)
+    fb_w32(vb + 64, variant)
+    fb_w32(vb + 68, hw_sig)
+    fb_w32(vb + 72, fate_gen)
+
+    # Step 4: RETIRE old artifact generation if superseding
+    when old_aid >= 0 && old_aid != new_aid {
+        oad = valpkg_art_desc(old_aid)
+        fb_w32(oad + 8, 4)
+        fb_w32(vb + 44, fb_r32(vb + 44) + 1)
+    }
+
+    -> new_aid
+}
+
+fn valpkg_exec pid hw_sig fate_gen valfs_art_qid iters {
+    aid = valpkg_collapse(pid, hw_sig, fate_gen, valfs_art_qid)
+    ? aid < 0 -> 0
+    ad = valpkg_art_desc(aid)
+    slot = fb_r32(ad + 60)
+    plan_len = fb_r32(ad + 52)
+    vb = valpkg_base()
+
+    t0 = bridge.ticks()
+    h = 0
+    r = 0
+    loop {
+        when r >= iters { break }
+        h = valpkg_eval_plan_dataset(slot, plan_len, 64)
+        r = r + 1
+    }
+    dt = bridge.ticks() - t0
+    when dt < 1 { dt = 1 }
+
+    fb_w32(ad + 68, dt)
+    fb_w32(vb + 56, dt)
+    fb_w32(vb + 60, h)
+    fr_report_usage(valpkg_mod_id(), plan_len, dt, 0)
+    fbd_report_hw(valpkg_fbd_slot(), valpkg_mod_id(), dt, dt, 80, 0, iters * 64)
+    -> h
+}

@@ -1,8 +1,8 @@
 # Val-OS
 
-当前 A 测发布版本：**Val-OS v0.1.0-alpha.4**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.5**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
 
-Val-OS v0.1.0-alpha.4 新增 `val/valfs.wave`（`mod_id=14`、`Space sid=16`、`0x2F5E000..0x2F5EFFF`）与无界 `m_log2_x1000` 固定点对数算子：落地零硬编码自适应维度 `Space` 引擎（`sp_analyze_dim`，按无标签观测轨迹自动推导无上限有效维度 `d_eff` 并动态升维/降维折叠坐标基）、两层四元原生文件系统 `ValFS`（外层 `ValPool` 支持本地多盘无单盘上限条带 `POOL_FIXED` 与可移动盘强制自包含隔离 `POOL_REMOVABLE` + FAT32 兼容适配器；内层 `Q-Unit` 提供双缓冲 CoW 超级块回滚与 O(1) 64 位路径哈希直达索引），以及 Fate 纯代数异构融合双加速检索（CPU 4 核 SMP + 宿主 RTX 4090 CUDA 无预设分工自适应收敛分派比 `alpha`，`[35] fate_space_valfs`）。`val/compat.wave` 保持默认未加载（`pre_off=1`），第 3 层动态代码热特化保持**默认关闭**（`l3_off=1`）。
+Val-OS v0.1.0-alpha.5 新增两大原生系统组件：`val/valpkg.wave`（`mod_id=15`、`Space sid=17`、`0x2F5F000..0x2F5F7FF`）实现 Wave 语义包与按硬件/Fate 画像就地坍缩存储（`ValPkg`，基于 `ValFS Q-Unit` 持久化、4 步 `P-DoubleBuf` 与 W^X 封存，支持缓存命中直达与画像演进自动重坍缩，`[36] fate_valpkg_collapse`）；`val/chronicle.wave`（`mod_id=16`、`Space sid=18`、`0x2F5F800..0x2F5FEFF`）实现全局因果快照与按世代时间旅行（`Fate Chronicle`，将 `ValFS` CoW 超级块/Q-Unit、`FateBus`/`fate_bidir` 策略与 `Space` 自适应维度绑定为带 `Cert-Block` 摘要的因果帧，支持多域复合故障原子回滚与前向重放，`[37] fate_chronicle_timetravel`）；同步将 `fate_bidir` 双向意图/硬件遥测槽位零重叠扩展至 16 槽。此前 Val-OS v0.1.0-alpha.4 新增 `val/valfs.wave`（`mod_id=14`、`Space sid=16`、`0x2F5E000..0x2F5EFFF`）与无界 `m_log2_x1000` 固定点对数算子：落地零硬编码自适应维度 `Space` 引擎（`sp_analyze_dim`，按无标签观测轨迹自动推导无上限有效维度 `d_eff` 并动态升维/降维折叠坐标基）、两层四元原生文件系统 `ValFS`（外层 `ValPool` 支持本地多盘无单盘上限条带 `POOL_FIXED` 与可移动盘强制自包含隔离 `POOL_REMOVABLE` + FAT32 兼容适配器；内层 `Q-Unit` 提供双缓冲 CoW 超级块回滚与 O(1) 64 位路径哈希直达索引），以及 Fate 纯代数异构融合双加速检索（CPU 4 核 SMP + 宿主 RTX 4090 CUDA 无预设分工自适应收敛分派比 `alpha`，`[35] fate_space_valfs`）。`val/compat.wave` 保持默认未加载（`pre_off=1`），第 3 层动态代码热特化保持**默认关闭**（`l3_off=1`）。
 
 Val-OS 是自己的独立操作系统，用 Wave 编写。它不是 Linux。系统源码里的条件返回写成 `? cond -> expr`。默认产物是 QEMU 镜像：BIOS 引导后由 Wave 完成 init、登录和 shell。`exit` 回到登录，系统继续运行。默认实施路线见 [`docs/ROUTE.md`](docs/ROUTE.md)：改 Wave 系统，编译镜像，再在 QEMU 里跑 `check.ps1`。当前已经具备的功能见 [`docs/FEATURES.md`](docs/FEATURES.md)。
 
