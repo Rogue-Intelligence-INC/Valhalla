@@ -57,7 +57,7 @@ flowchart LR
 
 1. [`USER_AND_DEV_MANUAL.md`](USER_AND_DEV_MANUAL.md) §5–§8：系统内编译、命令、模块接入、应用打包。
 2. [`MODULE_INVENTORY.md`](MODULE_INVENTORY.md)：应用运行时、IME、渲染相关模块。
-3. Wave v0.1.0-alpha.1 语言细节以 `wave-stage0/docs/WAVE_0_1_ALPHA_1_SPEC.md` 为准。端内 `wavec.wave` 目前不支持 `struct`、作用域 `fate { ... }` 与 `opgroup`。
+3. Wave v0.1.0-alpha.1 语言细节以 `wave-stage0/docs/WAVE_0_1_ALPHA_1_SPEC.md` 为准。端内 `/wavec.wave` 已完整自举 `struct`、作用域 `fate { ... }` 与 `opgroup` 等全部 Wave v0.1.0-alpha.1 语法（见 `[31] fate_wavec_selfhost`）。
 
 ### 2.4 验证与运维
 

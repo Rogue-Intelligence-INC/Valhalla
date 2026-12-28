@@ -245,6 +245,6 @@ sequenceDiagram
 ## 10. 当前边界
 
 - 自适应生成的驱动是“读取并回报实时 id”的探测型驱动，用于证明设备可达并建立绑定；它不是完整的设备功能驱动。
-- 端内编译依赖卷上的 `/wavec.wave`，其 Wave v0.1.0-alpha.1 支持范围见 `wave-stage0/docs/WAVE_0_1_ALPHA_1_SPEC.md`（不含 `struct`、作用域 `fate`、`opgroup`）。
+- 端内编译依赖卷上的 `/wavec.wave`，其 Wave v0.1.0-alpha.1 支持范围见 `wave-stage0/docs/WAVE_0_1_ALPHA_1_SPEC.md`（端内 `/wavec.wave` 已完整覆盖 `struct`、作用域 `fate { ... }` 与 `opgroup`）。
 - 未知设备的端到端闭环已由 `[32] fate_unknown_hw_closed_loop`（`ad33770`）实测通过：未知 PCI `edu` 发现 → 自动生成 1,019 B Wave v0.1.0-alpha.1 驱动 → 端内 `/wavec.wave` 编译并在 Ring-3 运行 → `fate_registry` 纳入、预算调优（390 → 454）、故障自愈与 `fr_deregister` 零残留注销 → `mmu_core`、`space.wave`、`fate_domain` / `rights` 隔离验证。实测行见 [`BENCHMARK_AND_VERIFICATION.md`](BENCHMARK_AND_VERIFICATION.md) §6.4。
 - `ad33770` 在 `val/fate_registry.wave` 新增 `fr_deregister(mod_id)`：找到登记项后，若其已纳入调度则链接计数减 1，把其后的描述符（128 B）与观测记录（256 B）依次前移，清零末尾槽位并把登记计数减 1；成功返回 1，未找到返回 0。
