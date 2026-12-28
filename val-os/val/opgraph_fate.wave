@@ -915,3 +915,350 @@ fn opg_publish inv {
 fn opg_nodes_before_get -> opg_nodes_before
 fn opg_nodes_after_get -> opg_nodes_after
 
+
+# ---------------------------------------------------------------------------
+# Stage 11A: Fate-controlled whole-graph fused CUDA batch (host op 10) and real
+# inf-vein subgraph offload (host op 11), plus Fate cost-model backend selection.
+# Telemetry: 0x2F03300+36..+68 (Stage 10 owns +0..+32).
+# ---------------------------------------------------------------------------
+opg_fg_rpcs = 0
+opg_fg_hash = 0
+opg_fg_sum = 0
+opg_fg_dot = 0
+opg_fg_ok = 0
+opg_fg_launch = 0
+opg_fg_tag = 0
+opg_fg_fallback = 0
+opg_fg_zeroed = 0
+opg_fg_desc_ok = 0
+
+opg_vo_rpcs = 0
+opg_vo_hash = 0
+opg_vo_sum = 0
+opg_vo_dot = 0
+opg_vo_ok = 0
+opg_vo_real = 0
+opg_vo_zeroed = 0
+opg_vo_tag = 0
+opg_vo_unload = 0
+opg_vo_rec = 0
+opg_vo_rec_hash = 0
+opg_vo_rec_ok = 0
+
+opg_cost_legacy = 0
+opg_cost_fused = 0
+opg_cost_smp = 0
+opg_cost_vein = 0
+opg_speedup_x10 = 0
+opg_offload_backend = 0
+opg_sel_gen = 0
+opg_legacy_rpcs = 0
+
+# Build the compact chain descriptor from the fused plan. -> descriptor or -1.
+fn opg_chain_desc {
+    ? opg_chain_len < 1 || opg_chain_len > 8 -> 0 - 1
+    d = 0
+    mul = 1
+    s = 0
+    loop {
+        when s >= opg_chain_len { break }
+        op = opg_cget(s, 0)
+        ? op < OPG_ADD() || op > OPG_MUL() -> 0 - 1
+        rt = opg_cget(s, 1)
+        rhs = rt
+        when rt == 0 - 2 { rhs = 3 }
+        ? rhs < 0 || rhs > 3 -> 0 - 1
+        d = d + (op + rhs * 16) * mul
+        mul = mul * 256
+        s = s + 1
+    }
+    left = opg_cget(0, 2)
+    ? left < 0 || left > 2 -> 0 - 1
+    -> d
+}
+fn opg_chain_left -> opg_cget(0, 2)
+
+# Zero the output tensor and reductions before an offload call.
+fn opg_zero_outputs {
+    i = 0
+    loop {
+        when i >= opg_n() { break }
+        opg_tset(5, i, 0)
+        i = i + 1
+    }
+    opg_tset(6, 0, 0)
+    opg_tset(7, 0, 0)
+    -> 1
+}
+fn opg_outputs_zeroed {
+    i = 0
+    loop {
+        when i >= opg_n() { break }
+        ? opg_tget(5, i) != 0 -> 0
+        i = i + 1
+    }
+    ? opg_tget(6, 0) != 0 || opg_tget(7, 0) != 0 -> 0
+    -> 1
+}
+
+# Pack header + inputs for a graph job. -> request length or -1 when a value does not fit.
+fn opg_graph_pack op {
+    n = opg_n()
+    desc = opg_chain_desc()
+    ? desc < 0 -> 0 - 1
+    i = 0
+    loop {
+        when i >= 8 { break }
+        poke(rtx_gpk + i, peek(rtx_magic + i))
+        i = i + 1
+    }
+    poke32(rtx_gpk + 8, op)
+    poke32(rtx_gpk + 12, n)
+    poke32(rtx_gpk + 16, opg_chain_left())
+    poke32(rtx_gpk + 20, opg_chain_len)
+    poke64(rtx_gpk + 24, desc)
+    poke64(rtx_gpk + 32, 0)
+    rtx_gzero()
+    i = 0
+    loop {
+        when i >= n { break }
+        a = opg_tget(0, i)
+        b = opg_tget(1, i)
+        c = opg_tget(2, i)
+        ? a < 0 || a > 31 || b < 0 || b > 31 || c < 0 || c > 15 -> 0 - 1
+        rtx_put_bits(i * 14, 5, a)
+        rtx_put_bits(i * 14 + 5, 5, b)
+        rtx_put_bits(i * 14 + 10, 4, c)
+        i = i + 1
+    }
+    inb = rtx_gin_bytes(n)
+    i = 0
+    loop {
+        when i >= inb { break }
+        poke(rtx_gpk + 40 + i, peek(rtx_gbytes + i))
+        i = i + 1
+    }
+    -> 40 + inb
+}
+
+# One graph round-trip to the host. On success the guest output tensor is filled
+# strictly from the host response. -> 1 on success.
+fn opg_graph_rpc op {
+    reqlen = opg_graph_pack(op)
+    ? reqlen < 0 -> 0
+    ? syscall.hw(50, 0, 0) < 0 -> 0
+    n = opg_n()
+    need = 48 + rtx_gout_bytes(n)
+    slot = rtx_slot
+    when slot < 0 { slot = syscall.hw(56, 167772674, 5577) }
+    ? slot < 0 -> 0
+    rtx_present = 1
+    rc = rtx_graph_send(slot, reqlen, need)
+    when rc == 0 && rtx_slot < 0 {
+        slot = syscall.hw(56, 167772674, 5577)
+        when slot >= 0 { rc = rtx_graph_send(slot, reqlen, need) }
+    }
+    ? rc != 1 -> 0
+    ? peek64(rtx_rx + 40) != op -> 0
+    # Unpack the host output tensor into tensor 5.
+    i = 0
+    loop {
+        when i >= rtx_gout_bytes(n) { break }
+        poke(rtx_gbytes + i, peek(rtx_rx + 48 + i))
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= n { break }
+        opg_tset(5, i, rtx_get_bits(i * 10, 10))
+        i = i + 1
+    }
+    opg_tset(6, 0, peek64(rtx_rx + 16))
+    opg_tset(7, 0, peek64(rtx_rx + 24))
+    rtx_g_sum = peek64(rtx_rx + 16)
+    rtx_g_dot = peek64(rtx_rx + 24)
+    rtx_g_launch = peek64(rtx_rx + 32)
+    rtx_g_tag = peek64(rtx_rx + 40)
+    -> 1
+}
+
+# Part 1: whole-graph fused CUDA batch on the host RTX 4090.
+fn opg_run_cuda_fused_graph {
+    opg_fg_ok = 0
+    opg_fg_fallback = 0
+    rtx_g_rpcs = 0
+    opg_zero_outputs()
+    opg_fg_zeroed = opg_outputs_zeroed()
+    rc = opg_graph_rpc(10)
+    opg_fg_rpcs = rtx_g_rpcs
+    when rc == 1 {
+        opg_fg_launch = rtx_g_launch
+        opg_fg_tag = rtx_g_tag
+        opg_fg_sum = opg_tget(6, 0)
+        opg_fg_dot = opg_tget(7, 0)
+        opg_fg_hash = opg_result_hash()
+        when opg_fg_hash == opg_base_hash && opg_fg_sum == 27166 && opg_fg_dot == 16920 && opg_fg_tag == 10 { opg_fg_ok = 1 }
+    }
+    when opg_fg_ok == 0 {
+        # Automatic fallback: legacy per-op CUDA path (which itself falls back to CPU).
+        opg_fg_fallback = 1
+        opg_cuda_dispatch()
+        opg_fg_hash = opg_cuda_hash
+        opg_fg_sum = opg_tget(6, 0)
+        opg_fg_dot = opg_tget(7, 0)
+    }
+    -> opg_fg_ok
+}
+
+# Part 2: real inf-vein subgraph offload. The host inf-vein engine computes the
+# subgraph output; the guest only unpacks the response.
+fn opg_vein_subgraph {
+    rtx_g_rpcs = 0
+    opg_zero_outputs()
+    z = opg_outputs_zeroed()
+    rc = opg_graph_rpc(11)
+    ok = 0
+    h = 0
+    when rc == 1 && rtx_g_tag == 11 {
+        h = opg_result_hash()
+        when h == opg_base_hash && opg_tget(6, 0) == 27166 && opg_tget(7, 0) == 16920 { ok = 1 }
+    }
+    -> ok * 10 + z
+}
+
+fn opg_run_vein_offload {
+    llm_infvein_reserve()
+    opg_vein_engine = llm_passive_discover()
+    r = opg_vein_subgraph()
+    opg_vo_ok = r / 10
+    opg_vo_zeroed = r % 10
+    opg_vo_rpcs = rtx_g_rpcs
+    opg_vo_tag = rtx_g_tag
+    opg_vo_hash = 0
+    opg_vo_sum = 0
+    opg_vo_dot = 0
+    when opg_vo_ok == 1 {
+        opg_vo_hash = opg_result_hash()
+        opg_vo_sum = opg_tget(6, 0)
+        opg_vo_dot = opg_tget(7, 0)
+    }
+    opg_vo_real = 0
+    when opg_vo_ok == 1 && opg_vo_zeroed == 1 && opg_vo_rpcs == 1 { opg_vo_real = 1 }
+    # Dynamic unload + restart recovery through the Stage 8B inf-vein lifecycle.
+    llm_state_init()
+    h0 = llm_forward_step()
+    llm_checkpoint_save()
+    llm_dynamic_unload()
+    opg_vo_unload = 0
+    when llm_state_of() == 0 { opg_vo_unload = 1 }
+    rc = llm_restart_recover()
+    opg_vo_rec = 0
+    when rc == 1 && llm_state_of() == 1 && llm_last_hash() == h0 { opg_vo_rec = 1 }
+    # Post-recovery subgraph offload must still match.
+    r2 = opg_vein_subgraph()
+    opg_vo_rec_hash = 0
+    when r2 / 10 == 1 { opg_vo_rec_hash = opg_result_hash() }
+    opg_vo_rec_ok = 0
+    when opg_vo_rec == 1 && opg_vo_unload == 1 && opg_vo_rec_hash == opg_base_hash { opg_vo_rec_ok = 1 }
+    -> opg_vo_real
+}
+
+# Fate cost model: measure each valid backend, publish the cheapest through a
+# P-DoubleBuf style plan (prepare -> validate -> publish(gen+1) -> retire).
+buf opg_sel 64
+opg_sel_active = 0
+opg_sel_retired = 0
+
+fn opg_sel_set s f v {
+    poke32(opg_sel + (s * 3 + f) * 4, v)
+    -> 0
+}
+fn opg_sel_publish b cost {
+    ? b != 2 && b != 4 && b != 5 && b != 6 -> 0
+    old = opg_sel_active
+    nx = 1 - old
+    g = opg_sel_gen + 1
+    opg_sel_set(nx, 0, b)
+    opg_sel_set(nx, 1, cost)
+    opg_sel_set(nx, 2, g)
+    opg_sel_active = nx
+    opg_sel_gen = g
+    opg_sel_set(old, 2, 0)
+    opg_sel_retired = opg_sel_retired + 1
+    opg_offload_backend = b
+    -> g
+}
+
+fn opg_ticks_delta t0 {
+    dt = bridge.ticks() - t0
+    when dt < 1 { dt = 1 }
+    -> dt
+}
+
+fn opg_cost_select {
+    # legacy per-op CUDA
+    t0 = bridge.ticks()
+    opg_cuda_dispatch()
+    opg_cost_legacy = opg_ticks_delta(t0)
+    opg_legacy_rpcs = opg_cuda_jobs
+    leg_ok = 0
+    when opg_cuda_live == 1 && opg_cuda_hash == opg_base_hash { leg_ok = 1 }
+    # fused whole-graph CUDA
+    t0 = bridge.ticks()
+    opg_run_cuda_fused_graph()
+    opg_cost_fused = opg_ticks_delta(t0)
+    # SMP
+    t0 = bridge.ticks()
+    smp_ok = opg_smp_dispatch(16)
+    opg_cost_smp = opg_ticks_delta(t0)
+    smp_valid = 0
+    when smp_ok == 1 && opg_smp_hash == opg_base_hash { smp_valid = 1 }
+    # inf-vein subgraph
+    t0 = bridge.ticks()
+    opg_zero_outputs()
+    vr = opg_vein_subgraph()
+    opg_cost_vein = opg_ticks_delta(t0)
+    vein_valid = vr / 10
+
+    best = 0
+    bc = 0
+    when leg_ok == 1 {
+        best = 6
+        bc = opg_cost_legacy
+    }
+    when smp_valid == 1 && (best == 0 || opg_cost_smp < bc) {
+        best = 2
+        bc = opg_cost_smp
+    }
+    when vein_valid == 1 && (best == 0 || opg_cost_vein < bc) {
+        best = 5
+        bc = opg_cost_vein
+    }
+    when opg_fg_ok == 1 && (best == 0 || opg_cost_fused <= bc) {
+        best = 4
+        bc = opg_cost_fused
+    }
+    opg_sel_gen = 0
+    opg_sel_active = 0
+    opg_sel_retired = 0
+    opg_offload_backend = 0
+    when best != 0 { opg_sel_publish(best, bc) }
+    opg_speedup_x10 = 0
+    when opg_cost_fused > 0 { opg_speedup_x10 = opg_cost_legacy * 10 / opg_cost_fused }
+    -> best
+}
+
+fn opg_publish_11a inv {
+    ready = 0
+    when opg_fg_ok == 1 && opg_vo_real == 1 { ready = 1 }
+    fd_w32(opg_fb_base() + 36, ready)
+    fd_w32(opg_fb_base() + 40, opg_fg_rpcs)
+    fd_w32(opg_fb_base() + 44, opg_legacy_rpcs)
+    fd_w32(opg_fb_base() + 48, opg_speedup_x10)
+    fd_w32(opg_fb_base() + 52, opg_fg_ok)
+    fd_w32(opg_fb_base() + 56, opg_vo_real)
+    fd_w32(opg_fb_base() + 60, opg_vo_rec_ok)
+    fd_w32(opg_fb_base() + 64, opg_offload_backend)
+    fd_w32(opg_fb_base() + 68, inv)
+    -> ready
+}

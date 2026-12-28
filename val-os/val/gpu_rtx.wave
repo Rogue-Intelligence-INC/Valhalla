@@ -9,7 +9,7 @@ use val/fate_domain
 use val/gpu_hw
 use val/gpu_equiv
 
-buf rtx_rx 256
+buf rtx_rx 512
 buf rtx_magic 8
 rtx_present = 0
 rtx_ok = 0
@@ -41,7 +41,7 @@ fn rtx_recv slot need {
             syscall.hw(63, slot, 0)
             i = 0
             loop {
-                when i >= rc || got >= 256 { break }
+                when i >= rc || got >= 512 { break }
                 poke(rtx_rx + got, peek(262144 + i))
                 got = got + 1
                 i = i + 1
@@ -432,5 +432,116 @@ fn gpu_rtx_mul pa pb n dst {
     rtx_copy(pb, rtx_inb, n)
     ? gpu_rtx_run(3, n) != 1 -> 0
     rtx_copy(rtx_rx + 48, dst, n)
+    -> 1
+}
+
+
+# ---------------------------------------------------------------------------
+# Stage 11A: whole-graph fused CUDA batch (op 10) and inf-vein subgraph (op 11).
+# One TCP round-trip carries the compact fused-chain descriptor (in the WAVEGPUJ
+# header) plus the three input tensors; the host returns the output tensor,
+# sum and dot. The guest TCP mailbox is 512 B, so tensors travel bit-packed:
+#   inputs  per element 14 bits: t0 (5) | t1 (5) | t2 (4), least-significant bit first
+#   output  per element 10 bits
+# Packing uses only integer *, / and % (no bitwise operators).
+# ---------------------------------------------------------------------------
+buf rtx_gpk 512
+buf rtx_gbytes 512
+rtx_g_rpcs = 0
+rtx_g_sum = 0
+rtx_g_dot = 0
+rtx_g_tag = 0
+rtx_g_launch = 0
+rtx_g_n = 0
+
+fn rtx_pow2 k {
+    p = 1
+    i = 0
+    loop {
+        when i >= k { break }
+        p = p * 2
+        i = i + 1
+    }
+    -> p
+}
+fn rtx_gzero {
+    i = 0
+    loop {
+        when i >= 512 { break }
+        poke(rtx_gbytes + i, 0)
+        i = i + 1
+    }
+    -> 0
+}
+# Write 'w' bits of v at bit position 'bit' of rtx_gbytes.
+fn rtx_put_bits bit w v {
+    i = 0
+    loop {
+        when i >= w { break }
+        b = bit + i
+        when (v / rtx_pow2(i)) % 2 == 1 {
+            poke(rtx_gbytes + b / 8, peek(rtx_gbytes + b / 8) + rtx_pow2(b % 8))
+        }
+        i = i + 1
+    }
+    -> 0
+}
+fn rtx_get_bits bit w {
+    v = 0
+    i = 0
+    loop {
+        when i >= w { break }
+        b = bit + i
+        when (peek(rtx_gbytes + b / 8) / rtx_pow2(b % 8)) % 2 == 1 { v = v + rtx_pow2(i) }
+        i = i + 1
+    }
+    -> v
+}
+fn rtx_gin_bytes n -> (n * 14 + 7) / 8
+fn rtx_gout_bytes n -> (n * 10 + 7) / 8
+
+# Receive exactly 'need' bytes into rtx_rx (capacity 512), across TCP segments.
+fn rtx_recv_all slot need {
+    got = 0
+    tries = 0
+    idle = 0
+    loop {
+        when got >= need || tries >= 64 || idle >= 4 { break }
+        rc = syscall.hw(58, slot, 3000)
+        when rc <= 0 { idle = idle + 1 } otherwise {
+            idle = 0
+            syscall.hw(63, slot, 0)
+            i = 0
+            loop {
+                when i >= rc || got >= 512 { break }
+                poke(rtx_rx + got, peek(262144 + i))
+                got = got + 1
+                i = i + 1
+            }
+        }
+        tries = tries + 1
+    }
+    -> got
+}
+
+# Send one graph job. Request bytes (header + packed inputs) are in rtx_gpk, length reqlen.
+# Response lands in rtx_rx. -> 1 on ok+used.
+fn rtx_graph_send slot reqlen need {
+    i = 0
+    loop {
+        when i >= reqlen { break }
+        poke(262144 + i, peek(rtx_gpk + i))
+        i = i + 1
+    }
+    got = 0
+    when syscall.hw(57, slot, reqlen) == reqlen { got = rtx_recv_all(slot, need) }
+    when got < need {
+        rtx_drop(slot)
+        -> 0
+    }
+    rtx_slot = slot
+    rtx_cmds = rtx_cmds + 1
+    rtx_g_rpcs = rtx_g_rpcs + 1
+    ? peek64(rtx_rx) != 0x5255504745564157 || peek32(rtx_rx + 8) != 1 || peek32(rtx_rx + 12) != 1 -> 0
     -> 1
 }

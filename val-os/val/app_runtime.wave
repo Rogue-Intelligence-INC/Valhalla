@@ -2170,6 +2170,88 @@ fn bench_28_opgraph_dispatch fail {
     -> bench_pf(ok28, 28, fail)
 }
 
+
+# [29] fate_opgraph_offload: Stage 11A host RTX 4090 whole-graph fused CUDA batch
+# (1 RPC) and real inf-vein subgraph offload, with Fate cost-model selection.
+fn bench_29_opgraph_offload fail {
+    saved29 = val_uid
+    val_uid = 0
+    when peek64(rtx_magic) == 0 { poke64(rtx_magic, 0x4A55504745564157) }
+    al29 = opg_scratch_alloc()
+    opg_build_reference()
+    opg_fill_inputs()
+    opg_exec_cpu(opg_n())
+    base29 = opg_result_hash()
+    opg_base_hash = base29
+    opg_fuse_pass()
+    desc29 = opg_chain_desc()
+    # Legacy per-op CUDA reference cost baseline is measured inside cost select.
+    fg29 = opg_run_cuda_fused_graph()
+    fgrpcs29 = opg_fg_rpcs
+    fghash29 = opg_fg_hash
+    fgsum29 = opg_fg_sum
+    fgdot29 = opg_fg_dot
+    vo29 = opg_run_vein_offload()
+    best29 = opg_cost_select()
+    rel29 = opg_scratch_release()
+    smpmagic29 = peek32(0x2F03C00 - abi_data())
+    inv29 = 0
+    when al29 != 1 || rel29 != 1 { inv29 = 1 }
+    when base29 != 1978093118 { inv29 = 1 }
+    when fg29 != 1 || fgrpcs29 != 1 || fghash29 != base29 { inv29 = 1 }
+    when fgsum29 != 27166 || fgdot29 != 16920 { inv29 = 1 }
+    when vo29 != 1 || opg_vo_hash != base29 || opg_vo_rec_ok != 1 { inv29 = 1 }
+    when best29 == 0 { inv29 = 1 }
+    ready29 = opg_publish_11a(inv29)
+    smpint29 = 0
+    when smpmagic29 == 1465082681 && peek32(0x2F03C00 - abi_data()) == smpmagic29 && sw_r(4) == 0 { smpint29 = 1 }
+    ro29 = 1
+    us29 = bench_used()
+    cl29 = app_bg_clean()
+    val_uid = saved29
+    bench_lv("  [29] fate_opgraph_offload base=", base29)
+    bench_lv(" desc=", desc29)
+    bench_lv(" cuda_fused_rpcs=", fgrpcs29)
+    bench_lv(" cuda_legacy_rpcs=", opg_legacy_rpcs)
+    bench_lv(" fused_cuda_hash=", fghash29)
+    bench_lv(" fused_ok=", fg29)
+    bench_lv(" fused_launch=", opg_fg_launch)
+    bench_lv(" fused_fallback=", opg_fg_fallback)
+    bench_lv(" zeroed=", opg_fg_zeroed)
+    bench_lv(" sum=", fgsum29)
+    bench_lv(" dot=", fgdot29)
+    bench_lv(" vein_real_offload=", opg_vo_real)
+    bench_lv(" vein_rpcs=", opg_vo_rpcs)
+    bench_lv(" vein_zeroed=", opg_vo_zeroed)
+    bench_lv(" vein_tag=", opg_vo_tag)
+    bench_lv(" vein_offload_hash=", opg_vo_hash)
+    bench_lv(" vein_sum=", opg_vo_sum)
+    bench_lv(" vein_dot=", opg_vo_dot)
+    bench_lv(" vein_unload=", opg_vo_unload)
+    bench_lv(" vein_rec=", opg_vo_rec)
+    bench_lv(" vein_rec_hash=", opg_vo_rec_hash)
+    bench_lv(" vein_rec_ok=", opg_vo_rec_ok)
+    bench_lv(" cost_legacy=", opg_cost_legacy)
+    bench_lv(" cost_fused=", opg_cost_fused)
+    bench_lv(" cost_smp=", opg_cost_smp)
+    bench_lv(" cost_vein=", opg_cost_vein)
+    bench_lv(" speedup_x10=", opg_speedup_x10)
+    bench_lv(" active_offload_backend=", opg_offload_backend)
+    bench_lv(" sel_gen=", opg_sel_gen)
+    bench_lv(" ready=", ready29)
+    bench_lv(" smp_intact=", smpint29)
+    bench_lv(" scratch=", al29)
+    bench_lv("/", rel29)
+    bench_lv(" inv=", inv29)
+    bench_ruc(ro29, us29, cl29)
+    ok29 = 1
+    when inv29 != 0 || ro29 != 1 || us29 != 0 || cl29 != 1 { ok29 = 0 }
+    when fb_r32(opg_fb_base() + 36) != 1 || fb_r32(opg_fb_base() + 40) != 1 || fb_r32(opg_fb_base() + 52) != 1 { ok29 = 0 }
+    when fb_r32(opg_fb_base() + 56) != 1 || fb_r32(opg_fb_base() + 60) != 1 || fb_r32(opg_fb_base() + 68) != 0 { ok29 = 0 }
+    when smpint29 != 1 { ok29 = 0 }
+    -> bench_pf(ok29, 29, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -3272,6 +3354,7 @@ fn alg_bench {
     fail = bench_26_hot_update(fail)
     fail = bench_27_smp_net_dma(fail)
     fail = bench_28_opgraph_dispatch(fail)
+    fail = bench_29_opgraph_offload(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"
