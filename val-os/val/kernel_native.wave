@@ -72,13 +72,23 @@ fn kn_echo ch {
     -> 0
 }
 
+
+# Stage 8A: live USB DMA addresses published by val/hw.wave on FateBus
+# 0x2F03800 +856 event ring, +860 keyboard report, +864 endpoint ring arena.
+fn kn_usb_evt -> peek32(0x2F03800 - abi_data() + 856)
+fn kn_usb_rep_base -> peek32(0x2F03800 - abi_data() + 860)
+fn kn_usb_rings -> peek32(0x2F03800 - abi_data() + 864)
+
 fn kn_usb_requeue ctx {
     slot = peek32(0x3088)
     dci = peek32(0x308c)
     idx = peek32(0x30ac)
     cycle = peek32(0x30b0)
     ? slot == 0 || dci == 0 -> 0
-    ring = 0x1480000 + (slot * 32 + dci) * 256
+    rings = kn_usb_rings()
+    repb = kn_usb_rep_base()
+    ? rings == 0 || repb == 0 -> 0
+    ring = rings + (slot * 32 + dci) * 256
     writer = kn_ref(ctx, 0)
     when idx == 15 {
         trb = ring + 240
@@ -90,7 +100,7 @@ fn kn_usb_requeue ctx {
         cycle = 1 - cycle
     }
     trb = ring + idx * 16
-    bare.call(writer, trb, 0x1451000)
+    bare.call(writer, trb, repb)
     bare.call(writer, trb + 4, 0)
     bare.call(writer, trb + 8, 8)
     bare.call(writer, trb + 12, 1056 + cycle)
@@ -102,12 +112,14 @@ fn kn_usb_requeue ctx {
 fn kn_usb_poll ctx {
     ? peek32(0x3090) != 1 -> 0
     rt = peek64(0x309c)
+    evt = kn_usb_evt()
+    ? evt == 0 -> 0
     idx = peek32(0x30a4)
     cycle = peek32(0x30a8)
     n = 0
     loop {
         ? n >= 16 -> 0
-        trb = 0x1442000 + idx * 16
+        trb = evt + idx * 16
         ctrl = bare.call(kn_ref(ctx, 1), trb + 12)
         ? ctrl % 2 != cycle -> 0
         typ = ctrl / 1024 % 64
@@ -119,7 +131,7 @@ fn kn_usb_poll ctx {
             idx = 0
             cycle = 1 - cycle
         }
-        bare.call(kn_ref(ctx, 2), rt + 56, 0x1442008 + idx * 16)
+        bare.call(kn_ref(ctx, 2), rt + 56, evt + 8 + idx * 16)
         poke32(0x30a4, idx)
         poke32(0x30a8, cycle)
         when typ == 32 && slot == peek32(0x3088) && dci == peek32(0x308c) { kn_usb_requeue(ctx) }
@@ -130,7 +142,9 @@ fn kn_usb_poll ctx {
 fn kn_usb_key ctx {
     kn_usb_poll(ctx)
     ? peek32(0x3088) == 0 -> 0 - 1
-    rep = 0x1451000 - abi_data()
+    repb = kn_usb_rep_base()
+    ? repb == 0 -> 0 - 1
+    rep = repb - abi_data()
     key = peek(rep + 2)
     mods = peek(rep)
     prev = kn_ref(ctx, 3) - abi_data()

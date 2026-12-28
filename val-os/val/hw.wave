@@ -182,22 +182,41 @@ fn hw_u32le b off {
 
 
 
-# Architecture-managed DMA pool (0x1436000..0x143FFFF). Drivers ask for pages;
-# the pool owns the physical range and hands out aligned bases.
+# Architecture-managed DMA pool. Stage 8A: the bump allocator owns the whole
+# managed span 0x1400000..0x1600000 and grows downward from the top, so every
+# named legacy region, the VirtIO-GPU rings, and audio.wave receive freshly
+# allocated, hardware-aligned bases (never the legacy fixed slots).
 dma_bump = 0
+dma_pool_allocs = 0
 
-fn dma_pool_base -> 21192704
-fn dma_pool_end -> 21233664
+fn dma_span_base -> 20971520
+fn dma_span_end -> 23068672
+
+fn dma_pool_base -> dma_span_base()
+fn dma_pool_end -> dma_span_end()
+
+fn dma_align_down v al {
+    ? al <= 1 -> v
+    -> v - v % al
+}
+
+# Allocate n bytes with alignment al (power of two) from the top of the span.
+fn dma_alloc_aligned n al {
+    ? n <= 0 -> 0
+    when al < 4096 { al = 4096 }
+    when dma_bump == 0 { dma_bump = dma_pool_end() }
+    a = dma_align_down(dma_bump - n, al)
+    ? a < dma_pool_base() -> 0
+    dma_bump = a
+    dma_pool_allocs = dma_pool_allocs + 1
+    hw_zero(a, n)
+    -> a
+}
 
 fn dma_alloc_pages n {
     ? n <= 0 -> 0
-    when dma_bump == 0 { dma_bump = dma_pool_base() }
-    a = dma_bump
-    need = n * 4096
-    ? a + need > dma_pool_end() -> 0
-    dma_bump = a + need
-    hw_zero(a, need)
-    dma_mark(8)
+    a = dma_alloc_aligned(n * 4096, 4096)
+    when a != 0 { dma_mark(8) }
     -> a
 }
 
@@ -295,12 +314,11 @@ fn fq_wait_used {
 use val/alg_group
 use val/fate_bus
 
-fn dma_span_base -> 20971520
-fn dma_span_end -> 23068672
 fn dma_ser_ep -> 700
 
-# Named legacy regions (architecture-owned placement).
-fn dma_rg_base id {
+# Legacy fixed slots (Stage 7A placement). Kept only as the reference used to
+# prove that every live region has been dynamically relocated away from them.
+fn dma_rg_legacy id {
     ? id == 1 -> 20971520
     ? id == 2 -> 21037056
     ? id == 3 -> 21102592
@@ -338,6 +356,15 @@ fn dma_rg_len id {
     -> 0
 }
 
+# Hardware alignment: AHCI command list 1 KiB, NVMe queues 4 KiB, AC97 BDL
+# 8 B, xHCI rings/contexts 64 B, and xHCI transfer-ring segments must not
+# cross a 64 KiB boundary, so the endpoint-ring arena (15) is 64 KiB aligned.
+fn dma_rg_align id {
+    ? id == 15 -> 65536
+    ? id == 13 -> 65536
+    -> 4096
+}
+
 fn dma_rg_owner id {
     ? id >= 1 && id <= 3 -> 2
     ? id == 4 || id == 5 -> 1
@@ -345,6 +372,7 @@ fn dma_rg_owner id {
     -> 0
 }
 
+buf dma_rg_addr 64
 buf dma_rg_claimed 64
 buf dma_qt 512
 dma_q_n = 0
@@ -361,15 +389,25 @@ fn dma_mark owner {
     -> dma_migrated
 }
 
-# Driver-facing region accessor: claims the architecture region for its owner.
+# Driver-facing region accessor: on first use the architecture dynamically
+# allocates the region from the managed span and caches its live base.
 fn dma_region id {
-    b = dma_rg_base(id)
-    ? b == 0 -> 0
-    when peek32(dma_rg_claimed + id * 4) == 0 {
+    ? id < 1 || id > 15 -> 0
+    slot = dma_rg_addr + id * 4
+    when peek32(slot) == 0 {
+        b = dma_alloc_aligned(dma_rg_len(id), dma_rg_align(id))
+        ? b == 0 -> 0
+        poke32(slot, b)
         poke32(dma_rg_claimed + id * 4, 1)
         dma_mark(dma_rg_owner(id))
+        dma_publish_usb()
     }
-    -> b
+    -> peek32(slot)
+}
+
+fn dma_rg_live id {
+    ? id < 1 || id > 15 -> 0
+    -> peek32(dma_rg_addr + id * 4)
 }
 
 fn dma_claimed_bytes {
@@ -385,8 +423,8 @@ fn dma_claimed_bytes {
 
 fn dma_used_bytes {
     d = 0
-    when dma_bump > dma_pool_base() { d = dma_bump - dma_pool_base() }
-    -> dma_claimed_bytes() + d
+    when dma_bump > 0 && dma_bump < dma_pool_end() { d = dma_pool_end() - dma_bump }
+    -> d
 }
 
 fn dma_cap_bytes -> dma_span_end() - dma_span_base()
@@ -401,27 +439,70 @@ fn dma_overlap a0 a1 b0 b1 {
     -> 0
 }
 
-# Zero-overlap invariant over named regions, the dynamic bump pool, and span bounds.
+# Zero-overlap invariant over all dynamically allocated live regions
+# (named regions + VirtIO-GPU pool allocations share one downward bump),
+# span bounds, and required alignment.
 fn dma_inv {
     inv = 0
     i = 1
     loop {
         when i > 15 { break }
-        b = dma_rg_base(i)
-        e = b + dma_rg_len(i)
-        when dma_in_span(b, dma_rg_len(i)) == 0 { inv = inv + 1 }
-        when dma_overlap(b, e, dma_pool_base(), dma_pool_end()) == 1 { inv = inv + 1 }
-        j = i + 1
-        loop {
-            when j > 15 { break }
-            when dma_overlap(b, e, dma_rg_base(j), dma_rg_base(j) + dma_rg_len(j)) == 1 { inv = inv + 1 }
-            j = j + 1
+        b = dma_rg_live(i)
+        when b != 0 {
+            when dma_in_span(b, dma_rg_len(i)) == 0 { inv = inv + 1 }
+            when b % dma_rg_align(i) != 0 { inv = inv + 1 }
+            when b == dma_rg_legacy(i) { inv = inv + 1 }
+            j = i + 1
+            loop {
+                when j > 15 { break }
+                c = dma_rg_live(j)
+                when c != 0 && dma_overlap(b, b + dma_rg_len(i), c, c + dma_rg_len(j)) == 1 { inv = inv + 1 }
+                j = j + 1
+            }
         }
         i = i + 1
     }
-    when dma_bump > dma_pool_end() { inv = inv + 1 }
-    when dma_pool_base() < dma_span_base() || dma_pool_end() > dma_span_end() { inv = inv + 1 }
+    when dma_bump != 0 && dma_bump < dma_span_base() { inv = inv + 1 }
     -> inv
+}
+
+fn dma_dyn_regions {
+    n = 0
+    i = 1
+    loop {
+        when i > 15 { break }
+        when dma_rg_live(i) != 0 { n = n + 1 }
+        i = i + 1
+    }
+    -> n
+}
+
+fn dma_dyn_relocated {
+    n = 0
+    i = 1
+    loop {
+        when i > 15 { break }
+        b = dma_rg_live(i)
+        when b != 0 && b != dma_rg_legacy(i) { n = n + 1 }
+        i = i + 1
+    }
+    -> n
+}
+
+# Publish live USB addresses for kernel_native keyboard polling:
+# +856 event ring (region 8), +860 keyboard report (region 11),
+# +864 endpoint transfer-ring arena (region 15).
+fn dma_publish_usb {
+    e = dma_rg_live(8)
+    r = dma_rg_live(11)
+    t = dma_rg_live(15)
+    fb_w32(0x2F03800 + 856, e)
+    fb_w32(0x2F03800 + 860, r)
+    fb_w32(0x2F03800 + 864, t)
+    k = 0
+    when e != 0 && r != 0 && t != 0 && e != 21241856 && r != 21303296 && t != 21495808 { k = 1 }
+    fb_w32(0x2F03800 + 852, k)
+    -> k
 }
 
 # Fate queue registry. kind: 1 split virtqueue, 2 descriptor list (BDL),
@@ -515,6 +596,7 @@ fn dma_publish {
     fb_w32(0x2F03800 + 820, alg_ser_mode(1, dma_ser_ep()))
     fb_w32(0x2F03800 + 824, dma_migrated)
     fb_w32(0x2F03800 + 828, dma_inv())
+    dma_publish_8a()
     -> 1
 }
 
@@ -524,32 +606,64 @@ fn dma_ser_trips -> alg_ser_ep_trips(1, dma_ser_ep())
 fn dma_ser_holds -> dma_holds
 
 # Shared submit boundary. Returns a sequence ticket.
-# When G3 SERIAL has engaged (mode=1) and another operation is still in
-# flight on the shared boundary, the newcomer is held (counted) so the
-# endpoint drains in submission order.
+# Stage 8A: every ticket is appended to the shared FIFO ticket ring.
+# When G3 SERIAL is engaged (mode=1) and an earlier serialized ticket is
+# still executing, the newcomer is enqueued (deferred) behind it instead of
+# executing concurrently; it is granted the execution gate only when every
+# earlier ticket has completed, in strict FIFO order. Callers that can wait
+# use dma_q_await(seq) to block until their ticket holds the gate.
 fn dma_q_enter owner {
     dma_q_ops = dma_q_ops + 1
     dma_seq = dma_seq + 1
+    seq = dma_seq
     when alg_ser_mode(1, dma_ser_ep()) == 1 && dma_depth > 0 { dma_holds = dma_holds + 1 }
     alg_serial_enter(1, dma_ser_ep())
     dma_depth = dma_depth + 1
-    -> dma_seq
+    sf_push(seq, owner)
+    when alg_ser_mode(1, dma_ser_ep()) == 1 {
+        when sf_gate == 0 {
+            sf_gate = seq
+            sf_set_state(seq, 2)
+            sf_log_exec(seq)
+        } otherwise {
+            sf_set_state(seq, 1)
+            sf_enqueued = sf_enqueued + 1
+            sf_waits = sf_waits + 1
+            dma_holds = dma_holds + 1
+        }
+    } otherwise {
+        sf_set_state(seq, 2)
+    }
+    -> seq
 }
 
 # Shared completion boundary. order_err is raised passively when a ticket
 # completes ahead of an earlier outstanding ticket.
+# Stage 8A: completing the ticket that holds the serialized gate releases it
+# and drains the next queued ticket in FIFO order (execution gate handoff).
 fn dma_q_leave owner seq wait order_err {
     oe = order_err
     when dma_depth > 1 && seq < dma_seq && seq != 0 { oe = 1 }
     when dma_depth > 0 { dma_depth = dma_depth - 1 }
     w = wait
     when w < 0 { w = 0 }
+    st = sf_state(seq)
+    when st == 1 {
+        # Completed while still queued behind an earlier ticket: ordering fault.
+        sf_order_err = sf_order_err + 1
+        oe = 1
+    }
+    sf_set_state(seq, 3)
+    when sf_gate == seq {
+        sf_gate = 0
+        sf_drain()
+    }
+    when sf_gate == 0 && sf_queued() == 0 { sf_compact() }
     alg_serial_leave(1, dma_ser_ep(), w, oe)
     dma_last_done = seq
     dma_publish()
     -> alg_ser_mode(1, dma_ser_ep())
 }
-
 fn dma_q_observe wait overlap order_err {
     alg_serial_observe(1, dma_ser_ep(), wait, overlap, order_err)
     dma_publish()
@@ -593,4 +707,179 @@ fn fq_owner_complete owner seq wait order_err {
         q = q + 1
     }
     -> dma_q_leave(owner, seq, wait, order_err)
+}
+
+# ---------------------------------------------------------------------------
+# Stage 8A: real G3 SERIAL FIFO ticket ring + execution gate.
+# Ring slot (16 B): +0 seq  +4 owner  +8 state (1 queued, 2 executing, 3 done)
+# sf_gate holds the seq of the ticket currently owning serialized execution.
+# ---------------------------------------------------------------------------
+buf sf_ring 1024
+sf_n = 0
+sf_gate = 0
+sf_enqueued = 0
+sf_drained = 0
+sf_waits = 0
+sf_order_err = 0
+sf_exec_hash = 7
+sf_last_exec = 0
+sf_batches = 0
+
+fn sf_slot i -> sf_ring + i * 16
+
+fn sf_find seq {
+    i = 0
+    loop {
+        ? i >= sf_n -> 0 - 1
+        when peek32(sf_slot(i)) == seq { -> i }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn sf_state seq {
+    i = sf_find(seq)
+    ? i < 0 -> 0
+    -> peek32(sf_slot(i) + 8)
+}
+
+fn sf_set_state seq st {
+    i = sf_find(seq)
+    ? i < 0 -> 0
+    poke32(sf_slot(i) + 8, st)
+    -> 1
+}
+
+fn sf_push seq owner {
+    when sf_n >= 64 { sf_compact() }
+    when sf_n >= 64 { sf_n = 0 }
+    s = sf_slot(sf_n)
+    poke32(s, seq)
+    poke32(s + 4, owner)
+    poke32(s + 8, 0)
+    sf_n = sf_n + 1
+    -> seq
+}
+
+fn sf_queued {
+    n = 0
+    i = 0
+    loop {
+        when i >= sf_n { break }
+        when peek32(sf_slot(i) + 8) == 1 { n = n + 1 }
+        i = i + 1
+    }
+    -> n
+}
+
+# Drop finished tickets once nothing is queued or executing.
+fn sf_compact {
+    when sf_gate != 0 { -> 0 }
+    when sf_queued() != 0 { -> 0 }
+    sf_n = 0
+    -> 1
+}
+
+fn sf_log_exec seq {
+    when sf_last_exec != 0 && seq < sf_last_exec { sf_order_err = sf_order_err + 1 }
+    sf_last_exec = seq
+    sf_exec_hash = (sf_exec_hash * 31 + seq) % 1000000007
+    -> sf_exec_hash
+}
+
+# Grant the gate to the oldest queued ticket (strict FIFO).
+fn sf_drain {
+    ? sf_gate != 0 -> 0
+    best = 0 - 1
+    bseq = 0
+    i = 0
+    loop {
+        when i >= sf_n { break }
+        when peek32(sf_slot(i) + 8) == 1 {
+            q = peek32(sf_slot(i))
+            when best < 0 || q < bseq {
+                best = i
+                bseq = q
+            }
+        }
+        i = i + 1
+    }
+    ? best < 0 -> 0
+    poke32(sf_slot(best) + 8, 2)
+    sf_gate = bseq
+    sf_drained = sf_drained + 1
+    sf_log_exec(bseq)
+    -> bseq
+}
+
+# Completion pump: if the gate is free, grant the next queued ticket.
+fn dma_q_step {
+    ? sf_gate != 0 -> 0
+    -> sf_drain()
+}
+
+# Drain every queued ticket in FIFO order, completing each as it executes.
+# Used when deferred tickets were submitted by contexts that already returned
+# (bench / passive replay). Returns the number drained.
+fn dma_q_drain {
+    n = 0
+    loop {
+        when n >= 64 { break }
+        g = sf_gate
+        when g == 0 { g = sf_drain() }
+        when g == 0 { break }
+        sf_set_state(g, 3)
+        sf_gate = 0
+        when dma_depth > 0 { dma_depth = dma_depth - 1 }
+        alg_serial_leave(1, dma_ser_ep(), 0, 0)
+        n = n + 1
+    }
+    sf_compact()
+    dma_publish()
+    -> n
+}
+
+# Wait until this ticket owns the execution gate (real serialized wait).
+# Only valid when the earlier ticket completes from another context.
+fn dma_q_await seq {
+    spins = 0
+    loop {
+        st = sf_state(seq)
+        ? st != 1 -> st
+        when sf_gate == 0 { sf_drain() }
+        when spins >= 2000000 { -> 1 }
+        spins = spins + 1
+    }
+    -> 0
+}
+
+fn dma_q_ready seq -> sf_state(seq) != 1
+
+fn sf_order_reset {
+    sf_order_err = 0
+    -> 0
+}
+
+fn sf_fifo_enqueued -> sf_enqueued
+fn sf_fifo_drained -> sf_drained
+fn sf_ser_waits -> sf_waits
+fn sf_fifo_order_err -> sf_order_err
+fn sf_gate_seq -> sf_gate
+fn sf_order_ok {
+    ? sf_order_err == 0 -> 1
+    -> 0
+}
+
+# Stage 8A telemetry: FateBus 0x2F03800+832..852
+#   +832 dyn_regions +836 dyn_relocated +840 fifo_enqueued
+#   +844 fifo_drained +848 fifo_order_ok +852 kn_usb_dyn
+# USB live descriptor for kernel_native: +856 evt ring, +860 kbd report, +864 ep rings
+fn dma_publish_8a {
+    fb_w32(0x2F03800 + 832, dma_dyn_regions())
+    fb_w32(0x2F03800 + 836, dma_dyn_relocated())
+    fb_w32(0x2F03800 + 840, sf_enqueued)
+    fb_w32(0x2F03800 + 844, sf_drained)
+    fb_w32(0x2F03800 + 848, sf_order_ok())
+    dma_publish_usb()
+    -> 1
 }

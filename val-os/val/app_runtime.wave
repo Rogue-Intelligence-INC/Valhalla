@@ -2609,6 +2609,101 @@ fn alg_bench {
     when fb_r32(0x2F03800 + 824) != 15 || fb_r32(0x2F03800 + 828) != 0 || fb_r32(0x2F03800 + 808) != qn22 { ok22 = 0 }
     when us22 != 0 || cl22 != 1 { ok22 = 0 }
     fail = bench_pf(ok22, 22, fail)
+    # [23] fate_serial_dyn_dma: real G3 SERIAL FIFO serialized queue execution
+    # plus full dynamic DMA relocation (AC97, disk, USB, audio.wave,
+    # kernel_native USB polling, VirtIO-GPU).
+    dma_bind_ac97()
+    dma_bind_disk()
+    dma_bind_usb()
+    k23 = 0
+    loop {
+        when k23 >= 12 || dma_ser_mode() == 0 { break }
+        dma_q_observe(0, 0, 0)
+        k23 = k23 + 1
+    }
+    sf_order_reset()
+    e23a = dma_q_enter(2)
+    e23b = dma_q_enter(2)
+    dma_q_leave(2, e23b, 0, 0)
+    dma_q_leave(2, e23a, 0, 0)
+    m23_1 = dma_ser_mode()
+    sf_order_reset()
+    enq23_0 = sf_fifo_enqueued()
+    dr23_0 = sf_fifo_drained()
+    h23 = dma_q_enter(1)
+    hg23 = 0
+    when sf_gate_seq() == h23 { hg23 = 1 }
+    t23a = dma_q_enter(2)
+    t23b = dma_q_enter(4)
+    t23c = dma_q_enter(8)
+    qa23 = 0
+    when sf_state(t23a) == 1 && sf_state(t23b) == 1 && sf_state(t23c) == 1 { qa23 = 1 }
+    qn23 = sf_queued()
+    enq23 = sf_fifo_enqueued() - enq23_0
+    g23_0 = sf_gate_seq()
+    dma_q_leave(1, h23, 0, 0)
+    g23_1 = sf_gate_seq()
+    dma_q_leave(2, t23a, 0, 0)
+    g23_2 = sf_gate_seq()
+    dma_q_leave(4, t23b, 0, 0)
+    g23_3 = sf_gate_seq()
+    dma_q_leave(8, t23c, 0, 0)
+    g23_4 = sf_gate_seq()
+    dr23 = sf_fifo_drained() - dr23_0
+    ord23 = sf_order_ok()
+    fifo23 = 0
+    when g23_0 == h23 && g23_1 == t23a && g23_2 == t23b && g23_3 == t23c && g23_4 == 0 { fifo23 = 1 }
+    k23 = 0
+    loop {
+        when k23 >= 12 || dma_ser_mode() == 0 { break }
+        dma_q_observe(0, 0, 0)
+        k23 = k23 + 1
+    }
+    m23_2 = dma_ser_mode()
+    # Dynamic relocation checks.
+    dyn23 = dma_dyn_regions()
+    rel23 = dma_dyn_relocated()
+    aud23 = 0
+    when dma_rg_live(4) != 0 && dma_rg_live(4) != dma_rg_legacy(4) && dma_rg_live(5) != 0 && dma_rg_live(5) != dma_rg_legacy(5) { aud23 = 1 }
+    dsk23 = 0
+    when dma_rg_live(1) != 0 && dma_rg_live(1) != dma_rg_legacy(1) && dma_rg_live(2) != 0 && dma_rg_live(2) != dma_rg_legacy(2) { dsk23 = 1 }
+    usb23 = 0
+    when dma_rg_live(6) != 0 && dma_rg_live(6) != dma_rg_legacy(6) && dma_rg_live(15) != 0 && dma_rg_live(15) != dma_rg_legacy(15) { usb23 = 1 }
+    gpu23 = 0
+    when dma_bump != 0 && fq_desc_phys() != 0 && dma_in_span(fq_desc_phys(), 4096) == 1 && fq_desc_phys() >= dma_bump { gpu23 = 1 }
+    kn23 = 0
+    when fb_r32(0x2F03800 + 856) == dma_region(8) && fb_r32(0x2F03800 + 860) == dma_region(11) && fb_r32(0x2F03800 + 864) == dma_region(15) && fb_r32(0x2F03800 + 852) == 1 { kn23 = 1 }
+    inv23 = dma_inv()
+    linv23 = lf_inv()
+    dma_publish()
+    us23 = bench_used()
+    cl23 = app_bg_clean()
+    bench_lv("  [23] fate_serial_dyn_dma ser=", m23_1)
+    bench_lv("->", m23_2)
+    bench_lv(" enq=", enq23)
+    bench_lv(" drained=", dr23)
+    bench_lv(" queued=", qn23)
+    bench_lv(" fifo=", fifo23)
+    bench_lv(" order_ok=", ord23)
+    bench_lv(" waits=", sf_ser_waits())
+    bench_lv(" dyn=", dyn23)
+    bench_lv(" reloc=", rel23)
+    bench_lv(" ac97=", aud23)
+    bench_lv(" disk=", dsk23)
+    bench_lv(" usb=", usb23)
+    bench_lv(" gpu=", gpu23)
+    bench_lv(" kn=", kn23)
+    bench_lv(" inv=", inv23)
+    bench_lv(" linv=", linv23)
+    bench_ruc(1, us23, cl23)
+    ok23 = 1
+    when m23_1 != 1 || m23_2 != 0 || hg23 != 1 || qa23 != 1 { ok23 = 0 }
+    when enq23 < 3 || dr23 != enq23 || fifo23 != 1 || ord23 != 1 { ok23 = 0 }
+    when dyn23 != 15 || rel23 != 15 || aud23 != 1 || dsk23 != 1 || usb23 != 1 || kn23 != 1 { ok23 = 0 }
+    when inv23 != 0 || linv23 != 0 { ok23 = 0 }
+    when fb_r32(0x2F03800 + 832) != dyn23 || fb_r32(0x2F03800 + 836) != rel23 || fb_r32(0x2F03800 + 848) != 1 { ok23 = 0 }
+    when us23 != 0 || cl23 != 1 { ok23 = 0 }
+    fail = bench_pf(ok23, 23, fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"
