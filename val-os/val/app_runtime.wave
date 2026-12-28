@@ -2704,6 +2704,120 @@ fn alg_bench {
     when fb_r32(0x2F03800 + 832) != dyn23 || fb_r32(0x2F03800 + 836) != rel23 || fb_r32(0x2F03800 + 848) != 1 { ok23 = 0 }
     when us23 != 0 || cl23 != 1 { ok23 = 0 }
     fail = bench_pf(ok23, 23, fail)
+    # [24] fate_ai_rtx_batch: real multi-operator RTX 4090 CUDA batch (ADD/MUL/SUB/DOT)
+    # plus live host inf-vein / LLM forward step with dynamic unload, checkpoint,
+    # restart recovery and resumed forward with exact state continuity.
+    sh24 = surf_create_dynamic(64, 48, 2, 0, 0)
+    q24_0 = fg_mod_hint_quality(1000)
+    gpu_rtx_batch(q24_0)
+    bops24 = gpu_rtx_batch_ops()
+    bok24 = gpu_rtx_batch_ok()
+    bmask24 = gpu_rtx_batch_mask()
+    bn24_hi = gpu_rtx_batch_n()
+    tier24 = gpu_rtx_tier()
+    gpu_rtx_batch_export(surf_px_addr(sh24, 8192))
+    img_go(sh24, "/apps/gpu_4090.mf", 9)
+    f24 = app_last_mfmt
+    ohi24 = app_last_mops
+    ro24 = app_last_ro
+    bh24 = peek32(surf_px_addr(sh24, 4096))
+    bc24 = peek32(surf_px_addr(sh24, 4100))
+    q24_1 = fg_mod_bidir_feedback(1000, ohi24, 22000, 17)
+    gpu_rtx_batch(q24_1)
+    bn24_lo = gpu_rtx_batch_n()
+    bok24_lo = gpu_rtx_batch_ok()
+    gpu_rtx_batch_export(surf_px_addr(sh24, 8192))
+    img_go(sh24, "/apps/gpu_4090.mf", 9)
+    olo24 = app_last_mops
+    f24b = app_last_mfmt
+    bl24 = peek32(surf_px_addr(sh24, 4096))
+    blc24 = peek32(surf_px_addr(sh24, 4100))
+    ro24 = ro24 * app_last_ro
+    q24_2 = fg_mod_bidir_feedback(1000, olo24, 6000, 17)
+    gpu_rtx_batch(q24_2)
+    bok24_hi2 = gpu_rtx_batch_ok()
+    bn24_hi2 = gpu_rtx_batch_n()
+    bmatch24 = gpu_rtx_batch_match()
+    llm_infvein_reserve()
+    llm_state_init()
+    h24_0 = llm_forward_step()
+    host24_1 = llm_host_ok()
+    dm24_1 = llm_dot_match()
+    ck24 = llm_checkpoint_save()
+    llm_dynamic_unload()
+    st24_u = llm_state_of()
+    rec24 = llm_restart_recover()
+    st24_r = llm_state_of()
+    h24_1 = llm_forward_step()
+    h24_2 = llm_forward_step()
+    host24_2 = llm_host_ok()
+    dm24_2 = llm_dot_match()
+    steps24 = llm_steps()
+    llm_state_export(surf_px_addr(sh24, 8192))
+    llm_ckpt_export(surf_px_addr(sh24, 8320))
+    poke32(surf_px_addr(sh24, 8448), llm_host_ok())
+    poke32(surf_px_addr(sh24, 8452), steps24)
+    poke32(surf_px_addr(sh24, 8456), rec24)
+    poke32(surf_px_addr(sh24, 8460), h24_2)
+    poke32(surf_px_addr(sh24, 8464), ck24)
+    img_go(sh24, "/apps/llm_bridge.mf", 9)
+    f24c = app_last_mfmt
+    ro24 = ro24 * app_last_ro
+    lh24 = peek32(surf_px_addr(sh24, 4096))
+    lc24 = peek32(surf_px_addr(sh24, 4100))
+    li_ema = 0
+    lt24_0 = llm_quant_tier()
+    lb24_0 = llm_ctx_budget()
+    llm_fate_feedback(22000)
+    lt24_1 = llm_quant_tier()
+    lb24_1 = llm_ctx_budget()
+    llm_fate_feedback(6000)
+    llm_fate_feedback(6000)
+    llm_fate_feedback(6000)
+    llm_fate_feedback(6000)
+    lt24_2 = llm_quant_tier()
+    lb24_2 = llm_ctx_budget()
+    surf_free(sh24)
+    inv24 = 0
+    when bops24 < 3 || bok24 != 1 || bok24_lo != 1 || bok24_hi2 != 1 || bmask24 != 15 || bmatch24 != 4 { inv24 = 1 }
+    when bh24 == 0 || bh24 != bc24 || gpu_rtx_batch_hash() != gpu_rtx_batch_cpu() { inv24 = 1 }
+    when bl24 == 0 || bl24 != blc24 || bn24_hi != 16 || bn24_lo != 8 || bn24_hi2 != 16 { inv24 = 1 }
+    when tier24 != 3 || gpu_rtx_tier() != 3 { inv24 = 1 }
+    when host24_1 != 1 || host24_2 != 1 || dm24_1 != 1 || dm24_2 != 1 || rec24 != 1 { inv24 = 1 }
+    when st24_u != 0 || st24_r != 1 || steps24 != 3 || lh24 == 0 || lh24 != lc24 || lh24 != h24_2 { inv24 = 1 }
+    when llm_engine_id() != 2 { inv24 = 1 }
+    when q24_0 != 3 || q24_1 != 2 || q24_2 != 3 { inv24 = 1 }
+    ai_publish(inv24)
+    us24 = bench_used()
+    cl24 = app_bg_clean()
+    bench_lv("  [24] fate_ai_rtx_batch batch_ops=", bops24)
+    bench_lv(" batch_ok=", bok24)
+    bench_lv(" mask=", bmask24)
+    bench_lv(" match=", bmatch24)
+    bench_op(" bh=", bc24, bh24)
+    bench_lv(" n=", bn24_hi)
+    bench_lv("->", bn24_lo)
+    bench_lv("->", bn24_hi2)
+    bench_lv(" tier=", tier24)
+    bench_lv(" llm_host_ok=", host24_2)
+    bench_lv(" llm_steps=", steps24)
+    bench_lv(" vein_rec=", rec24)
+    bench_op(" lh=", lc24, lh24)
+    bench_lv(" host_ops=", llm_host_ops())
+    bench_op(" fmt=", f24, f24c)
+    bench_q(q24_0, q24_1, q24_2)
+    bench_ops(ohi24, olo24)
+    bench_lv(" lt=", lt24_0)
+    bench_lv("->", lt24_1)
+    bench_lv("->", lt24_2)
+    bench_lv(" inv=", inv24)
+    bench_ruc(ro24, us24, cl24)
+    ok24 = 1
+    when inv24 != 0 || f24 != 17 || f24b != 17 || f24c != 18 || olo24 <= 0 || olo24 >= ohi24 { ok24 = 0 }
+    when lt24_1 >= lt24_0 || lt24_2 != lt24_0 || lb24_1 >= lb24_0 { ok24 = 0 }
+    when ro24 != 1 || us24 != 0 || cl24 != 1 { ok24 = 0 }
+    when fb_r32(0x2F03800 + 868) != bops24 || fb_r32(0x2F03800 + 872) != 1 || fb_r32(0x2F03800 + 880) != 1 || fb_r32(0x2F03800 + 888) != 1 || fb_r32(0x2F03800 + 896) != 0 { ok24 = 0 }
+    fail = bench_pf(ok24, 24, fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

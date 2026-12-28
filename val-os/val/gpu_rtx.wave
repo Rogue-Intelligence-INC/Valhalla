@@ -160,3 +160,277 @@ fn gpu_rtx_tier -> rtx_tier
 fn gpu_rtx_ema -> rtx_ema
 fn gpu_rtx_gen -> rtx_gen
 
+
+# ---------------------------------------------------------------------------
+# Stage 8B: real multi-operator batch on the host RTX 4090 over the persistent
+# TCP connection to wave_gpud.exe. Operators are the CUDA kernels wave_gpud
+# serves: op 2 ADD i64, op 3 MUL i64, op 4 SUB i64 (vector results) and
+# op 6 DOT i64 (scalar result in WAVEGPUR.result at +16).
+# Framing: request WAVEGPUJ(40) + n x i64 a [+ n x i64 b]; reply WAVEGPUR(48)
+# [+ n x i64 c for ADD/MUL/SUB].
+# Batch inputs: a[i] = i*5+20, b[i] = i*2+3 (SUB stays non-negative).
+# Fate quality tunes the batch element count: q>=3 -> n=16, otherwise n=8.
+# ---------------------------------------------------------------------------
+buf rtx_ina 128
+buf rtx_inb 128
+buf rtx_oa 128
+buf rtx_om 128
+buf rtx_os 128
+buf rtx_od 8
+buf rtx_ref 128
+rtx_bops = 0
+rtx_bok = 0
+rtx_bhash = 0
+rtx_bcpu = 0
+rtx_bn = 0
+rtx_bmatch = 0
+rtx_bmask = 0
+rtx_blast_op = 0
+rtx_blast_n = 0
+
+fn rtx_hash_buf base n {
+    h = 5381
+    i = 0
+    loop {
+        when i >= n { break }
+        h = (h * 33 + peek64(base + i * 8) % 2147483647) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+fn rtx_hash_val v -> (5381 * 33 + v % 2147483647) % 2147483647
+fn rtx_needs_b op {
+    ? op == 2 || op == 3 || op == 4 || op == 6 -> 1
+    -> 0
+}
+fn rtx_has_c op {
+    ? op == 2 || op == 3 || op == 4 -> 1
+    -> 0
+}
+# Send one job whose inputs are already in rtx_ina / rtx_inb. Result lands in rtx_rx.
+# Returns 1 on CUDA ok+used, 0 on transport/CUDA failure, -1 when no connection.
+fn rtx_send_job slot op n {
+    i = 0
+    loop {
+        when i >= 8 { break }
+        poke(262144 + i, peek(rtx_magic + i))
+        i = i + 1
+    }
+    poke32(262152, op)
+    poke32(262156, n)
+    poke32(262160, 256)
+    poke32(262164, 0)
+    poke64(262168, 0)
+    poke64(262176, 0)
+    i = 0
+    loop {
+        when i >= n { break }
+        poke64(262184 + i * 8, peek64(rtx_ina + i * 8))
+        i = i + 1
+    }
+    len = 40 + n * 8
+    when rtx_needs_b(op) == 1 {
+        i = 0
+        loop {
+            when i >= n { break }
+            poke64(262184 + n * 8 + i * 8, peek64(rtx_inb + i * 8))
+            i = i + 1
+        }
+        len = len + n * 8
+    }
+    need = 48
+    when rtx_has_c(op) == 1 { need = 48 + n * 8 }
+    t0 = bridge.ticks()
+    got = 0
+    when syscall.hw(57, slot, len) == len { got = rtx_recv(slot, need) }
+    lat = bridge.ticks() - t0
+    when lat < 0 { lat = 0 }
+    when rtx_ema == 0 { rtx_ema = lat } otherwise { rtx_ema = (rtx_ema * 3 + lat) / 4 }
+    when got < need {
+        rtx_drop(slot)
+        -> 0
+    }
+    rtx_slot = slot
+    rtx_cmds = rtx_cmds + 1
+    ? peek64(rtx_rx) != 0x5255504745564157 || peek32(rtx_rx + 8) != 1 || peek32(rtx_rx + 12) != 1 -> 0
+    -> 1
+}
+# Generic host job with one stale-connection retry. Inputs: rtx_ina / rtx_inb.
+fn gpu_rtx_run op n {
+    ? n < 1 || n > 16 -> 0
+    ? syscall.hw(50, 0, 0) < 0 -> 0
+    slot = rtx_slot
+    when slot < 0 { slot = syscall.hw(56, 167772674, 5577) }
+    ? slot < 0 -> 0
+    rtx_present = 1
+    rc = rtx_send_job(slot, op, n)
+    when rc == 0 && rtx_slot < 0 {
+        slot = syscall.hw(56, 167772674, 5577)
+        when slot >= 0 { rc = rtx_send_job(slot, op, n) }
+    }
+    rtx_blast_op = op
+    rtx_blast_n = n
+    -> rc
+}
+fn rtx_fill_batch n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke64(rtx_ina + i * 8, i * 5 + 20)
+        poke64(rtx_inb + i * 8, i * 2 + 3)
+        i = i + 1
+    }
+    -> n
+}
+fn rtx_copy src dst n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke64(dst + i * 8, peek64(src + i * 8))
+        i = i + 1
+    }
+    -> n
+}
+fn rtx_cpu_ref op n dst {
+    i = 0
+    d = 0
+    loop {
+        when i >= n { break }
+        a = peek64(rtx_ina + i * 8)
+        b = peek64(rtx_inb + i * 8)
+        v = a + b
+        when op == 3 { v = a * b }
+        when op == 4 { v = a - b }
+        when op == 6 { d = d + a * b } otherwise { poke64(dst + i * 8, v) }
+        i = i + 1
+    }
+    -> d
+}
+# Run ADD + MUL + SUB (+ DOT) as one batch on the host GPU. q is the Fate quality hint.
+fn gpu_rtx_batch q {
+    rtx_bops = 0
+    rtx_bok = 0
+    rtx_bhash = 0
+    rtx_bcpu = 0
+    rtx_bmatch = 0
+    rtx_bmask = 0
+    n = 8
+    when q >= 3 { n = 16 }
+    rtx_bn = n
+    rtx_fill_batch(n)
+    rtx_zero(rtx_oa, 16)
+    rtx_zero(rtx_om, 16)
+    rtx_zero(rtx_os, 16)
+    poke64(rtx_od, 0)
+    okc = 0
+    match = 0
+    hg = 5381
+    hc = 5381
+    # ADD
+    when gpu_rtx_run(2, n) == 1 {
+        rtx_copy(rtx_rx + 48, rtx_oa, n)
+        rtx_bops = rtx_bops + 1
+        rtx_bmask = rtx_bmask + 1
+        okc = okc + 1
+    }
+    rtx_cpu_ref(2, n, rtx_ref)
+    ha = rtx_hash_buf(rtx_oa, n)
+    hr = rtx_hash_buf(rtx_ref, n)
+    when ha == hr && ha != 0 && rtx_bmask % 2 == 1 { match = match + 1 }
+    hg = (hg * 33 + ha) % 2147483647
+    hc = (hc * 33 + hr) % 2147483647
+    # MUL
+    when gpu_rtx_run(3, n) == 1 {
+        rtx_copy(rtx_rx + 48, rtx_om, n)
+        rtx_bops = rtx_bops + 1
+        rtx_bmask = rtx_bmask + 2
+        okc = okc + 1
+    }
+    rtx_cpu_ref(3, n, rtx_ref)
+    ha = rtx_hash_buf(rtx_om, n)
+    hr = rtx_hash_buf(rtx_ref, n)
+    when ha == hr && ha != 0 && (rtx_bmask / 2) % 2 == 1 { match = match + 1 }
+    hg = (hg * 33 + ha) % 2147483647
+    hc = (hc * 33 + hr) % 2147483647
+    # SUB
+    when gpu_rtx_run(4, n) == 1 {
+        rtx_copy(rtx_rx + 48, rtx_os, n)
+        rtx_bops = rtx_bops + 1
+        rtx_bmask = rtx_bmask + 4
+        okc = okc + 1
+    }
+    rtx_cpu_ref(4, n, rtx_ref)
+    ha = rtx_hash_buf(rtx_os, n)
+    hr = rtx_hash_buf(rtx_ref, n)
+    when ha == hr && ha != 0 && (rtx_bmask / 4) % 2 == 1 { match = match + 1 }
+    hg = (hg * 33 + ha) % 2147483647
+    hc = (hc * 33 + hr) % 2147483647
+    # DOT
+    when gpu_rtx_run(6, n) == 1 {
+        poke64(rtx_od, peek64(rtx_rx + 16))
+        rtx_bops = rtx_bops + 1
+        rtx_bmask = rtx_bmask + 8
+        okc = okc + 1
+    }
+    dc = rtx_cpu_ref(6, n, rtx_ref)
+    ha = rtx_hash_val(peek64(rtx_od))
+    hr = rtx_hash_val(dc)
+    when ha == hr && (rtx_bmask / 8) % 2 == 1 { match = match + 1 }
+    hg = (hg * 33 + ha) % 2147483647
+    hc = (hc * 33 + hr) % 2147483647
+    rtx_bhash = hg
+    rtx_bcpu = hc
+    rtx_bmatch = match
+    when okc == 4 && match == 4 { rtx_bok = 1 }
+    when rtx_bok == 1 { rtx_ok = 1 } otherwise { rtx_ok = 0 }
+    gpu_rtx_route_step()
+    -> rtx_bok
+}
+
+fn rtx_zero dst n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke64(dst + i * 8, 0)
+        i = i + 1
+    }
+    -> 0
+}
+# Export batch results for /apps/gpu_4090.wave (media_op 9):
+# +0 n, +8 ADD[16], +136 MUL[16], +264 SUB[16], +392 DOT, +400 batch_ops, +404 batch_ok, +408 mask.
+fn gpu_rtx_batch_export dst {
+    poke64(dst, rtx_bn)
+    rtx_copy(rtx_oa, dst + 8, 16)
+    rtx_copy(rtx_om, dst + 136, 16)
+    rtx_copy(rtx_os, dst + 264, 16)
+    poke64(dst + 392, peek64(rtx_od))
+    poke32(dst + 400, rtx_bops)
+    poke32(dst + 404, rtx_bok)
+    poke32(dst + 408, rtx_bmask)
+    -> rtx_bok
+}
+fn gpu_rtx_batch_ops -> rtx_bops
+fn gpu_rtx_batch_ok -> rtx_bok
+fn gpu_rtx_batch_hash -> rtx_bhash
+fn gpu_rtx_batch_cpu -> rtx_bcpu
+fn gpu_rtx_batch_n -> rtx_bn
+fn gpu_rtx_batch_match -> rtx_bmatch
+fn gpu_rtx_batch_mask -> rtx_bmask
+# Host DOT of two caller-provided vectors (linear addresses, n <= 16). -> 1 when computed on the host CUDA GPU.
+fn gpu_rtx_dot pa pb n dst {
+    ? n < 1 || n > 16 -> 0
+    rtx_copy(pa, rtx_ina, n)
+    rtx_copy(pb, rtx_inb, n)
+    ? gpu_rtx_run(6, n) != 1 -> 0
+    poke64(dst, peek64(rtx_rx + 16))
+    -> 1
+}
+# Host MUL (element-wise) of two caller-provided vectors. -> 1 when computed on the host CUDA GPU.
+fn gpu_rtx_mul pa pb n dst {
+    ? n < 1 || n > 16 -> 0
+    rtx_copy(pa, rtx_ina, n)
+    rtx_copy(pb, rtx_inb, n)
+    ? gpu_rtx_run(3, n) != 1 -> 0
+    rtx_copy(rtx_rx + 48, dst, n)
+    -> 1
+}

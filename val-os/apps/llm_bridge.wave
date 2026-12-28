@@ -8,6 +8,56 @@
 # recovery (recompute from checkpoint seed, bit-identical hash).
 # quality >= 3 and fast == 0: full 64x64 integer attention. otherwise: 8-key window.
 
+
+# Stage 8B media_op 9: live host inf-vein forward verification.
+# Kernel deposits at surf+8192: +0 resumed/final state[16 x i64], +128 checkpoint state[16 x i64],
+# +256 host_ok, +260 steps, +264 vein_rec, +268 host state hash, +272 checkpoint hash.
+# The module replays the bridge-algebra step on the CPU from the checkpoint and
+# checks exact state continuity: surf+4096 = kernel hash, surf+4100 = CPU replay hash.
+fn shash base {
+    h = 5381
+    i = 0
+    loop {
+        when i >= 16 { break }
+        h = (h * 33 + peek64(base + i * 8)) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+fn vein_replay surf {
+    d = 0
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(surf + 8704 + i * 8, peek64(surf + 8320 + i * 8))
+        i = i + 1
+    }
+    ops = 0
+    k = 0
+    loop {
+        when k >= 2 { break }
+        d = 0
+        i = 0
+        loop {
+            when i >= 16 { break }
+            w = (i * 3 + 2) % 13 + 1
+            d = d + peek64(surf + 8704 + i * 8) * w
+            i = i + 1
+        }
+        i = 0
+        loop {
+            when i >= 16 { break }
+            w = (i * 3 + 2) % 13 + 1
+            sv = peek64(surf + 8704 + i * 8)
+            poke64(surf + 8704 + i * 8, (sv + sv * w + d % 89 + i) % 251)
+            ops = ops + 2
+            i = i + 1
+        }
+        k = k + 1
+    }
+    -> ops
+}
+
 fn llm_pass depth surf {
     i = 0
     loop {
@@ -80,6 +130,33 @@ when magic == 1448232015 && (mop == 5 || mop == 6) {
     poke32(surf + 8192 + 20, h)
     poke32(surf + 4096, h)
     when h != 0 { fmt = 14 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + 512)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 56, ops * 2 + 512)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 68, 1)
+}
+when magic == 1448232015 && mop == 9 {
+    passes = 1
+    when qual >= 3 && fast == 0 { passes = 9 }
+    p = 0
+    loop {
+        when p >= passes { break }
+        ops = ops + vein_replay(surf)
+        p = p + 1
+    }
+    hk = peek32(surf + 8192 + 268)
+    hcpu = shash(surf + 8704)
+    hlive = shash(surf + 8192)
+    hck = shash(surf + 8320)
+    when hlive != hk || hck != peek32(surf + 8192 + 272) { hcpu = 0 }
+    when peek32(surf + 8192 + 256) != 1 || peek32(surf + 8192 + 264) != 1 { hcpu = 0 }
+    poke32(surf + 4096, hk)
+    poke32(surf + 4100, hcpu)
+    when hk != 0 && hk == hcpu { fmt = 18 }
     poke32(cp + 124, ops)
     poke32(cp + 128, ops * 2 + 512)
     poke32(cp + 132, fmt)

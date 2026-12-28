@@ -5,6 +5,60 @@
 # CPU reference: c[i] = (i*3+1) + (i*5+2). hashes at surf+4096 (rtx) and surf+4100 (cpu).
 # quality >= 3 and fast == 0 adds 8 extra verification passes (ops_hi); otherwise one pass (ops_lo).
 
+
+# Stage 8B media_op 9: multi-operator RTX 4090 batch verification.
+# Kernel deposits at surf+8192: +0 n, +8 ADD[16], +136 MUL[16], +264 SUB[16], +392 DOT,
+# +400 batch_ops, +404 batch_ok, +408 mask. Inputs a[i]=i*5+20, b[i]=i*2+3.
+# CPU references are recomputed here; hashes at surf+4096 (rtx) and surf+4100 (cpu).
+# quality >= 3 and fast == 0 adds 8 extra verification passes.
+fn bhash base n {
+    h = 5381
+    i = 0
+    loop {
+        when i >= n { break }
+        h = (h * 33 + peek64(base + i * 8) % 2147483647) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+fn batch_verify surf n {
+    ops = 0
+    hg = 5381
+    hc = 5381
+    k = 0
+    loop {
+        when k >= 3 { break }
+        i = 0
+        loop {
+            when i >= n { break }
+            a = i * 5 + 20
+            b = i * 2 + 3
+            v = a + b
+            when k == 1 { v = a * b }
+            when k == 2 { v = a - b }
+            poke64(surf + 8704 + i * 8, v)
+            ops = ops + 1
+            i = i + 1
+        }
+        hg = (hg * 33 + bhash(surf + 8200 + k * 128, n)) % 2147483647
+        hc = (hc * 33 + bhash(surf + 8704, n)) % 2147483647
+        k = k + 1
+    }
+    d = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        d = d + (i * 5 + 20) * (i * 2 + 3)
+        ops = ops + 1
+        i = i + 1
+    }
+    hg = (hg * 33 + (5381 * 33 + peek64(surf + 8584) % 2147483647) % 2147483647) % 2147483647
+    hc = (hc * 33 + (5381 * 33 + d % 2147483647) % 2147483647) % 2147483647
+    poke32(surf + 4096, hg)
+    poke32(surf + 4100, hc)
+    -> ops
+}
+
 fn vhash base {
     h = 5381
     i = 0
@@ -46,6 +100,32 @@ when magic == 1448232015 && mop == 8 {
     poke32(surf + 4096, hr)
     poke32(surf + 4100, hc)
     when hr != 0 && hr == hc { fmt = 16 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + 512)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 56, ops * 2 + 512)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 68, 1)
+}
+when magic == 1448232015 && mop == 9 {
+    n = peek64(surf + 8192)
+    when n < 1 || n > 16 { n = 0 }
+    passes = 1
+    when qual >= 3 && fast == 0 { passes = 9 }
+    p = 0
+    hr = 0
+    hc = 0
+    loop {
+        when p >= passes { break }
+        ops = ops + batch_verify(surf, n)
+        p = p + 1
+    }
+    hr = peek32(surf + 4096)
+    hc = peek32(surf + 4100)
+    when peek32(surf + 8592) < 3 || peek32(surf + 8596) != 1 { hc = 0 }
+    when hr != 0 && hr == hc { fmt = 17 }
     poke32(cp + 124, ops)
     poke32(cp + 128, ops * 2 + 512)
     poke32(cp + 132, fmt)

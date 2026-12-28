@@ -123,3 +123,209 @@ fn llm_state_of -> li_state
 fn llm_ctx_budget -> li_budget
 fn llm_quant_tier -> li_tier
 fn llm_ckpt_gen -> li_ckpt
+
+# ---------------------------------------------------------------------------
+# Stage 8B: live inf-vein / LLM forward step on the host RTX 4090.
+# One forward step = bridge-algebra projection (group 8):
+#   DOT  d = sum_i s[i]*w[i]            (host CUDA op 6 when tier=3)
+#   MUL  p[i] = s[i]*w[i]              (host CUDA op 3 when tier=3)
+#   s'[i] = (s[i] + p[i] + d % 89 + i) % 251
+# When the host RTX 4090 is not live (tier != 3) or a host job fails, the same
+# integer math runs on the local CPU (automatic fallback).
+# Checkpoint = state vector + step count + state hash, kept across unload.
+# ---------------------------------------------------------------------------
+use val/gpu_rtx
+
+buf li_s 128
+buf li_w 128
+buf li_p 128
+buf li_ck 128
+buf li_dot 8
+li_steps = 0
+li_host_ok = 0
+li_host_ops = 0
+li_cpu_ops = 0
+li_ck_hash = 0
+li_ck_steps = 0
+li_ck_valid = 0
+li_rec = 0
+li_last_hash = 0
+li_dot_match = 0
+
+fn llm_state_hash {
+    h = 5381
+    i = 0
+    loop {
+        when i >= 16 { break }
+        h = (h * 33 + peek64(li_s + i * 8)) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+fn llm_state_init {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(li_s + i * 8, (i * 7 + 3) % 97)
+        poke64(li_w + i * 8, (i * 3 + 2) % 13 + 1)
+        i = i + 1
+    }
+    li_steps = 0
+    li_host_ok = 0
+    li_host_ops = 0
+    li_cpu_ops = 0
+    li_rec = 0
+    li_ck_valid = 0
+    li_last_hash = llm_state_hash()
+    -> li_last_hash
+}
+fn llm_cpu_dot {
+    d = 0
+    i = 0
+    loop {
+        when i >= 16 { break }
+        d = d + peek64(li_s + i * 8) * peek64(li_w + i * 8)
+        i = i + 1
+    }
+    -> d
+}
+fn llm_cpu_mul {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(li_p + i * 8, peek64(li_s + i * 8) * peek64(li_w + i * 8))
+        i = i + 1
+    }
+    -> 1
+}
+# Live forward step. Returns the state hash after the step.
+fn llm_forward_step {
+    ? li_state != 1 -> 0 - 1
+    dref = llm_cpu_dot()
+    host = 0
+    when gpu_rtx_tier() == 3 {
+        okd = gpu_rtx_dot(li_s, li_w, 16, li_dot)
+        okm = 0
+        when okd == 1 { okm = gpu_rtx_mul(li_s, li_w, 16, li_p) }
+        when okd == 1 && okm == 1 { host = 1 }
+    }
+    when host == 1 {
+        li_host_ops = li_host_ops + 2
+        li_host_ok = 1
+    } otherwise {
+        poke64(li_dot, dref)
+        llm_cpu_mul()
+        li_cpu_ops = li_cpu_ops + 2
+        li_host_ok = 0
+    }
+    d = peek64(li_dot)
+    li_dot_match = 0
+    pm = 1
+    i = 0
+    loop {
+        when i >= 16 { break }
+        when peek64(li_p + i * 8) != peek64(li_s + i * 8) * peek64(li_w + i * 8) { pm = 0 }
+        i = i + 1
+    }
+    when d == dref && pm == 1 { li_dot_match = 1 }
+    when li_dot_match == 0 { li_host_ok = 0 }
+    i = 0
+    loop {
+        when i >= 16 { break }
+        sv = peek64(li_s + i * 8)
+        poke64(li_s + i * 8, (sv + peek64(li_p + i * 8) + d % 89 + i) % 251)
+        i = i + 1
+    }
+    li_steps = li_steps + 1
+    li_last_hash = llm_state_hash()
+    -> li_last_hash
+}
+fn llm_checkpoint_save {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(li_ck + i * 8, peek64(li_s + i * 8))
+        i = i + 1
+    }
+    li_ck_hash = llm_state_hash()
+    li_ck_steps = li_steps
+    li_ck_valid = 1
+    li_ckpt = li_ckpt + 1
+    -> li_ck_hash
+}
+# Dynamic unload: drop the live state, keep the checkpoint.
+fn llm_dynamic_unload {
+    li_state = 2
+    llm_publish()
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(li_s + i * 8, 0)
+        i = i + 1
+    }
+    li_state = 0
+    llm_publish()
+    -> 1
+}
+# Restart recovery from the checkpoint. -> 1 when restored state hash equals checkpoint hash.
+fn llm_restart_recover {
+    ? li_ck_valid != 1 -> 0
+    li_state = 3
+    llm_publish()
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(li_s + i * 8, peek64(li_ck + i * 8))
+        i = i + 1
+    }
+    li_steps = li_ck_steps
+    li_state = 1
+    li_gen = li_gen + 1
+    llm_publish()
+    li_rec = 0
+    when llm_state_hash() == li_ck_hash { li_rec = 1 }
+    -> li_rec
+}
+# Copy live state / checkpoint (16 x i64) for /apps/llm_bridge.wave.
+fn llm_state_export dst {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(dst + i * 8, peek64(li_s + i * 8))
+        i = i + 1
+    }
+    -> li_steps
+}
+fn llm_ckpt_export dst {
+    i = 0
+    loop {
+        when i >= 16 { break }
+        poke64(dst + i * 8, peek64(li_ck + i * 8))
+        i = i + 1
+    }
+    -> li_ck_hash
+}
+fn llm_host_ok -> li_host_ok
+fn llm_steps -> li_steps
+fn llm_vein_rec -> li_rec
+fn llm_host_ops -> li_host_ops
+fn llm_cpu_ops -> li_cpu_ops
+fn llm_dot_match -> li_dot_match
+fn llm_last_hash -> li_last_hash
+fn llm_ck_hash -> li_ck_hash
+
+# Stage 8B telemetry: FateBus 0x2F03800+868..+900 (Stage 8A ends at +864).
+# +868 batch_ops +872 batch_ok +876 batch_hash +880 llm_host_ok +884 llm_steps
+# +888 vein_rec +892 ai_tier +896 inv +900 batch_n
+fn ai_publish inv {
+    fd_w32(0x2F03800 + 868, rtx_bops)
+    fd_w32(0x2F03800 + 872, rtx_bok)
+    fd_w32(0x2F03800 + 876, rtx_bhash)
+    fd_w32(0x2F03800 + 880, li_host_ok)
+    fd_w32(0x2F03800 + 884, li_steps)
+    fd_w32(0x2F03800 + 888, li_rec)
+    fd_w32(0x2F03800 + 892, gpu_rtx_tier())
+    fd_w32(0x2F03800 + 896, inv)
+    fd_w32(0x2F03800 + 900, rtx_bn)
+    -> 1
+}
