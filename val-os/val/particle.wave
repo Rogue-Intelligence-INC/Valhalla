@@ -3,7 +3,8 @@ use val/surface
 use val/rend3d
 use val/disp_governor
 
-buf part_pool 12288
+# part_pool (12288 B) is a dynamic Space-backed slice from layout_fate.
+part_pool = 0
 part_inited = 0
 part_seed = 1337
 part_alive = 0
@@ -12,7 +13,10 @@ part_z_occ = 0
 part_culled = 0
 buf part_pr 16
 
-fn part_slot i -> part_pool + i * 48
+fn part_slot i {
+    when part_pool == 0 { part_pool = lf_buf_part_pool() }
+    -> part_pool + i * 48
+}
 
 fn part_rand {
     part_seed = (part_seed * 1103515245 + 12345) % 2147483647

@@ -6,7 +6,8 @@ use val/fate_registry
 use val/syslog
 
 buf http_req 4096
-buf http_rsp 16384
+# http_rsp (16384 B) is a dynamic Space-backed slice from layout_fate.
+http_rsp = 0
 buf http_host 64
 buf http_path 96
 buf http_body 1024
@@ -102,12 +103,12 @@ fn http_ip host {
     ? ip != 0 -> ip
     i = 0
     loop {
-        poke(262144 + i, peek(host + i))
+        poke(abi_io_off() + i, peek(host + i))
         when peek(host + i) == 0 { break }
         i = i + 1
         when i > 90 { break }
     }
-    -> syscall.hw(54, 262144, 0)
+    -> syscall.hw(54, abi_io_off(), 0)
 }
 
 fn http_append_str dst pos cap s {
@@ -217,6 +218,7 @@ fn http_parse_response resp_buf total {
 # Full HTTP/1.1 client: method is string literal; host/path/body/resp_buf are buf offsets.
 # Headers come from http_set_headers(auth_hdr, content_type).
 fn http_request method host port path body body_len resp_buf {
+    when http_rsp == 0 { http_rsp = lf_buf_http_rsp() }
     http_mod_init()
     resp_cap = http_opt_cap
     when resp_cap <= 0 { resp_cap = 16384 }
@@ -294,7 +296,7 @@ fn http_request method host port path body body_len resp_buf {
         i = 0
         loop {
             when i >= chunk { break }
-            poke(262144 + i, peek(http_req + sent + i))
+            poke(abi_io_off() + i, peek(http_req + sent + i))
             i = i + 1
         }
         when syscall.hw(57, slot, chunk) < 0 {
@@ -319,7 +321,7 @@ fn http_request method host port path body body_len resp_buf {
         loop {
             when i >= got { break }
             when total >= resp_cap - 1 { break }
-            poke(resp_buf + total, peek(262144 + i))
+            poke(resp_buf + total, peek(abi_io_off() + i))
             total = total + 1
             i = i + 1
         }
@@ -346,7 +348,7 @@ fn val_http_post_json host port path auth_hdr json_body {
     }
     http_set_headers(auth_hdr, "application/json")
     http_opt_cap = 16384
-    n = http_request("POST", host, port, path, json_body, blen, http_rsp)
+    n = http_request("POST", host, port, path, json_body, blen, lf_buf_http_rsp())
     when n <= 0 {
         out "httppost failed\n"
         -> 1
@@ -378,7 +380,7 @@ fn val_netcheck host port {
     http_str_to_buf("/api/echo", http_path, 96)
     http_set_headers("Bearer val-os-phaseD1", "application/json")
     http_opt_cap = 16384
-    n = http_request("POST", host, port, http_path, http_json_tx, p, http_rsp)
+    n = http_request("POST", host, port, http_path, http_json_tx, p, lf_buf_http_rsp())
     when n <= 0 {
         out "NetCheck FAIL rc="
         out n
@@ -462,6 +464,7 @@ fn http_build host path {
 }
 
 fn val_http_get host path port {
+    when http_rsp == 0 { http_rsp = lf_buf_http_rsp() }
     http_mod_init()
     when platform.probe() != 3 {
         out "http needs bare Val\n"
@@ -477,7 +480,7 @@ fn val_http_get host path port {
     i = 0
     loop {
         when i >= n { break }
-        poke(262144 + i, peek(http_req + i))
+        poke(abi_io_off() + i, peek(http_req + i))
         i = i + 1
     }
     when syscall.hw(57, slot, n) < 0 {
@@ -493,7 +496,7 @@ fn val_http_get host path port {
         loop {
             when i >= got { break }
             when total >= 16383 { break }
-            poke(http_rsp + total, peek(262144 + i))
+            poke(http_rsp + total, peek(abi_io_off() + i))
             total = total + 1
             i = i + 1
         }
@@ -528,37 +531,37 @@ fn val_http_serve port path {
         loop {
             when i >= got { break }
             when i >= 511 { break }
-            poke(http_req + i, peek(262144 + i))
+            poke(http_req + i, peek(abi_io_off() + i))
             i = i + 1
         }
     }
     n = vfs_get(path, http_body, 400)
     when n < 0 { n = 0 }
     i = 0
-    poke(262144 + 0, 72)
-    poke(262144 + 1, 84)
-    poke(262144 + 2, 84)
-    poke(262144 + 3, 80)
-    poke(262144 + 4, 47)
-    poke(262144 + 5, 49)
-    poke(262144 + 6, 46)
-    poke(262144 + 7, 48)
-    poke(262144 + 8, 32)
-    poke(262144 + 9, 50)
-    poke(262144 + 10, 48)
-    poke(262144 + 11, 48)
-    poke(262144 + 12, 32)
-    poke(262144 + 13, 79)
-    poke(262144 + 14, 75)
-    poke(262144 + 15, 13)
-    poke(262144 + 16, 10)
-    poke(262144 + 17, 13)
-    poke(262144 + 18, 10)
+    poke(abi_io_off() + 0, 72)
+    poke(abi_io_off() + 1, 84)
+    poke(abi_io_off() + 2, 84)
+    poke(abi_io_off() + 3, 80)
+    poke(abi_io_off() + 4, 47)
+    poke(abi_io_off() + 5, 49)
+    poke(abi_io_off() + 6, 46)
+    poke(abi_io_off() + 7, 48)
+    poke(abi_io_off() + 8, 32)
+    poke(abi_io_off() + 9, 50)
+    poke(abi_io_off() + 10, 48)
+    poke(abi_io_off() + 11, 48)
+    poke(abi_io_off() + 12, 32)
+    poke(abi_io_off() + 13, 79)
+    poke(abi_io_off() + 14, 75)
+    poke(abi_io_off() + 15, 13)
+    poke(abi_io_off() + 16, 10)
+    poke(abi_io_off() + 17, 13)
+    poke(abi_io_off() + 18, 10)
     i = 19
     j = 0
     loop {
         when j >= n { break }
-        poke(262144 + i, peek(http_body + j))
+        poke(abi_io_off() + i, peek(http_body + j))
         i = i + 1
         j = j + 1
     }
@@ -597,7 +600,7 @@ fn val_netbig host port {
     http_str_to_buf("/api/echo", http_path, 96)
     http_set_headers("Bearer val-os-phaseD1", "application/json")
     http_opt_cap = 16384
-    rc_n = http_request("POST", host, port, http_path, http_big, n, http_rsp)
+    rc_n = http_request("POST", host, port, http_path, http_big, n, lf_buf_http_rsp())
     out "NETBIG body="
     out n
     out " status="

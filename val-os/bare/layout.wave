@@ -36,7 +36,20 @@ fn abi_user_bridge -> abi_data() - sp_chunk_size()
 fn abi_user_ctrl -> abi_user_bridge() - sp_chunk_size()
 fn abi_user_surf_pages -> 30
 fn abi_user_surf -> abi_user_ctrl() - abi_user_surf_pages() * sp_chunk_size()
-fn abi_io -> abi_data() + 0x40000
+# Dynamic IPC / I/O layout (layout_fate governed). The service mailbox and the
+# abi_io bounce buffer live in the fixed high window above the GPU state block
+# (0xE0000..0xE0120) and below the process-argument page (0xF0000), so the
+# growing static buf + string-pool area (from 0x4000) and the Tile heap
+# (up to 0xCF000) can never reach them. Every kernel, service and client user
+# reads these canonical offsets; nothing hardcodes 0x3E000 / 0x40000.
+fn abi_mbox_off -> 0xE8000
+fn abi_mbox_bytes -> 448
+fn abi_io_off -> 0xEA000
+fn abi_io_bytes -> 4096
+fn abi_argv_off -> 0xF0000
+fn abi_gpu_state_end -> 0xE1000
+fn abi_heap_limit -> 0xCF000
+fn abi_io -> abi_data() + abi_io_off()
 fn sp_chunk_size -> 4096
 fn sp_pages bytes -> (bytes + sp_chunk_size() - 1) / sp_chunk_size()
 fn abi_region -> sp_chunk_size() * (sp_chunk_size() / 8)

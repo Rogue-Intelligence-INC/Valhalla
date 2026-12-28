@@ -101,13 +101,13 @@ fn k_deny {
     -> 0
 }
 
-nr = peek64(253952)
-a = peek64(253960)
-b = peek64(253968)
-c = peek64(253976)
+nr = peek64(abi_mbox_off())
+a = peek64((abi_mbox_off() + 8))
+b = peek64((abi_mbox_off() + 16))
+c = peek64((abi_mbox_off() + 24))
 when k_requires_auth(nr, a) == 0 { k_deny() }
-k_copy(254016, k_path)
-k_copy(254208, k_path2)
+k_copy((abi_mbox_off() + 64), k_path)
+k_copy((abi_mbox_off() + 256), k_path2)
 
 when nr == 2 {
     flags = b
@@ -179,9 +179,9 @@ when nr == 217 {
 }
 
 when nr == 1 {
-    when peek64(254008) == 0 { k_deny() }
-    when peek64(254000) == 1 { k_allow() }
-    when k_bits(peek64(253984), peek32(k_stat + 32), peek64(253992), 2) == 0 { k_deny() }
+    when peek64((abi_mbox_off() + 56)) == 0 { k_deny() }
+    when peek64((abi_mbox_off() + 48)) == 1 { k_allow() }
+    when k_bits(peek64((abi_mbox_off() + 32)), peek32(k_stat + 32), peek64((abi_mbox_off() + 40)), 2) == 0 { k_deny() }
     k_allow()
 }
 

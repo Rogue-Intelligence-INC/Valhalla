@@ -3,7 +3,8 @@
 use val/hw
 use val/dev
 
-buf aud_pcm 20480
+# aud_pcm (20480 B) is a dynamic Space-backed slice from layout_fate.
+aud_pcm = 0
 buf aud_st 16
 
 poke32(aud_st, 0)
@@ -44,6 +45,8 @@ fn val_audio_init {
 }
 
 fn val_audio_beep {
+    aud_pcm = lf_buf_aud_pcm()
+    ? aud_pcm == 0 -> 0 - 1
     ? hw_bare() == 0 -> 0 - 1
     when peek32(aud_st + 8) == 0 {
         ? val_audio_init() != 0 -> 0 - 1

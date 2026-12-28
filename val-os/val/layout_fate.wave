@@ -15,6 +15,178 @@ use val/alg_group
 lf_inited = 0
 lf_last_tier = 3
 
+# ?? Dynamic Space-backed large buffers ??????????????????????????????
+# The largest static bufs (comp_fb, surf_color_pool, surf_z_pool, aud_pcm,
+# http_rsp, part_pool, web_raw) are realized at first use as slices of one
+# contiguous run of Space pool chunks (dedicated Space sid 8), outside the
+# Wave linear window. Callers keep using abi_data-relative offsets, exactly
+# like static bufs, because Space pages are identity-reachable at pa - abi_data.
+# Registry (one record per buffer, 4 u32: id, offset, bytes, pages):
+buf lf_dyn_tbl 128
+lf_dyn_ready = 0
+lf_dyn_base = 0
+lf_dyn_bytes = 0
+lf_dyn_pages = 0
+lf_dyn_count = 0
+lf_dyn_fail = 0
+
+fn lf_dyn_sid -> 8
+fn lf_dyn_n -> 7
+fn lf_dyn_size i {
+    ? i == 0 -> 65536
+    ? i == 1 -> 65536
+    ? i == 2 -> 16384
+    ? i == 3 -> 20480
+    ? i == 4 -> 16384
+    ? i == 5 -> 12288
+    ? i == 6 -> 8192
+    -> 0
+}
+
+# Find a run of n consecutive free 4 KiB Space extents (extent index order is
+# physical order, so the run is physically contiguous) and claim it for sid.
+fn lf_space_claim_contig sid n {
+    sp_ensure_init()
+    ? n <= 0 -> 0
+    sb = sp_base()
+    chunks = fb_r32(sb + 52)
+    ? n > chunks -> 0
+    # Search from the top of the pool downwards so the low extents stay free
+    # and contiguous for Space-backed dynamic surfaces (sp_grow takes the
+    # lowest free extent), keeping their pages physically contiguous.
+    start = 0 - 1
+    e = chunks - n
+    loop {
+        when e < 0 || start >= 0 { break }
+        ok = 1
+        k = 0
+        loop {
+            when k >= n { break }
+            when fb_r32(sp_ext(e + k) + 20) != 0 { ok = 0 }
+            k = k + 1
+        }
+        when ok == 1 { start = e }
+        e = e - 1
+    }
+    ? start < 0 -> 0
+    d = sp_desc(sid)
+    when fb_r32(d + 4) == 0 { sp_create(sid, n * 4096, 0, 3) }
+    k = 0
+    loop {
+        when k >= n { break }
+        ea = sp_ext(start + k)
+        gen = fb_r64(d + 24) + 1
+        old_head = fb_r32(d + 40)
+        fb_w32(ea + 16, sid)
+        fb_w32(ea + 20, 1)
+        fb_w32(ea + 24, gen)
+        fb_w32(ea + 28, old_head)
+        fb_w32(d + 40, start + k)
+        fb_w32(d + 44, fb_r32(d + 44) + 1)
+        fb_w64(d + 24, gen)
+        fb_w64(d + 48, fb_r64(d + 48) + 4096)
+        fb_w64(d + 56, fb_r64(ea + 0))
+        fb_w32(sb + 16, fb_r32(sb + 16) + 1)
+        fb_w64(sb + 40, fb_r64(sb + 40) + 4096)
+        fb_w64(sb + 72, fb_r64(sb + 72) + 1)
+        k = k + 1
+    }
+    -> fb_r64(sp_ext(start) + 0)
+}
+
+fn lf_dyn_ensure {
+    ? lf_dyn_ready == 1 -> 1
+    ? lf_dyn_fail == 1 -> 0
+    total = 0
+    i = 0
+    loop {
+        when i >= lf_dyn_n() { break }
+        total = total + lf_dyn_size(i)
+        i = i + 1
+    }
+    pages = (total + 4095) / 4096
+    pa = lf_space_claim_contig(lf_dyn_sid(), pages)
+    when pa == 0 || pa < abi_data() + 0x100000 {
+        lf_dyn_fail = 1
+        -> 0
+    }
+    base = pa - abi_data()
+    i = 0
+    loop {
+        when i >= pages * 4096 { break }
+        poke64(base + i, 0)
+        i = i + 8
+    }
+    off = 0
+    i = 0
+    loop {
+        when i >= lf_dyn_n() { break }
+        rec = lf_dyn_tbl + i * 16
+        poke32(rec + 0, i)
+        poke32(rec + 4, base + off)
+        poke32(rec + 8, lf_dyn_size(i))
+        poke32(rec + 12, (lf_dyn_size(i) + 4095) / 4096)
+        off = off + lf_dyn_size(i)
+        i = i + 1
+    }
+    lf_dyn_base = base
+    lf_dyn_bytes = total
+    lf_dyn_pages = pages
+    lf_dyn_count = lf_dyn_n()
+    lf_dyn_ready = 1
+    -> 1
+}
+
+fn lf_dyn_buf i {
+    ? lf_dyn_ensure() == 0 -> 0
+    ? i < 0 || i >= lf_dyn_count -> 0
+    -> peek32(lf_dyn_tbl + i * 16 + 4)
+}
+fn lf_buf_comp_fb -> lf_dyn_buf(0)
+fn lf_buf_surf_color -> lf_dyn_buf(1)
+fn lf_buf_surf_z -> lf_dyn_buf(2)
+fn lf_buf_aud_pcm -> lf_dyn_buf(3)
+fn lf_buf_http_rsp -> lf_dyn_buf(4)
+fn lf_buf_part_pool -> lf_dyn_buf(5)
+fn lf_buf_web_raw -> lf_dyn_buf(6)
+
+# Static footprint end = Tile heap arena start (TILE_SLOT_ARENA, set by the
+# Wave startup to the aligned end of static bufs + string pool).
+fn lf_static_end -> peek64(888832 + 88)
+
+# Non-overlap invariant for the buffer / IPC layout:
+#   static bufs + string pool < Tile heap limit (0xCF000)
+#   heap limit <= globals (0xD0000) < Fate page (0xD8000)
+#   GPU state end (0xE1000) <= mailbox < mailbox + 448 <= abi_io
+#   abi_io + 4096 <= argv page (0xF0000) < linear end (0x100000)
+#   dynamic Space buffers realized outside the 1 MiB linear window
+fn lf_buf_invariants {
+    inv = 0
+    se = lf_static_end()
+    when se > 0x4000 && se >= abi_heap_limit() { inv = inv + 1 }
+    when se > 0x4000 && se >= abi_mbox_off() { inv = inv + 2 }
+    when abi_mbox_off() < abi_gpu_state_end() { inv = inv + 4 }
+    when abi_mbox_off() + abi_mbox_bytes() > abi_io_off() { inv = inv + 8 }
+    when abi_io_off() + abi_io_bytes() > abi_argv_off() { inv = inv + 16 }
+    when abi_argv_off() + 4096 > 0x100000 { inv = inv + 32 }
+    when lf_dyn_ready == 1 {
+        when lf_dyn_base < 0x100000 { inv = inv + 64 }
+        i = 0
+        loop {
+            when i >= lf_dyn_count { break }
+            b = peek32(lf_dyn_tbl + i * 16 + 4)
+            when b < lf_dyn_base || b + peek32(lf_dyn_tbl + i * 16 + 8) > lf_dyn_base + lf_dyn_pages * 4096 { inv = inv + 128 }
+            when i > 0 {
+                pb = peek32(lf_dyn_tbl + (i - 1) * 16 + 4)
+                when b < pb + peek32(lf_dyn_tbl + (i - 1) * 16 + 8) { inv = inv + 256 }
+            }
+            i = i + 1
+        }
+    }
+    when lf_dyn_fail == 1 { inv = inv + 512 }
+    -> inv
+}
+
 fn lf_fb off -> 0x2F03800 + 756 + off
 
 fn lf_code_bytes {
@@ -96,3 +268,4 @@ fn lf_headroom -> fb_r32(lf_fb(16))
 fn lf_gen -> fb_r32(lf_fb(32))
 fn lf_vscore -> fb_r32(lf_fb(36))
 fn lf_inv -> fb_r32(lf_fb(40))
+fn lf_buf_inv -> lf_buf_invariants()

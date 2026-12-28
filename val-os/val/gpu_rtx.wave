@@ -42,7 +42,7 @@ fn rtx_recv slot need {
             i = 0
             loop {
                 when i >= rc || got >= 512 { break }
-                poke(rtx_rx + got, peek(262144 + i))
+                poke(rtx_rx + got, peek(abi_io_off() + i))
                 got = got + 1
                 i = i + 1
             }
@@ -66,20 +66,20 @@ fn gpu_rtx_job {
     i = 0
     loop {
         when i >= 8 { break }
-        poke(262144 + i, peek(rtx_magic + i))
+        poke(abi_io_off() + i, peek(rtx_magic + i))
         i = i + 1
     }
-    poke32(262152, 2)
-    poke32(262156, 16)
-    poke32(262160, 256)
-    poke32(262164, 0)
-    poke64(262168, 0)
-    poke64(262176, 0)
+    poke32((abi_io_off() + 8), 2)
+    poke32((abi_io_off() + 12), 16)
+    poke32((abi_io_off() + 16), 256)
+    poke32((abi_io_off() + 20), 0)
+    poke64((abi_io_off() + 24), 0)
+    poke64((abi_io_off() + 32), 0)
     i = 0
     loop {
         when i >= 16 { break }
-        poke64(262184 + i * 8, i * 3 + 1)
-        poke64(262312 + i * 8, i * 5 + 2)
+        poke64((abi_io_off() + 40) + i * 8, i * 3 + 1)
+        poke64((abi_io_off() + 168) + i * 8, i * 5 + 2)
         i = i + 1
     }
     t0 = bridge.ticks()
@@ -213,19 +213,19 @@ fn rtx_send_job slot op n {
     i = 0
     loop {
         when i >= 8 { break }
-        poke(262144 + i, peek(rtx_magic + i))
+        poke(abi_io_off() + i, peek(rtx_magic + i))
         i = i + 1
     }
-    poke32(262152, op)
-    poke32(262156, n)
-    poke32(262160, 256)
-    poke32(262164, 0)
-    poke64(262168, 0)
-    poke64(262176, 0)
+    poke32((abi_io_off() + 8), op)
+    poke32((abi_io_off() + 12), n)
+    poke32((abi_io_off() + 16), 256)
+    poke32((abi_io_off() + 20), 0)
+    poke64((abi_io_off() + 24), 0)
+    poke64((abi_io_off() + 32), 0)
     i = 0
     loop {
         when i >= n { break }
-        poke64(262184 + i * 8, peek64(rtx_ina + i * 8))
+        poke64((abi_io_off() + 40) + i * 8, peek64(rtx_ina + i * 8))
         i = i + 1
     }
     len = 40 + n * 8
@@ -233,7 +233,7 @@ fn rtx_send_job slot op n {
         i = 0
         loop {
             when i >= n { break }
-            poke64(262184 + n * 8 + i * 8, peek64(rtx_inb + i * 8))
+            poke64((abi_io_off() + 40) + n * 8 + i * 8, peek64(rtx_inb + i * 8))
             i = i + 1
         }
         len = len + n * 8
@@ -514,7 +514,7 @@ fn rtx_recv_all slot need {
             i = 0
             loop {
                 when i >= rc || got >= 512 { break }
-                poke(rtx_rx + got, peek(262144 + i))
+                poke(rtx_rx + got, peek(abi_io_off() + i))
                 got = got + 1
                 i = i + 1
             }
@@ -530,7 +530,7 @@ fn rtx_graph_send slot reqlen need {
     i = 0
     loop {
         when i >= reqlen { break }
-        poke(262144 + i, peek(rtx_gpk + i))
+        poke(abi_io_off() + i, peek(rtx_gpk + i))
         i = i + 1
     }
     got = 0

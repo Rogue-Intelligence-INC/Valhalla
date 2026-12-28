@@ -4,8 +4,10 @@ use val/alg_group
 
 surf_inited = 0
 buf surf_tbl 1024
-buf surf_color_pool 65536
-buf surf_z_pool 16384
+# surf_color_pool (65536 B) and surf_z_pool (16384 B) are dynamic Space-backed
+# slices from layout_fate (lf_buf_surf_color / lf_buf_surf_z), realized in surf_init.
+surf_color_pool = 0
+surf_z_pool = 0
 surf_color_bump = 0
 surf_z_bump = 0
 
@@ -42,6 +44,8 @@ fn surf_desc id -> surf_tbl + id * 128
 fn surf_init {
     ? surf_inited == 1 -> 1
     surf_inited = 1
+    surf_color_pool = lf_buf_surf_color()
+    surf_z_pool = lf_buf_surf_z()
     i = 0
     loop {
         when i >= 1024 { break }

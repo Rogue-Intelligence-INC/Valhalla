@@ -16,7 +16,8 @@ fn web_fate_pace items {
     -> b
 }
 
-buf web_raw 8192
+# web_raw (8192 B) is a dynamic Space-backed slice from layout_fate.
+web_raw = 0
 buf web_text 4096
 buf web_line 64
 buf web_rline 64
@@ -156,6 +157,7 @@ fn web_defaults {
 }
 
 fn web_fetch {
+    when web_raw == 0 { web_raw = lf_buf_web_raw() }
     port = peek32(web_state + 4)
     when port <= 0 { port = 80 }
     poke32(web_state + 4, port)
@@ -168,7 +170,7 @@ fn web_fetch {
     i = 0
     loop {
         when i >= n { break }
-        poke(262144 + i, peek(http_req + i))
+        poke(abi_io_off() + i, peek(http_req + i))
         i = i + 1
     }
     when syscall.hw(57, slot, n) < 0 {
@@ -184,7 +186,7 @@ fn web_fetch {
         loop {
             when i >= got { break }
             when total >= 8191 { break }
-            poke(web_raw + total, peek(262144 + i))
+            poke(web_raw + total, peek(abi_io_off() + i))
             total = total + 1
             i = i + 1
         }

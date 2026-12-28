@@ -17,7 +17,8 @@ comp_force_full = 0
 comp_backdrop_color = 0x0A0E14
 buf comp_wins 1024
 # 16,384-pixel (64 KB) tiled composite backbuffer; any dirty rect is automatically tiled into <=16384 px strips.
-buf comp_fb 65536
+# comp_fb (65536 B) is a dynamic Space-backed slice from layout_fate, realized in comp_init.
+comp_fb = 0
 buf comp_ev_buf 48
 buf comp_num_tmp 16
 
@@ -26,6 +27,7 @@ fn comp_desc wid -> comp_wins + wid * 128
 fn comp_init {
     ? comp_inited == 1 -> 1
     comp_inited = 1
+    comp_fb = lf_buf_comp_fb()
     i = 0
     loop {
         when i >= 1024 { break }
@@ -309,6 +311,7 @@ fn comp_rebalance {
 
 # Composite one tile (tx, ty, tw, th) in ascending Z order into comp_fb, then present to HAL.
 fn comp_render_tile tx ty tw th {
+    when comp_fb == 0 { comp_fb = lf_buf_comp_fb() }
     bg_argb = 255 * 16777216 + (comp_backdrop_color % 16777216)
     n = tw * th
     i = 0

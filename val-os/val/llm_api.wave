@@ -296,7 +296,7 @@ fn llm_chat sys_text prompt out_buf cap {
     blen = llm_build_chat(sys_text, prompt)
     http_set_headers_buf(llm_auth_header())
     http_opt_cap = 16384
-    n = http_request("POST", llm_host, llm_port, llm_path, llm_req, blen, http_rsp)
+    n = http_request("POST", llm_host, llm_port, llm_path, llm_req, blen, lf_buf_http_rsp())
     when n <= 0 || http_status() != 200 {
         code = 0 - 1
         when n > 0 { code = 0 - http_status() }
@@ -340,7 +340,7 @@ fn llm_inf_vein_call payload out_buf cap {
 
     http_set_headers_buf(llm_auth_header())
     http_opt_cap = 16384
-    n = http_request("POST", llm_host, llm_port, llm_vein_path, llm_req, pos, http_rsp)
+    n = http_request("POST", llm_host, llm_port, llm_vein_path, llm_req, pos, lf_buf_http_rsp())
     when n <= 0 || http_status() != 200 {
         llm_fail = llm_fail + 1
         fr_report_usage(8, 0, 0, 1)

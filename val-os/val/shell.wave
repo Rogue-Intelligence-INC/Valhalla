@@ -541,9 +541,9 @@ fn do_dns {
 
 fn do_udp {
     when platform.probe() == 3 {
-        poke(262144, 86)
-        poke(262145, 65)
-        poke(262146, 76)
+        poke(abi_io_off(), 86)
+        poke((abi_io_off() + 1), 65)
+        poke((abi_io_off() + 2), 76)
         out syscall.hw(55, syscall.hw(52, 0, 0), 40001 + 7 * 65536)
         -> 0
     }
@@ -1332,39 +1332,39 @@ fn dispatch {
         out "netstat rc="
         out rc
         out " srtt="
-        out peek32(262144 + 4)
+        out peek32(abi_io_off() + 4)
         out " rttvar="
-        out peek32(262144 + 8)
+        out peek32(abi_io_off() + 8)
         out " rto="
-        out peek32(262144 + 12)
+        out peek32(abi_io_off() + 12)
         out " tx_mss="
-        out peek32(262144 + 16)
+        out peek32(abi_io_off() + 16)
         out " retries="
-        out peek32(262144 + 20)
+        out peek32(abi_io_off() + 20)
         out " loss_permille="
-        out peek32(262144 + 44)
+        out peek32(abi_io_off() + 44)
         out " connects="
-        out peek32(262144 + 24)
+        out peek32(abi_io_off() + 24)
         out " ok="
-        out peek32(262144 + 28)
+        out peek32(abi_io_off() + 28)
         out " retrans="
-        out peek32(262144 + 32)
+        out peek32(abi_io_off() + 32)
         out " timeouts="
-        out peek32(262144 + 36)
+        out peek32(abi_io_off() + 36)
         out " rst="
-        out peek32(262144 + 40)
+        out peek32(abi_io_off() + 40)
         out " sport="
-        out peek32(262144 + 48)
+        out peek32(abi_io_off() + 48)
         out " isn="
-        out peek32(262144 + 52)
+        out peek32(abi_io_off() + 52)
         out " tx_bytes="
-        out peek32(262144 + 60)
+        out peek32(abi_io_off() + 60)
         out " rx_bytes="
-        out peek32(262144 + 64)
+        out peek32(abi_io_off() + 64)
         out " opt_epochs="
-        out peek32(262144 + 56)
+        out peek32(abi_io_off() + 56)
         out " link="
-        out peek32(262144 + 76)
+        out peek32(abi_io_off() + 76)
         out " mod_net_state="
         out fr_state_of(1)
         out " health="

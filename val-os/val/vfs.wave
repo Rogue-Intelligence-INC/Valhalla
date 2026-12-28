@@ -943,12 +943,12 @@ fn vfs_boot {
     when vfs_heap < vfs_data + 1 + vfs_base / 2 { vfs_heap = vfs_data + 1 + vfs_base / 2 }
     ? vfs_heap >= vfs_data + syscall.hw(47, 0, 0) -> 1
     when vfs_next < 1 { vfs_next = 1 }
-    vfs_scopy(254208, vfs_cwd)
+    vfs_scopy((abi_mbox_off() + 256), vfs_cwd)
     when peek(vfs_cwd) == 0 {
         poke(vfs_cwd, 47)
         poke(vfs_cwd + 1, 0)
     }
-    vfs_user = peek64(253984)
+    vfs_user = peek64((abi_mbox_off() + 32))
     vfs_mounted = peek32(12540)
     vfs_aux_nodes = peek32(12544)
     -> 0
@@ -1111,16 +1111,16 @@ fn vfs_open path flags {
         vfs_save_ct(i)
     }
     vfs_norm(path, vfs_path)
-    vfs_copy(vfs_path, 254016, 192)
-    poke64(253992, vfs_u32(12))
-    poke64(254000, vfs_u32(28))
-    poke64(254008, vfs_u32(20))
-    poke64(253976, vfs_u32(24))
+    vfs_copy(vfs_path, (abi_mbox_off() + 64), 192)
+    poke64((abi_mbox_off() + 40), vfs_u32(12))
+    poke64((abi_mbox_off() + 48), vfs_u32(28))
+    poke64((abi_mbox_off() + 56), vfs_u32(20))
+    poke64((abi_mbox_off() + 24), vfs_u32(24))
     -> i
 }
 
 fn vfs_read node pos n {
-    vfs_route(254016, vfs_tmp)
+    vfs_route((abi_mbox_off() + 64), vfs_tmp)
     ? node < 0 -> 0 - 1
     vfs_load_ct(node)
     ? vfs_u32(12) == 2 -> 0 - 1
@@ -1132,11 +1132,11 @@ fn vfs_read node pos n {
     ? left <= 0 -> 0
     ? lba == 0 -> 0
     when left > 4096 { left = 4096 }
-    -> vfs_disk_rd(lba, pos, left, 262144)
+    -> vfs_disk_rd(lba, pos, left, abi_io_off())
 }
 
 fn vfs_write node pos n {
-    vfs_route(254016, vfs_tmp)
+    vfs_route((abi_mbox_off() + 64), vfs_tmp)
     ? node < 0 -> 0 - 1
     vfs_load_ct(node)
     ? vfs_u32(12) == 2 -> 0 - 1
@@ -1175,7 +1175,7 @@ fn vfs_write node pos n {
         vfs_free_push(old, olds)
         vfs_save_super()
     }
-    wrote = vfs_disk_wr(vfs_u32(52), pos, n, 262144)
+    wrote = vfs_disk_wr(vfs_u32(52), pos, n, abi_io_off())
     when wrote > 0 {
         end = pos + wrote
         when end > vfs_u32(28) { vfs_pu32(28, end) }
@@ -1192,38 +1192,38 @@ fn vfs_stat path {
     z = 0
     loop {
         when z >= 144 { break }
-        poke(262144 + z, 0)
+        poke(abi_io_off() + z, 0)
         z = z + 1
     }
     perm = vfs_u32(20)
     when vfs_u32(12) == 2 { perm = perm + 16384 }
-    poke(262144 + 24, perm - (perm / 256) * 256)
+    poke(abi_io_off() + 24, perm - (perm / 256) * 256)
     perm2 = perm / 256
-    poke(262144 + 25, perm2 - (perm2 / 256) * 256)
+    poke(abi_io_off() + 25, perm2 - (perm2 / 256) * 256)
     perm3 = perm / 65536
-    poke(262144 + 26, perm3 - (perm3 / 256) * 256)
-    poke(262144 + 27, perm / 16777216)
+    poke(abi_io_off() + 26, perm3 - (perm3 / 256) * 256)
+    poke(abi_io_off() + 27, perm / 16777216)
     own = vfs_u32(24)
-    poke(262144 + 28, own - (own / 256) * 256)
+    poke(abi_io_off() + 28, own - (own / 256) * 256)
     own2 = own / 256
-    poke(262144 + 29, own2 - (own2 / 256) * 256)
-    poke(262144 + 30, 0)
-    poke(262144 + 31, 0)
+    poke(abi_io_off() + 29, own2 - (own2 / 256) * 256)
+    poke(abi_io_off() + 30, 0)
+    poke(abi_io_off() + 31, 0)
     gid = vfs_u32(44)
-    poke(262144 + 32, gid - (gid / 256) * 256)
-    poke(262144 + 33, (gid / 256) - (gid / 65536) * 256)
-    poke(262144 + 34, 0)
-    poke(262144 + 35, 0)
+    poke(abi_io_off() + 32, gid - (gid / 256) * 256)
+    poke(abi_io_off() + 33, (gid / 256) - (gid / 65536) * 256)
+    poke(abi_io_off() + 34, 0)
+    poke(abi_io_off() + 35, 0)
     mt = vfs_u32(60)
-    poke(262144 + 56, mt - (mt / 256) * 256)
-    poke(262144 + 57, (mt / 256) - (mt / 65536) * 256)
-    poke(262144 + 58, (mt / 65536) - (mt / 16777216) * 256)
-    poke(262144 + 59, mt / 16777216)
+    poke(abi_io_off() + 56, mt - (mt / 256) * 256)
+    poke(abi_io_off() + 57, (mt / 256) - (mt / 65536) * 256)
+    poke(abi_io_off() + 58, (mt / 65536) - (mt / 16777216) * 256)
+    poke(abi_io_off() + 59, mt / 16777216)
     sz = vfs_u32(28)
     k = 0
     loop {
         when k >= 8 { break }
-        poke(262144 + 48 + k, sz - (sz / 256) * 256)
+        poke(abi_io_off() + 48 + k, sz - (sz / 256) * 256)
         sz = sz / 256
         k = k + 1
     }
@@ -1361,7 +1361,7 @@ fn vfs_class pathq {
 # ── 有界有序选择（通用形式的一个实例）─────────────────────────
 # P = (D, I, K, F, W, R, T)
 #   D 资源域   节点表（按路径/基名检索）
-#   I 输入     查询串；容量 cap(+253976，上限 4096)
+#   I 输入     查询串；容量 cap(+(abi_mbox_off() + 24)，上限 4096)
 #   K 约束     匹配为硬判据：路径相等 / 基名相等 / 基名后缀 / 路径子串
 #   F 算子     选择（有界 + 有序）
 #   W 输出     dent 记录序列（reclen/type/name）
@@ -1391,7 +1391,7 @@ fn vfs_key cls idx {
 fn vfs_list path {
     vfs_copy(path, vfs_tmp, 192)
     ? peek(vfs_tmp) == 0 -> 0 - 1
-    cap = peek64(253976)
+    cap = peek64((abi_mbox_off() + 24))
     # 消费描述符 1：经 Tile 句柄取容量上限；句柄为 0 或 family 不符则回落 4096。
     # 代数未加载（句柄为 0）时回落 4096；V2 已用"取消默认"证明此刻确为 0。
     d = peek64(888832 + 1024)
@@ -1441,7 +1441,7 @@ fn vfs_list path {
         when next == off { break }
         off = next
     }
-    vfs_copy(vfs_dents, 262144, off)
+    vfs_copy(vfs_dents, abi_io_off(), off)
     -> off
 }
 
@@ -1565,7 +1565,7 @@ fn vfs_chdir path {
     vfs_load_ct(i)
     ? vfs_u32(12) != 2 -> 0 - 1
     vfs_norm(path, vfs_cwd)
-    vfs_copy(vfs_cwd, 254208, 192)
+    vfs_copy(vfs_cwd, (abi_mbox_off() + 256), 192)
     -> 0
 }
 
@@ -1709,38 +1709,38 @@ fn vfs_done rc {
 
 when vfs_boot() != 0 { vfs_done(0 - 1) }
 
-nr = peek64(253952)
-when nr == 2 { vfs_done(vfs_open(254016, peek64(253968))) }
-when nr == 0 { vfs_done(vfs_read(peek64(253968), peek64(253976), peek64(254008))) }
-when nr == 1 { vfs_done(vfs_write(peek64(253968), peek64(253976), peek64(254008))) }
-when nr == 4 { vfs_done(vfs_stat(254016)) }
+nr = peek64(abi_mbox_off())
+when nr == 2 { vfs_done(vfs_open((abi_mbox_off() + 64), peek64((abi_mbox_off() + 16)))) }
+when nr == 0 { vfs_done(vfs_read(peek64((abi_mbox_off() + 16)), peek64((abi_mbox_off() + 24)), peek64((abi_mbox_off() + 56)))) }
+when nr == 1 { vfs_done(vfs_write(peek64((abi_mbox_off() + 16)), peek64((abi_mbox_off() + 24)), peek64((abi_mbox_off() + 56)))) }
+when nr == 4 { vfs_done(vfs_stat((abi_mbox_off() + 64))) }
 when nr == 8 { vfs_done(0) }
 when nr == 79 {
-    vfs_scopy(vfs_cwd, 262144)
+    vfs_scopy(vfs_cwd, abi_io_off())
     vfs_done(0)
 }
-when nr == 80 { vfs_done(vfs_chdir(254016)) }
-when nr == 82 { vfs_done(vfs_rename(254016, 254208)) }
+when nr == 80 { vfs_done(vfs_chdir((abi_mbox_off() + 64))) }
+when nr == 82 { vfs_done(vfs_rename((abi_mbox_off() + 64), (abi_mbox_off() + 256))) }
 when nr == 83 {
-    i = vfs_add(254016, 1)
+    i = vfs_add((abi_mbox_off() + 64), 1)
     when i < 0 { vfs_done(0 - 1) }
     vfs_done(0)
 }
-when nr == 84 { vfs_done(vfs_rmdir(254016)) }
-when nr == 87 { vfs_done(vfs_unlink(254016)) }
+when nr == 84 { vfs_done(vfs_rmdir((abi_mbox_off() + 64))) }
+when nr == 87 { vfs_done(vfs_unlink((abi_mbox_off() + 64))) }
 when nr == 88 { vfs_done(vfs_organize()) }
 when nr == 90 { vfs_done(vfs_gc()) }
-when nr == 92 { vfs_done(vfs_preserve(254016, peek64(253968))) }
-when nr == 97 { vfs_done(vfs_chmod(254016, peek64(253976))) }
-when nr == 217 { vfs_done(vfs_list(254016)) }
+when nr == 92 { vfs_done(vfs_preserve((abi_mbox_off() + 64), peek64((abi_mbox_off() + 16)))) }
+when nr == 97 { vfs_done(vfs_chmod((abi_mbox_off() + 64), peek64((abi_mbox_off() + 24)))) }
+when nr == 217 { vfs_done(vfs_list((abi_mbox_off() + 64))) }
 when nr == 98 { vfs_done(vfs_fsck()) }
 when nr == 101 { vfs_done(vfs_mount()) }
 when nr == 99 {
-    i = vfs_find(254016)
+    i = vfs_find((abi_mbox_off() + 64))
     when i < 0 { vfs_done(0 - 1) }
     vfs_load_ct(i)
-    vfs_pu32(24, peek64(253960))
-    vfs_pu32(44, peek64(253960))
+    vfs_pu32(24, peek64((abi_mbox_off() + 8)))
+    vfs_pu32(44, peek64((abi_mbox_off() + 8)))
     vfs_save_ct(i)
     vfs_done(0)
 }

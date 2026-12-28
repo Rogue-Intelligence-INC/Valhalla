@@ -8,10 +8,10 @@ fn ps_slice {
     mode = peek32(0x1213020)
     when mode == 1 { slice = 64 }
     when mode == 3 { slice = 20 }
-    i = peek64(253960)
+    i = peek64((abi_mbox_off() + 8))
     when i > 700 { slice = slice - 8 }
     when i < 300 { slice = slice + 8 }
-    e = peek64(253968)
+    e = peek64((abi_mbox_off() + 16))
     when e > 700 { slice = slice + 4 }
     when slice < 8 { slice = 8 }
     when slice > 200 { slice = 200 }
@@ -19,7 +19,7 @@ fn ps_slice {
 }
 
 fn ps_core {
-    -> place_core(peek64(253960))
+    -> place_core(peek64((abi_mbox_off() + 8)))
 }
 
 fn ps_pool {
@@ -46,15 +46,15 @@ fn ps_gpu_plan {
         chunk = 256
         when field > 700 { chunk = 512 }
         when field < 300 { chunk = 64 }
-        poke32(254016 + field * 4, chunk)
+        poke32((abi_mbox_off() + 64) + field * 4, chunk)
         field = field + 1
     }
     -> 64
 }
 
-nr = peek64(253952)
-a = peek64(253960)
-b = peek64(253968)
+nr = peek64(abi_mbox_off())
+a = peek64((abi_mbox_off() + 8))
+b = peek64((abi_mbox_off() + 16))
 when nr == 1 { syscall.hw(49, ps_slice(), 0) }
 when nr == 2 { syscall.hw(49, ps_signal(a, b), 0) }
 when nr == 3 { syscall.hw(49, peek32(12504), 0) }

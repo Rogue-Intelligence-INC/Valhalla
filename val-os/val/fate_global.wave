@@ -231,7 +231,7 @@ fn net_fate_adapt_tick {
     rc = syscall.hw(62, 1, 0)
     when rc > 0 { syscall.hw(63, 0, 0) }
     when rc < 0 { -> 0 }
-    st = peek32(262144 + 76)
+    st = peek32(abi_io_off() + 76)
     when nf_seen == 0 {
         nf_prev_link = st
         nf_seen = 1

@@ -175,7 +175,7 @@ fn vn_policy table nr a b c {
     poke32(0x302c, 64)
     poke64(0x3020, vn_ref(table, 26))
     bare.call(vn_ref(table, 24))
-    mb = 0x3e000
+    mb = abi_mbox_off()
     poke64(mb, nr)
     poke64(mb + 8, a)
     poke64(mb + 16, b)
@@ -244,8 +244,8 @@ fn vn_network table nr a b {
     bare.call(vn_ref(table, 21), 0x3800000, mem)
     vn_worker_memory(table, mem, vn_get32(table, 35))
     poke64(0x3020, 0)
-    mb = mem - abi_data() + 0x3e000
-    io = mem + 0x40000
+    mb = mem - abi_data() + abi_mbox_off()
+    io = mem + abi_io_off()
     poke64(mb, nr)
     poke64(mb + 8, a)
     poke64(mb + 16, b)
@@ -286,7 +286,7 @@ fn vn_schedule table nr a b {
     poke64(0xe0008, 0)
     poke64(0xe0010, 0)
     poke32(0x30d8, vn_get32(table, 39))
-    mb = mem - abi_data() + 0x3e000
+    mb = mem - abi_data() + abi_mbox_off()
     poke64(mb, nr)
     poke64(mb + 8, a)
     poke64(mb + 16, b)
@@ -314,7 +314,7 @@ fn vfs_native table nr a b c path other {
     bare.call(vn_ref(table, 21), 0x3400000, 0x3600000)
     vn_boot_memory(table)
 
-    mb = 0x3e000
+    mb = abi_mbox_off()
     io = abi_io()
     n = vn_get64(table, 9)
     poke64(mb, nr)
