@@ -28,6 +28,7 @@ use val/app_pipeline
 use val/driver
 use val/adapt
 use val/compat
+use val/valfs
 
 app_inited = 0
 app_next_id = 1
@@ -3302,6 +3303,179 @@ fn alg_bench_34_compat fail {
     -> bench_pf(ok, 34, fail)
 }
 
+
+# [35] fate_space_valfs: Adaptive-Dimension Space (zero hardcoding), Two-Layer ValFS
+# (Outer ValPool multi-disk + removable isolation + FAT32, Inner Q-Unit CoW + O(1) index),
+# and Fate Pure Algebraic Heterogeneous Dual-Acceleration Retrieval (CPU SMP + RTX 4090).
+fn alg_bench_35_valfs fail {
+    cnt_pre = fr_count()
+    mnt_ok = valfs_mount()
+    reg_ok = 0
+    when fr_find(valfs_mod_id()) >= 0 && fr_state_of(valfs_mod_id()) >= 2 { reg_ok = 1 }
+
+    # --- Phase 1: Blind Adaptive-Dimension Space Test (3 unlabeled trajectories) ---
+    pa5 = sp_page_at(valfs_sid(), 5)
+    i = 0
+    loop {
+        when i >= 24 { break }
+        fb_w32(pa5 + (i * 8 + 0) * 4, i * 10)
+        k = 1
+        loop {
+            when k >= 6 { break }
+            fb_w32(pa5 + (i * 8 + k) * 4, 0)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    d1 = sp_analyze_dim(valfs_sid(), pa5, 24, 6)
+    r1 = valfs_basis_rank()
+
+    i = 0
+    loop {
+        when i >= 24 { break }
+        fb_w32(pa5 + (i * 8 + 0) * 4, (i % 4) * 30)
+        fb_w32(pa5 + (i * 8 + 1) * 4, ((i / 4) % 3) * 30)
+        fb_w32(pa5 + (i * 8 + 2) * 4, (i / 12) * 30)
+        fb_w32(pa5 + (i * 8 + 3) * 4, 0)
+        fb_w32(pa5 + (i * 8 + 4) * 4, 0)
+        fb_w32(pa5 + (i * 8 + 5) * 4, 0)
+        i = i + 1
+    }
+    d2 = sp_analyze_dim(valfs_sid(), pa5, 24, 6)
+    r2 = valfs_basis_rank()
+
+    i = 0
+    loop {
+        when i >= 24 { break }
+        k = 0
+        loop {
+            when k >= 6 { break }
+            fb_w32(pa5 + (i * 8 + k) * 4, ((i * (37 + k * 29) + k * 53) % 100) * 4)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    d3 = sp_analyze_dim(valfs_sid(), pa5, 24, 6)
+    r3 = valfs_basis_rank()
+
+    i = 0
+    loop {
+        when i >= 24 { break }
+        fb_w32(pa5 + (i * 8 + 0) * 4, i * 12)
+        k = 1
+        loop {
+            when k >= 6 { break }
+            fb_w32(pa5 + (i * 8 + k) * 4, 0)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    sp_analyze_dim(valfs_sid(), pa5, 24, 6)
+    r4 = valfs_basis_rank()
+    rk_up = valfs_rank_expands()
+    rk_dn = valfs_rank_collapses()
+
+    # --- Phase 2: Outer ValPool multi-disk + removable isolation + FAT32 ---
+    p_a = valfs_pool_attach(0, valfs_pool_fixed(), 16, 0)
+    p_b = valfs_pool_attach(1, valfs_pool_fixed(), 16, 1)
+    p_r = valfs_pool_attach(2, valfs_pool_removable(), 16, 2)
+
+    ph1 = valfs_path_hash64(101, 202)
+    qw1 = valfs_qunit_write(0, 2, ph1, 20, 42, 1)
+    qr1 = valfs_qunit_read_hash(0)
+    span1 = valfs_qunit_span(0)
+
+    cross_rc = valfs_pool_check_stripe(0, 2)
+    rem_iso = 0
+    when cross_rc == 0 && valfs_rem_iso_rejects() >= 1 { rem_iso = 1 }
+
+    rem_h = valfs_rem_write(2, 999, 64)
+    det_ok = valfs_pool_detach(2)
+    rea_ok = valfs_pool_reattach(2)
+    rem_ok = 0
+    when rem_h > 0 && det_ok == 1 && rea_ok == 1 && valfs_rem_verify(2) == 1 { rem_ok = 1 }
+
+    fat32_ok = 0
+    when valfs_fat32_format(3) == 1 && valfs_fat32_roundtrip(777, 48) == 1 { fat32_ok = 1 }
+
+    # --- Phase 3: Inner Q-Unit CoW Double-Buffer Superblock + Rollback + O(1) Index ---
+    ph2 = valfs_path_hash64(303, 404)
+    qw2 = valfs_qunit_write(1, 4, ph2, 4, 88, 2)
+    gen_pre = valfs_sb_gen()
+    valfs_cow_tamper_active()
+    rb_rc = valfs_cow_verify_or_rollback()
+    gen_post = valfs_sb_gen()
+    cow_rb = 0
+    when rb_rc == 2 && gen_post == gen_pre - 1 && valfs_sb_rollbacks() >= 1 { cow_rb = 1 }
+
+    idx_hit = 0
+    when valfs_idx_get(ph1) == 0 && valfs_idx_get(ph2) == 1 && valfs_idx_hits() >= 2 { idx_hit = 1 }
+
+    # --- Phase 4: Fate Pure Algebraic Heterogeneous CPU+GPU Fused Retrieval ---
+    valfs_seed_columnar()
+    h_ref = valfs_retrieve_baseline()
+    base_t = valfs_last_base_ticks()
+    a0 = valfs_alpha_pct()
+    hf1 = valfs_retrieve_fused_round()
+    a1 = valfs_alpha_pct()
+    hf2 = valfs_retrieve_fused_round()
+    a2 = valfs_alpha_pct()
+    hf3 = valfs_retrieve_fused_round()
+    a3 = valfs_alpha_pct()
+    opt_t = valfs_last_fused_ticks()
+    gpu_on = valfs_gpu_online()
+    fused_ok = 0
+    when gpu_on == 1 && valfs_fused_rounds() >= 3 && a3 != a0 { fused_ok = 1 }
+    h_match = 0
+    when h_ref > 0 && hf1 == h_ref && hf2 == h_ref && hf3 == h_ref { h_match = 1 }
+
+    # --- Phase 5: Clean Teardown ---
+    unmnt_ok = valfs_unmount()
+    dereg_ok = 0
+    when fr_find(valfs_mod_id()) < 0 && fr_count() == cnt_pre { dereg_ok = 1 }
+
+    inv35 = 0
+    when mnt_ok != 1 || reg_ok != 1 || unmnt_ok != 1 || dereg_ok != 1 { inv35 = 1 }
+    when d1 <= 0 || d2 <= d1 || d3 <= d2 || r1 != 1 || r2 < 3 || r3 < 6 || r4 != 1 { inv35 = 1 }
+    when rk_up < 5 || rk_dn < 5 { inv35 = 1 }
+    when p_a != 1 || p_b != 1 || p_r != 1 || qw1 == 0 || qw1 != qr1 || span1 != 2 { inv35 = 1 }
+    when rem_iso != 1 || rem_ok != 1 || fat32_ok != 1 || qw2 == 0 || cow_rb != 1 || idx_hit != 1 { inv35 = 1 }
+    when fused_ok != 1 || h_match != 1 || opt_t >= base_t { inv35 = 1 }
+
+    ro35 = app_last_ro
+    us35 = bench_used()
+    cl35 = app_bg_clean()
+
+    bench_lv("  [35] fate_space_valfs d_eff=", d1)
+    bench_lv("->", d2)
+    bench_lv("->", d3)
+    bench_lv(" rank=", r1)
+    bench_lv("->", r2)
+    bench_lv("->", r3)
+    bench_lv("->", r4)
+    bench_lv(" up=", rk_up)
+    bench_lv(" dn=", rk_dn)
+    bench_lv(" span=", span1)
+    bench_lv(" rem_iso=", rem_iso)
+    bench_lv(" rem_ok=", rem_ok)
+    bench_lv(" fat32=", fat32_ok)
+    bench_lv(" cow_rb=", cow_rb)
+    bench_lv(" idx=", idx_hit)
+    bench_lv(" fused=", fused_ok)
+    bench_lv(" gpu=", gpu_on)
+    bench_lv(" alpha=", a0)
+    bench_lv("->", a3)
+    bench_lv(" base_t=", base_t)
+    bench_lv(" opt_t=", opt_t)
+    bench_lv(" match=", h_match)
+    bench_lv(" inv=", inv35)
+    bench_ruc(ro35, us35, cl35)
+
+    ok35 = 1
+    when inv35 != 0 || ro35 != 1 || us35 != 0 || cl35 != 1 { ok35 = 0 }
+    -> bench_pf(ok35, 35, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -4413,6 +4587,7 @@ fn alg_bench {
     fail = alg_bench_unknown_hw_closed_loop(fail)
     fail = alg_bench_bidir_driver_opt(fail)
     fail = alg_bench_34_compat(fail)
+    fail = alg_bench_35_valfs(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

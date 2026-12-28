@@ -131,3 +131,23 @@ fn m_grad_step cur grad lr_milli lo hi {
     delta = (grad * lr) / 1000
     -> m_clamp(cur + delta, lo, hi)
 }
+
+# Unbounded fixed-point log2(x / 1000) * 1000 for any x >= 1 (1000-scaled input)
+fn m_log2_x1000 x {
+    ? x <= 0 -> 0
+    v = x
+    k = 0
+    loop {
+        when v >= 1000 { break }
+        v = v * 2
+        k = k - 1
+    }
+    loop {
+        when v < 2000 { break }
+        v = v / 2
+        k = k + 1
+    }
+    u = v - 1000
+    frac = (u * (1443 - (u * 443) / 1000)) / 1000
+    -> k * 1000 + frac
+}

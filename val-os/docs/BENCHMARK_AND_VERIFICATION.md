@@ -275,6 +275,28 @@ Val-OS v0.1.0-alpha.3 全量验证：`build.ps1` 零报错，产物 `out/val.wav
 
 ---
 
+
+### 6.7 `[35] fate_space_valfs`（Val-OS v0.1.0-alpha.4）
+
+验证目标：零硬编码自适应维度 `Space` 引擎、两层 `ValFS`（外层 `ValPool` 多盘无上限条带 + 可移动盘强制隔离/自包含 + FAT32 适配；内层 `Q-Unit` 双缓冲 CoW 回滚与 O(1) 直达索引）、Fate 纯代数异构 CPU SMP + RTX 4090 CUDA 融合双加速检索，以及零残留卸载。
+
+1. **无标签盲测自适应维度 `Space`**：依次输入 1D 顺序流、3D 聚簇树、6D 多轴向量集与回归 1D 流四组无标签轨迹，验证 Fate 代数推导出单调上升的无界有效维度 `d_eff=808->1022->3426`，并动态触发升维（`rank=1->3->6`，`up=5`）与降维折叠（`6->1`，`dn=5`）。
+2. **外层 `ValPool` 与 FAT32 互通**：两块 16 块固定盘构成 `POOL_FIXED`，写入 20 块 `Q-Unit` 自动跨 2 盘条带（`span=2`）且读回哈希逐比特一致；固定盘与可移动盘跨池条带被强制拒绝（`rem_iso=1`）；可移动盘自包含微卷热拔插后校验完好（`rem_ok=1`）；FAT32 BPB/8.3 目录读写闭环通过（`fat32=1`）。
+3. **内层 `Q-Unit` CoW 回滚与 O(1) 直达索引**：提交新代超级块并注入篡改后，`valfs_cow_verify_or_rollback` 原子回滚至上一代（`cow_rb=1`）；64 位路径哈希直达表 O(1) 命中（`idx=1`）。
+4. **Fate 纯代数 CPU SMP + RTX 4090 融合检索**：16 个 `MeshBrain` 定长柱状分片由 4 核 SMP 与宿主 RTX 4090 CUDA（真实 `gpu_rtx_run(6, 16)`）并行协同执行（`fused=1`、`gpu=1`），Fate 按实测耗时闭环收敛分派比 `alpha=38->6`，耗时由单核基线 `253` ticks 降至 `87` ticks（降幅 65.6%），`BlackHole` 归约哈希与单核基线逐比特一致（`match=1`）；卸载后 `ro=1`、`used=0`、`clean=1`。
+
+实测结果（Val-OS v0.1.0-alpha.4 全量 5 组基准复跑）：
+
+```text
+[33] fate_bidir_driver_opt edu=1 fdrv=1 fact=120 st_t=101 ad_t=25 gain%=75 tail=3->2 dsw=3 usw=3 l3_off=1 l3_g=4 l3_v=89 rb=1 inv=0 ro=1 used=0 clean=1 PASS
+[34] fate_compat_module pre_off=1 ld=1 reg=1 dom=1 base_t=263 opt_t=37 gain%=85 hash=2124096319 match=1 sw=2 rej=3 post_off=1 dereg=1 inv=0 ro=1 used=0 clean=1 PASS
+[35] fate_space_valfs d_eff=808->1022->3426 rank=1->3->6->1 up=5 dn=5 span=2 rem_iso=1 rem_ok=1 fat32=1 cow_rb=1 idx=1 fused=1 gpu=1 alpha=38->6 base_t=253 opt_t=87 match=1 inv=0 ro=1 used=0 clean=1 PASS
+```
+
+Val-OS v0.1.0-alpha.4 全量验证：`build.ps1` 零报错，产物 `out/val.wave` 为 3,912,718 B，`out/valkern.bin` 为 588,896 B，`out/valos.img` 为 41,300,480 B。QEMU 配置为 `-accel tcg,thread=multi -m 256M -vga std -smp 4`、AC97、`virtio-gpu-pci`、`qemu-xhci`、`edu`、e1000 用户网络，宿主 `wave_gpud.exe` 在 5577 监听供客户机经 `10.0.2.2:5577` 访问，宿主更新服务在 5580 监听。结果：`RENDBENCH`（`pixels_full=7200`、`hash_ultra=1269139899`）、`APPBENCH PASS`、`IMEBENCH PASS`、`MODBENCH PASS`、`ALGBENCH PASS`，`[1]`–`[35]` 全部 PASS；`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`。
+
+---
+
 ## 7. 结束汇总
 
 `algbench` 在 `[26]` 之后打印代数组状态。保存记录中的内容：

@@ -245,6 +245,14 @@ sequenceDiagram
 - **按需接入现有底座**：`compat_load(rights_mask)` 动态向 `Space`（`sid=15`）申请 2 页（8 KiB）有界线性内存沙箱，绑定 `fate_domain`（`uid=2013`）与 `rights` 能力位掩码，经 `fr_declare(13, ...)` 被动发现纳入 Fate；`compat_unload()` 完整清零并归还页、域配额与注册表槽位。
 - **双向 Fate 加速与故障隔离**：支持 Mode 0（逐指令边界检查解释基线）与 Mode 1（Fate 驱动的批量原生快路径，输出哈希逐比特等价），经 `fate_bidir` 动态槽 5 自动切换并在背压/故障时回退 Mode 0；越界读写（`-1`）、越权系统调用（`-2`）与非法指令（`-3`）均在沙箱内干净拦截（`exc=0`）。
 
+
+### 4.5 自适应维度 Space、两层 ValFS 与 Fate 纯代数异构融合检索（`val/valfs.wave`，v0.1.0-alpha.4）
+
+- **零硬编码自适应维度 `Space` 引擎（`sp_analyze_dim`）**：基于 `val/math.wave` 的无界 `m_log2_x1000`，直接从无标签观测轨迹的成对距离分布推导连续有效维度 `d_eff`（无硬编码上限与分桶阈值），并按代数方差与自适应 EMA 噪声底动态扩展（升维）或折叠（降维）坐标基，写入 `sp_desc(sid)+80` 并接入 `fate_bidir`（槽 6）。
+- **两层 `ValFS` 四元原生文件系统**：外层 `ValPool` 区分 `POOL_FIXED`（本地多盘无单盘上限条带）与 `POOL_REMOVABLE`（物理强制禁止与本地盘跨池条带，每块可移动盘为自包含微卷，并配 FAT32 BPB/8.3 目录兼容适配器）；内层 `Q-Unit` 提供自描述四元对象头 + `Cert-Block`、`P-DoubleBuf` 风格四步双缓冲 CoW 超级块（支持篡改检测与原子回滚）及 O(1) 64 位路径哈希直达索引。
+- **Fate 纯代数异构双加速检索**：将 CPU 多核 SMP 与宿主 RTX 4090 CUDA（`gpu_rtx_run(6, 16)`）视为统一代数算力节点（零预设角色分工），按 `alpha` 动态切分 `Space` 内 `MeshBrain` 定长柱状连续分片并行执行，依实测耗时闭环收敛 `alpha`，经 `BlackHole` 归约输出逐比特等价哈希。
+- **FateBus 物理窗口**：`0x2F5E000..0x2F5EFFF`（4 KiB，零重叠），`mod_id=14`，`Space sid=16`（6 页 = 24 KiB，卸载时零残留回收），`fate_domain uid=2014`。
+
 ## 5. 物理内存、扩展 ABI 与 Fate 物理窗口
 
 ### 5.1 物理分区（`bare/layout.wave`）

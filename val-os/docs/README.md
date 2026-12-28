@@ -1,8 +1,8 @@
 # Val-OS 技术文档套件
 
-当前 A 测发布版本：**Val-OS v0.1.0-alpha.3**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.4**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
 
-> 代码基线：Val-OS v0.1.0-alpha.3（在 `950e8c2` 的 `v0.1.0-alpha.2` 全局双向 Fate 优化与 `[33]` 之上，新增可插拔外来指令/ABI 兼容系统模块 `val/compat.wave` 与 `[34] fate_compat_module`），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`（Wave v0.1.0-alpha.1）。
+> 代码基线：Val-OS v0.1.0-alpha.4（在 `b705a7c` 的 `v0.1.0-alpha.3` 可插拔兼容模块与 `[34]` 之上，新增零硬编码自适应维度 `Space`、`val/valfs.wave` 两层四元原生文件系统与 Fate 纯代数异构融合检索 `[35] fate_space_valfs`），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`（Wave v0.1.0-alpha.1）。
 >
 > 架构基线：内核、Space、Fate、四元与 Wave 工具链保持 100% 纯 Wave，不引入额外“胶囊”抽象；外部语言与指令兼容统一收口为默认未加载的可插拔系统模块 `val/compat.wave`。第 3 层动态代码热特化继续**默认关闭**（`l3_off=1`）。
 >

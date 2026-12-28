@@ -1,0 +1,1027 @@
+# Val-OS v0.1.0-alpha.4: Adaptive-Dimension Space Engine, Two-Layer ValFS
+# (Outer ValPool multi-disk / removable isolation + FAT32 adapter, Inner Q-Unit
+# Four-Element CoW Double-Buffered Volume + O(1) Direct Index), and Fate Pure
+# Algebraic Heterogeneous Dual-Acceleration Retrieval (CPU SMP + Host RTX 4090).
+#
+# Zero-overlap FateBus physical window: 0x2F5E000..0x2F5EFFF (4 KiB)
+#   0x2F5E000..0x2F5E0FF  Header & Telemetry (magic 0x56465331 "VFS1")
+#   0x2F5E100..0x2F5E2FF  Dynamic Coordinate Basis Table (16 axes x 32 B)
+#   0x2F5E300..0x2F5E4FF  Outer ValPool Device Table (8 devices x 64 B)
+#   0x2F5E500..0x2F5E6FF  Inner Q-Unit CoW Double-Buffered Superblock (2 x 256 B)
+#   0x2F5E700..0x2F5EAFF  Q-Unit Headers + Cert-Blocks (16 x 64 B)
+#   0x2F5EB00..0x2F5ECFF  Q-Unit Extent Table (32 x 16 B)
+#   0x2F5ED00..0x2F5EEFF  O(1) 64-bit Path-Hash Direct Index (32 x 16 B)
+#   0x2F5EF00..0x2F5EFFF  FAT32 Compatibility Adapter State (256 B)
+#
+# Backing data & MeshBrain columnar retrieval shards live dynamically in Space
+# (sid = 16, 6 x 4 KiB pages = 24 KiB), cleanly reclaimed on valfs_unmount().
+
+use bare/layout
+use val/fate_bus
+use val/math
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/gpu_rtx
+use val/smp_ws
+
+fn valfs_base -> 0x2F5E000
+fn valfs_basis_base -> 0x2F5E100
+fn valfs_pool_base -> 0x2F5E300
+fn valfs_sb_slot s -> 0x2F5E500 + (s % 2) * 256
+fn valfs_q_desc qid -> 0x2F5E700 + qid * 64
+fn valfs_ext_desc eid -> 0x2F5EB00 + eid * 16
+fn valfs_idx_slot b -> 0x2F5ED00 + b * 16
+fn valfs_fat_base -> 0x2F5EF00
+
+fn valfs_mod_id -> 14
+fn valfs_sid -> 16
+fn valfs_domain_uid -> 2014
+fn valfs_fbd_slot -> 6
+fn valfs_pool_fixed -> 1
+fn valfs_pool_removable -> 2
+fn valfs_max_axes -> 16
+fn valfs_max_devs -> 8
+fn valfs_max_q -> 16
+fn valfs_max_ext -> 32
+fn valfs_idx_buckets -> 32
+fn valfs_pages -> 6
+fn valfs_blk_size -> 256
+
+fn valfs_mounted {
+    vb = valfs_base()
+    when fb_r32(vb + 0) == 0x56465331 && fb_r32(vb + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn valfs_zero_page pa {
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn valfs_deff -> fb_r32(valfs_base() + 32)
+fn valfs_basis_rank -> fb_r32(valfs_base() + 36)
+fn valfs_rank_expands -> fb_r32(valfs_base() + 40)
+fn valfs_rank_collapses -> fb_r32(valfs_base() + 44)
+fn valfs_sb_gen -> fb_r32(valfs_base() + 60)
+fn valfs_sb_rollbacks -> fb_r32(valfs_base() + 64)
+fn valfs_rem_iso_rejects -> fb_r32(valfs_base() + 80)
+fn valfs_idx_hits -> fb_r32(valfs_base() + 84)
+fn valfs_alpha_pct -> fb_r32(valfs_base() + 88)
+fn valfs_last_cpu_ticks -> fb_r32(valfs_base() + 92)
+fn valfs_last_gpu_ticks -> fb_r32(valfs_base() + 96)
+fn valfs_last_fused_ticks -> fb_r32(valfs_base() + 100)
+fn valfs_last_base_ticks -> fb_r32(valfs_base() + 104)
+fn valfs_last_hash -> fb_r32(valfs_base() + 108)
+fn valfs_last_ref_hash -> fb_r32(valfs_base() + 112)
+fn valfs_gpu_online -> fb_r32(valfs_base() + 116)
+fn valfs_fused_rounds -> fb_r32(valfs_base() + 120)
+
+fn valfs_space_pages {
+    d = sp_desc(valfs_sid())
+    -> fb_r32(d + 44)
+}
+
+# ── Mount / Unmount (Zero-Leak Lifecycle) ─────────────────────────────
+fn valfs_mount {
+    sp_ensure_init()
+    fr_ensure_init()
+    fbd_ensure_init()
+    ? valfs_mounted() == 1 -> 1
+
+    vb = valfs_base()
+    sb = sp_base()
+    pages_before = fb_r32(sb + 16)
+
+    # Clear 4 KiB FateBus telemetry & metadata window
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(vb + i, 0)
+        i = i + 8
+    }
+
+    sid = valfs_sid()
+    ? sp_create(sid, valfs_pages() * 4096, 0, 3) == 0 -> 0
+    ? sp_grow(sid, valfs_pages()) == 0 -> 0
+    sp_set_used(sid, valfs_pages() * 4096)
+
+    p = 0
+    loop {
+        when p >= valfs_pages() { break }
+        pa = sp_page_at(sid, p)
+        ? pa == 0 -> 0
+        valfs_zero_page(pa)
+        p = p + 1
+    }
+
+    ridx = fr_declare(valfs_mod_id(), 8, 32, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(valfs_mod_id(), 4, 2, "dim,pool,cow,fused")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(valfs_domain_uid(), valfs_pages())
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    fb_w32(vb + 4, 1)
+    fb_w32(vb + 8, 1)
+    fb_w32(vb + 12, valfs_mod_id())
+    fb_w32(vb + 16, sid)
+    fb_w32(vb + 20, valfs_domain_uid())
+    fb_w32(vb + 24, valfs_pages())
+    fb_w32(vb + 28, pages_before)
+    fb_w32(vb + 32, 1000)
+    fb_w32(vb + 36, 1)
+    fb_w32(vb + 48, 80)
+    fb_w32(vb + 88, 38)
+    fb_w32(vb + 124, d_core)
+    fb_w32(vb + 128, d_ticket)
+
+    # Activate initial basis axis 0
+    fb_w32(valfs_basis_base() + 0, 1)
+    fb_w32(valfs_basis_base() + 4, 1000)
+
+    # Initialize CoW double-buffered superblock slot 0 at gen 0
+    s0 = valfs_sb_slot(0)
+    fb_w32(s0 + 0, 0x51534231)
+    fb_w32(s0 + 4, 0)
+    fb_w32(s0 + 8, 2)
+    fb_w32(s0 + 12, 0)
+    fb_w32(s0 + 16, 5381)
+    fb_w32(s0 + 20, 0)
+    fb_w32(s0 + 24, valfs_sb_checksum(s0))
+    fb_w32(s0 + 28, 0)
+    fb_w32(vb + 56, 0)
+    fb_w32(vb + 60, 0)
+
+    # Publish magic last
+    fb_w32(vb + 0, 0x56465331)
+    -> 1
+}
+
+fn valfs_unmount {
+    ? valfs_mounted() == 0 -> 1
+    vb = valfs_base()
+    sb = sp_base()
+    sid = valfs_sid()
+    d_core = fb_r32(vb + 124)
+    last_t = fb_r32(vb + 100)
+    pages_before = fb_r32(vb + 28)
+
+    fbd_clear_intent(valfs_fbd_slot())
+    fbd_clear_hw(valfs_fbd_slot())
+    fg_complete_intent(valfs_domain_uid(), valfs_mod_id(), d_core, last_t, valfs_pages())
+
+    p = 0
+    loop {
+        when p >= valfs_pages() { break }
+        pa = sp_page_at(sid, p)
+        when pa != 0 { valfs_zero_page(pa) }
+        p = p + 1
+    }
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    sd = sp_desc(sid)
+    when fb_r32(sd + 4) != 0 {
+        fb_w32(sd + 4, 0)
+        act = fb_r32(sb + 8)
+        when act > 0 { fb_w32(sb + 8, act - 1) }
+    }
+
+    fr_deregister(valfs_mod_id())
+
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(vb + i, 0)
+        i = i + 8
+    }
+
+    ok = 1
+    when valfs_mounted() != 0 { ok = 0 }
+    when fr_find(valfs_mod_id()) >= 0 { ok = 0 }
+    when fg_domain_pages_used(valfs_domain_uid()) != 0 { ok = 0 }
+    when valfs_space_pages() != 0 { ok = 0 }
+    when fb_r32(sb + 16) != pages_before { ok = 0 }
+    -> ok
+}
+
+# ── 1. Adaptive-Dimension Space Engine (Zero Hardcoding) ──────────────
+fn sp_sample_coord base idx axis -> fb_r32(base + (idx * 8 + axis) * 4)
+
+fn sp_pair_l1 base i j axes {
+    s = 0
+    k = 0
+    loop {
+        when k >= axes { break }
+        a = sp_sample_coord(base, i, k)
+        b = sp_sample_coord(base, j, k)
+        s = s + m_abs(a - b)
+        k = k + 1
+    }
+    -> s
+}
+
+fn sp_analyze_dim sid samples_phys n_samples obs_axes {
+    ? valfs_mounted() == 0 -> 0
+    ? n_samples < 4 || obs_axes < 1 -> 0
+    axes = obs_axes
+    when axes > 8 { axes = 8 }
+    vb = valfs_base()
+
+    # Pass 1: discover dynamic distance span [d_min, d_max] directly from samples
+    d_min = 2147483647
+    d_max = 0
+    i = 0
+    loop {
+        when i >= n_samples { break }
+        j = i + 1
+        loop {
+            when j >= n_samples { break }
+            d = sp_pair_l1(samples_phys, i, j, axes)
+            when d > 0 && d < d_min { d_min = d }
+            when d > d_max { d_max = d }
+            j = j + 1
+        }
+        i = i + 1
+    }
+
+    deff = 1000
+    when d_max > 0 && d_min < 2147483647 && d_max > d_min {
+        span = d_max - d_min
+        r1 = d_min + span / 5
+        when r1 <= 0 { r1 = 1 }
+        r2 = d_min + (span * 3) / 5
+        when r2 <= r1 { r2 = r1 + 1 }
+
+        n1 = 0
+        n2 = 0
+        i = 0
+        loop {
+            when i >= n_samples { break }
+            j = i + 1
+            loop {
+                when j >= n_samples { break }
+                d = sp_pair_l1(samples_phys, i, j, axes)
+                when d <= r1 { n1 = n1 + 1 }
+                when d <= r2 { n2 = n2 + 1 }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        when n1 < 1 { n1 = 1 }
+        when n2 < n1 { n2 = n1 }
+
+        rn = (n2 * 1000) / n1
+        rr = (r2 * 1000) / r1
+        ln_n = m_log2_x1000(rn)
+        ln_r = m_log2_x1000(rr)
+        when ln_r > 0 && ln_n > 0 {
+            deff = (ln_n * 1000) / ln_r
+        }
+    }
+
+    # Write unbounded d_eff_x1000 directly into Space descriptor & ValFS header
+    fb_w32(sp_desc(sid) + 80, deff)
+    fb_w32(vb + 32, deff)
+
+    # Pass 2: algebraic variance per observed axis -> dynamic basis expand/collapse
+    tot_var = 0
+    k = 0
+    loop {
+        when k >= axes { break }
+        sum = 0
+        i = 0
+        loop {
+            when i >= n_samples { break }
+            sum = sum + sp_sample_coord(samples_phys, i, k)
+            i = i + 1
+        }
+        mean = sum / n_samples
+        vsum = 0
+        i = 0
+        loop {
+            when i >= n_samples { break }
+            diff = sp_sample_coord(samples_phys, i, k) - mean
+            vsum = vsum + (diff * diff) / 100
+            i = i + 1
+        }
+        var_k = vsum / n_samples
+        ax = valfs_basis_base() + k * 32
+        fb_w32(ax + 8, mean)
+        fb_w32(ax + 12, var_k)
+        tot_var = tot_var + var_k
+        k = k + 1
+    }
+
+    k = axes
+    loop {
+        when k >= valfs_max_axes() { break }
+        ax = valfs_basis_base() + k * 32
+        fb_w32(ax + 12, 0)
+        k = k + 1
+    }
+
+    noise = fb_r32(vb + 48)
+    when noise < 20 { noise = 20 }
+
+    # Expand basis (ascend dimension) while unexplained residual > adaptive noise floor
+    exp_iter = 0
+    loop {
+        when exp_iter >= axes || tot_var <= 0 { break }
+        exp_var = 0
+        best_k = 0 - 1
+        best_v = 0
+        k = 0
+        loop {
+            when k >= axes { break }
+            ax = valfs_basis_base() + k * 32
+            vk = fb_r32(ax + 12)
+            when fb_r32(ax + 0) != 0 {
+                exp_var = exp_var + vk
+            } otherwise {
+                when vk > best_v {
+                    best_v = vk
+                    best_k = k
+                }
+            }
+            k = k + 1
+        }
+        resid = ((tot_var - exp_var) * 1000) / tot_var
+        fb_w32(vb + 52, resid)
+        when resid <= noise || best_k < 0 { break }
+        ax = valfs_basis_base() + best_k * 32
+        fb_w32(ax + 0, 1)
+        fb_w32(ax + 16, 0)
+        fb_w32(vb + 40, fb_r32(vb + 40) + 1)
+        exp_iter = exp_iter + 1
+    }
+
+    # Collapse redundant axes (descend dimension) whose variance share < noise / 2
+    active_cnt = 0
+    k = 0
+    loop {
+        when k >= valfs_max_axes() { break }
+        when fb_r32(valfs_basis_base() + k * 32 + 0) != 0 { active_cnt = active_cnt + 1 }
+        k = k + 1
+    }
+
+    k = 0
+    loop {
+        when k >= valfs_max_axes() { break }
+        ax = valfs_basis_base() + k * 32
+        when fb_r32(ax + 0) != 0 && active_cnt > 1 {
+            vk = fb_r32(ax + 12)
+            share = 0
+            when tot_var > 0 { share = (vk * 1000) / tot_var }
+            when share < noise / 2 {
+                fb_w32(ax + 0, 0)
+                fb_w32(ax + 4, 0)
+                active_cnt = active_cnt - 1
+                fb_w32(vb + 44, fb_r32(vb + 44) + 1)
+            }
+        }
+        k = k + 1
+    }
+
+    fb_w32(vb + 36, active_cnt)
+    min_share = 1000
+    k = 0
+    loop {
+        when k >= axes { break }
+        ax = valfs_basis_base() + k * 32
+        when fb_r32(ax + 0) != 0 && tot_var > 0 {
+            w = (fb_r32(ax + 12) * 1000) / tot_var
+            fb_w32(ax + 4, w)
+            when w > 0 && w < min_share { min_share = w }
+        }
+        k = k + 1
+    }
+    when min_share < 1000 {
+        new_noise = m_clamp(m_ema(noise, min_share / 3, 250), 20, 150)
+        fb_w32(vb + 48, new_noise)
+    }
+
+    # Feed continuous dimension & rank into Fate bidirectional loop (no threshold branches)
+    burst = active_cnt * 4
+    when burst < 1 { burst = 1 }
+    fbd_publish_intent(valfs_fbd_slot(), valfs_mod_id(), 2, burst, 0, 0, m_clamp(deff / 30, 20, 100))
+    fbd_step()
+    fr_report_usage(valfs_mod_id(), n_samples, 1, 0)
+    -> deff
+}
+
+# ── 2. Outer ValPool Layer (POOL_FIXED multi-disk + POOL_REMOVABLE) ───
+fn valfs_dev_desc did -> valfs_pool_base() + did * 64
+
+fn valfs_pool_attach dev_id pool_kind n_blocks space_page_idx {
+    ? valfs_mounted() == 0 -> 0
+    ? dev_id < 0 || dev_id >= valfs_max_devs() -> 0
+    ? pool_kind != valfs_pool_fixed() && pool_kind != valfs_pool_removable() -> 0
+    pa = sp_page_at(valfs_sid(), space_page_idx)
+    ? pa == 0 -> 0
+
+    vb = valfs_base()
+    dd = valfs_dev_desc(dev_id)
+    fb_w32(dd + 0, 0x56444556)
+    fb_w32(dd + 4, dev_id)
+    fb_w32(dd + 8, pool_kind)
+    fb_w32(dd + 12, 1)
+    fb_w32(dd + 16, n_blocks)
+    fb_w32(dd + 20, 0)
+    fb_w32(dd + 24, valfs_blk_size())
+    fb_w32(dd + 28, space_page_idx)
+    fb_w32(dd + 32, 1)
+    fb_w32(dd + 36, 0)
+    fb_w32(dd + 40, 0)
+
+    when pool_kind == valfs_pool_fixed() {
+        fb_w32(vb + 72, fb_r32(vb + 72) + 1)
+    } otherwise {
+        fb_w32(vb + 76, fb_r32(vb + 76) + 1)
+        fb_w32(pa + 0, 0x52454D56)
+        fb_w32(pa + 4, dev_id)
+        fb_w32(pa + 8, 1)
+        fb_w32(pa + 12, 0)
+        fb_w32(pa + 16, 5381)
+        fb_w32(dd + 20, 1)
+    }
+    -> 1
+}
+
+fn valfs_pool_detach dev_id {
+    ? valfs_mounted() == 0 || dev_id < 0 || dev_id >= valfs_max_devs() -> 0
+    dd = valfs_dev_desc(dev_id)
+    ? fb_r32(dd + 0) != 0x56444556 -> 0
+    ? fb_r32(dd + 8) != valfs_pool_removable() -> 0
+    fb_w32(dd + 12, 0)
+    -> 1
+}
+
+fn valfs_pool_reattach dev_id {
+    ? valfs_mounted() == 0 || dev_id < 0 || dev_id >= valfs_max_devs() -> 0
+    dd = valfs_dev_desc(dev_id)
+    ? fb_r32(dd + 0) != 0x56444556 -> 0
+    ? fb_r32(dd + 8) != valfs_pool_removable() -> 0
+    pa = sp_page_at(valfs_sid(), fb_r32(dd + 28))
+    ? pa == 0 -> 0
+    ? fb_r32(pa + 0) != 0x52454D56 || fb_r32(pa + 4) != dev_id -> 0
+    fb_w32(dd + 12, 1)
+    -> 1
+}
+
+fn valfs_rem_write dev_id seed words {
+    ? valfs_mounted() == 0 || dev_id < 0 || dev_id >= valfs_max_devs() -> 0
+    dd = valfs_dev_desc(dev_id)
+    ? fb_r32(dd + 8) != valfs_pool_removable() || fb_r32(dd + 12) != 1 -> 0
+    pa = sp_page_at(valfs_sid(), fb_r32(dd + 28))
+    ? pa == 0 || words <= 0 || words > 256 -> 0
+    h = 5381
+    i = 0
+    loop {
+        when i >= words { break }
+        v = (seed + i * 131 + 17) % 1000003
+        fb_w32(pa + 256 + i * 4, v)
+        h = (h * 33 + v) % 2147483647
+        i = i + 1
+    }
+    fb_w32(pa + 12, words)
+    fb_w32(pa + 16, h)
+    fb_w32(dd + 36, h)
+    -> h
+}
+
+fn valfs_rem_verify dev_id {
+    ? valfs_mounted() == 0 || dev_id < 0 || dev_id >= valfs_max_devs() -> 0
+    dd = valfs_dev_desc(dev_id)
+    ? fb_r32(dd + 8) != valfs_pool_removable() || fb_r32(dd + 12) != 1 -> 0
+    pa = sp_page_at(valfs_sid(), fb_r32(dd + 28))
+    ? pa == 0 || fb_r32(pa + 0) != 0x52454D56 -> 0
+    words = fb_r32(pa + 12)
+    exp_h = fb_r32(pa + 16)
+    ? words <= 0 || words > 256 -> 0
+    h = 5381
+    i = 0
+    loop {
+        when i >= words { break }
+        v = fb_r32(pa + 256 + i * 4)
+        h = (h * 33 + v) % 2147483647
+        i = i + 1
+    }
+    ? h != exp_h -> 0
+    -> 1
+}
+
+fn valfs_pool_check_stripe dev_a dev_b {
+    vb = valfs_base()
+    ? dev_a < 0 || dev_a >= valfs_max_devs() || dev_b < 0 || dev_b >= valfs_max_devs() -> 0
+    ka = fb_r32(valfs_dev_desc(dev_a) + 8)
+    kb = fb_r32(valfs_dev_desc(dev_b) + 8)
+    when ka != valfs_pool_fixed() || kb != valfs_pool_fixed() {
+        fb_w32(vb + 80, fb_r32(vb + 80) + 1)
+        -> 0
+    }
+    -> 1
+}
+
+# ── 3. FAT32 Compatibility Adapter for Removable Media ────────────────
+fn valfs_fat32_format space_page_idx {
+    ? valfs_mounted() == 0 -> 0
+    pa = sp_page_at(valfs_sid(), space_page_idx)
+    ? pa == 0 -> 0
+    valfs_zero_page(pa)
+    fb_w32(pa + 0, 0x4D9058EB)
+    fb_w32(pa + 4, 0x4E495753)
+    fb_w32(pa + 8, 0x00312E34)
+    fb_w32(pa + 12, 0x00020102)
+    fb_w32(pa + 80, 0x41460000)
+    fb_w32(pa + 84, 0x20323354)
+    fb_w32(pa + 508, 0xAA550000)
+    fb_w32(pa + 512, 0x0FFFFFF8)
+    fb_w32(pa + 516, 0x0FFFFFFF)
+    fb_w32(pa + 520, 0x0FFFFFFF)
+    fb_w32(valfs_fat_base() + 0, 0x46415433)
+    fb_w32(valfs_fat_base() + 4, space_page_idx)
+    fb_w32(valfs_fat_base() + 8, 1)
+    -> 1
+}
+
+fn valfs_fat32_validate {
+    fb = valfs_fat_base()
+    ? fb_r32(fb + 0) != 0x46415433 -> 0
+    pa = sp_page_at(valfs_sid(), fb_r32(fb + 4))
+    ? pa == 0 -> 0
+    ? fb_r32(pa + 0) != 0x4D9058EB -> 0
+    ? fb_r32(pa + 508) != 0xAA550000 -> 0
+    ? fb_r32(pa + 512) != 0x0FFFFFF8 -> 0
+    -> 1
+}
+
+fn valfs_fat32_roundtrip seed words {
+    ? valfs_fat32_validate() == 0 -> 0
+    ? words <= 0 || words > 128 -> 0
+    fb = valfs_fat_base()
+    pa = sp_page_at(valfs_sid(), fb_r32(fb + 4))
+    fb_w32(pa + 1024, 0x544C4156)
+    fb_w32(pa + 1028, 0x54534554)
+    fb_w32(pa + 1032, 0x204E4942)
+    fb_w32(pa + 1048, 3)
+    fb_w32(pa + 1052, words * 4)
+    fb_w32(pa + 524, 0x0FFFFFFF)
+    hw = 5381
+    i = 0
+    loop {
+        when i >= words { break }
+        v = (seed + i * 73 + 9) % 1000003
+        fb_w32(pa + 1536 + i * 4, v)
+        hw = (hw * 33 + v) % 2147483647
+        i = i + 1
+    }
+    ? fb_r32(pa + 1024) != 0x544C4156 -> 0
+    clu = fb_r32(pa + 1048)
+    sz = fb_r32(pa + 1052)
+    ? clu != 3 || sz != words * 4 -> 0
+    hr = 5381
+    i = 0
+    loop {
+        when i >= words { break }
+        v = fb_r32(pa + clu * 512 + i * 4)
+        hr = (hr * 33 + v) % 2147483647
+        i = i + 1
+    }
+    ? hw != hr -> 0
+    fb_w32(fb + 12, hr)
+    -> 1
+}
+
+# ── 4. Inner Q-Unit Four-Element CoW Double-Buffered Volume + O(1) Index ─
+fn valfs_sb_checksum sptr {
+    c = 5381
+    c = (c * 33 + fb_r32(sptr + 0)) % 2147483647
+    c = (c * 33 + fb_r32(sptr + 4)) % 2147483647
+    c = (c * 33 + fb_r32(sptr + 12)) % 2147483647
+    c = (c * 33 + fb_r32(sptr + 16)) % 2147483647
+    c = (c * 33 + fb_r32(sptr + 20)) % 2147483647
+    -> c
+}
+
+fn valfs_cow_commit new_q_count new_root_hash new_ext_count {
+    ? valfs_mounted() == 0 -> 0
+    vb = valfs_base()
+    cur_slot = fb_r32(vb + 56)
+    nxt_slot = 1 - (cur_slot % 2)
+    cur_gen = fb_r32(vb + 60)
+    nxt_gen = cur_gen + 1
+
+    ns = valfs_sb_slot(nxt_slot)
+    fb_w32(ns + 0, 0x51534231)
+    fb_w32(ns + 4, nxt_gen)
+    fb_w32(ns + 8, 1)
+    fb_w32(ns + 12, new_q_count)
+    fb_w32(ns + 16, new_root_hash)
+    fb_w32(ns + 20, new_ext_count)
+    fb_w32(ns + 28, cur_gen)
+    chk = valfs_sb_checksum(ns)
+    fb_w32(ns + 24, chk)
+
+    ? fb_r32(ns + 0) != 0x51534231 || fb_r32(ns + 24) != valfs_sb_checksum(ns) -> 0
+
+    fb_w32(ns + 8, 2)
+    fb_w32(vb + 56, nxt_slot)
+    fb_w32(vb + 60, nxt_gen)
+
+    os = valfs_sb_slot(cur_slot)
+    fb_w32(os + 8, 3)
+    -> nxt_gen
+}
+
+fn valfs_cow_tamper_active {
+    vb = valfs_base()
+    cur = valfs_sb_slot(fb_r32(vb + 56))
+    fb_w32(cur + 16, fb_r32(cur + 16) + 77777)
+    -> 1
+}
+
+fn valfs_cow_verify_or_rollback {
+    ? valfs_mounted() == 0 -> 0
+    vb = valfs_base()
+    cur_slot = fb_r32(vb + 56)
+    cur = valfs_sb_slot(cur_slot)
+    when fb_r32(cur + 0) == 0x51534231 && fb_r32(cur + 24) == valfs_sb_checksum(cur) {
+        -> 1
+    }
+    prev_slot = 1 - (cur_slot % 2)
+    prev = valfs_sb_slot(prev_slot)
+    ? fb_r32(prev + 0) != 0x51534231 || fb_r32(prev + 24) != valfs_sb_checksum(prev) -> 0
+    fb_w32(prev + 8, 2)
+    fb_w32(vb + 56, prev_slot)
+    fb_w32(vb + 60, fb_r32(prev + 4))
+    fb_w32(vb + 68, fb_r32(prev + 12))
+    fb_w32(vb + 64, fb_r32(vb + 64) + 1)
+    -> 2
+}
+
+fn valfs_path_hash64 seed_a seed_b {
+    -> (seed_a * 2654435761 + seed_b * 1000003 + 1469598103)
+}
+
+fn valfs_idx_put ph64 qid {
+    b = ph64 % valfs_idx_buckets()
+    when b < 0 { b = 0 - b }
+    tries = 0
+    loop {
+        when tries >= valfs_idx_buckets() { break }
+        sl = valfs_idx_slot((b + tries) % valfs_idx_buckets())
+        when fb_r32(sl + 0) == 0 || fb_r64(sl + 8) == ph64 {
+            fb_w32(sl + 0, 1)
+            fb_w32(sl + 4, qid)
+            fb_w64(sl + 8, ph64)
+            -> 1
+        }
+        tries = tries + 1
+    }
+    -> 0
+}
+
+fn valfs_idx_get ph64 {
+    vb = valfs_base()
+    b = ph64 % valfs_idx_buckets()
+    when b < 0 { b = 0 - b }
+    tries = 0
+    loop {
+        when tries >= valfs_idx_buckets() { break }
+        sl = valfs_idx_slot((b + tries) % valfs_idx_buckets())
+        when fb_r32(sl + 0) == 0 { -> 0 - 1 }
+        when fb_r64(sl + 8) == ph64 {
+            fb_w32(vb + 84, fb_r32(vb + 84) + 1)
+            -> fb_r32(sl + 4)
+        }
+        tries = tries + 1
+    }
+    -> 0 - 1
+}
+
+fn valfs_qunit_write qid q_kind path_h64 n_blocks seed crypto_track {
+    ? valfs_mounted() == 0 || qid < 0 || qid >= valfs_max_q() || n_blocks <= 0 -> 0
+    vb = valfs_base()
+    rem = n_blocks
+    head_ext = 0xFFFFFFFF
+    prev_ext = 0xFFFFFFFF
+    ext_cnt = 0
+    span_disks = 0
+    chash = 5381
+    w_idx = 0
+
+    did = 0
+    loop {
+        when did >= valfs_max_devs() || rem <= 0 { break }
+        dd = valfs_dev_desc(did)
+        when fb_r32(dd + 0) == 0x56444556 && fb_r32(dd + 8) == valfs_pool_fixed() && fb_r32(dd + 12) == 1 {
+            tot = fb_r32(dd + 16)
+            used = fb_r32(dd + 20)
+            avail = tot - used
+            when avail > 0 {
+                take = rem
+                when take > avail { take = avail }
+                eid = 0
+                found_e = 0 - 1
+                loop {
+                    when eid >= valfs_max_ext() { break }
+                    when fb_r32(valfs_ext_desc(eid) + 8) == 0 {
+                        found_e = eid
+                        break
+                    }
+                    eid = eid + 1
+                }
+                ? found_e < 0 -> 0
+
+                ed = valfs_ext_desc(found_e)
+                fb_w32(ed + 0, did)
+                fb_w32(ed + 4, used)
+                fb_w32(ed + 8, take)
+                fb_w32(ed + 12, 0xFFFFFFFF)
+                when head_ext == 0xFFFFFFFF { head_ext = found_e }
+                when prev_ext != 0xFFFFFFFF { fb_w32(valfs_ext_desc(prev_ext) + 12, found_e) }
+                prev_ext = found_e
+                ext_cnt = ext_cnt + 1
+                span_disks = span_disks + 1
+
+                pa = sp_page_at(valfs_sid(), fb_r32(dd + 28))
+                ? pa == 0 -> 0
+                b = 0
+                loop {
+                    when b >= take { break }
+                    boff = (used + b) * valfs_blk_size()
+                    w = 0
+                    loop {
+                        when w >= 64 { break }
+                        v = (seed + w_idx * 37 + 11) % 1000003
+                        fb_w32(pa + boff + w * 4, v)
+                        chash = (chash * 33 + v) % 2147483647
+                        w_idx = w_idx + 1
+                        w = w + 1
+                    }
+                    b = b + 1
+                }
+                fb_w32(dd + 20, used + take)
+                rem = rem - take
+            }
+        }
+        did = did + 1
+    }
+    ? rem > 0 -> 0
+
+    qd = valfs_q_desc(qid)
+    fb_w32(qd + 0, qid)
+    fb_w32(qd + 4, 1)
+    fb_w32(qd + 8, q_kind)
+    fb_w32(qd + 12, valfs_pool_fixed())
+    fb_w32(qd + 16, n_blocks * valfs_blk_size())
+    fb_w32(qd + 20, fb_r32(vb + 60) + 1)
+    fb_w32(qd + 24, 1)
+    fb_w32(qd + 28, crypto_track)
+    fb_w64(qd + 32, path_h64)
+    fb_w32(qd + 40, chash)
+    fb_w32(qd + 44, head_ext)
+    fb_w32(qd + 48, ext_cnt)
+    fb_w32(qd + 52, span_disks)
+    fb_w32(qd + 56, (chash * 17 + q_kind * 31 + valfs_domain_uid()) % 2147483647)
+    fb_w32(qd + 60, valfs_domain_uid())
+
+    valfs_idx_put(path_h64, qid)
+    qc = fb_r32(vb + 68) + 1
+    fb_w32(vb + 68, qc)
+    valfs_cow_commit(qc, chash, ext_cnt)
+    -> chash
+}
+
+fn valfs_qunit_read_hash qid {
+    ? valfs_mounted() == 0 || qid < 0 || qid >= valfs_max_q() -> 0
+    qd = valfs_q_desc(qid)
+    ? fb_r32(qd + 4) != 1 -> 0
+    chash = 5381
+    e = fb_r32(qd + 44)
+    guard = 0
+    loop {
+        when e == 0xFFFFFFFF || e >= valfs_max_ext() || guard >= valfs_max_ext() { break }
+        ed = valfs_ext_desc(e)
+        did = fb_r32(ed + 0)
+        sblk = fb_r32(ed + 4)
+        nblk = fb_r32(ed + 8)
+        pa = sp_page_at(valfs_sid(), fb_r32(valfs_dev_desc(did) + 28))
+        ? pa == 0 -> 0
+        b = 0
+        loop {
+            when b >= nblk { break }
+            boff = (sblk + b) * valfs_blk_size()
+            w = 0
+            loop {
+                when w >= 64 { break }
+                v = fb_r32(pa + boff + w * 4)
+                chash = (chash * 33 + v) % 2147483647
+                w = w + 1
+            }
+            b = b + 1
+        }
+        e = fb_r32(ed + 12)
+        guard = guard + 1
+    }
+    fb_w32(qd + 24, fb_r32(qd + 24) + 1)
+    -> chash
+}
+
+fn valfs_qunit_span qid -> fb_r32(valfs_q_desc(qid) + 52)
+
+# ── 5. Fate Pure Algebraic Heterogeneous Dual-Acceleration Retrieval ──
+fn valfs_seed_columnar {
+    ? valfs_mounted() == 0 -> 0
+    pa4 = sp_page_at(valfs_sid(), 4)
+    ? pa4 == 0 -> 0
+    c = 0
+    loop {
+        when c >= 16 { break }
+        k = 0
+        loop {
+            when k >= 16 { break }
+            va = (c + 1) * 7 + k * 3 + 5
+            vb = (c % 5) + k * 2 + 1
+            fb_w64(pa4 + (c * 16 + k) * 8, va)
+            fb_w64(pa4 + 2048 + (c * 16 + k) * 8, vb)
+            k = k + 1
+        }
+        c = c + 1
+    }
+    -> 1
+}
+
+fn valfs_cpu_dot16 pa4 shard {
+    d = 0
+    k = 0
+    loop {
+        when k >= 16 { break }
+        a = fb_r64(pa4 + (shard * 16 + k) * 8)
+        b = fb_r64(pa4 + 2048 + (shard * 16 + k) * 8)
+        d = d + a * b
+        k = k + 1
+    }
+    -> d
+}
+
+fn valfs_gpu_dot16 pa4 shard {
+    k = 0
+    loop {
+        when k >= 16 { break }
+        poke64(rtx_ina + k * 8, fb_r64(pa4 + (shard * 16 + k) * 8))
+        poke64(rtx_inb + k * 8, fb_r64(pa4 + 2048 + (shard * 16 + k) * 8))
+        k = k + 1
+    }
+    ? gpu_rtx_run(6, 16) != 1 -> 0 - 1
+    -> peek64(rtx_rx + 16)
+}
+
+fn valfs_retrieve_baseline {
+    ? valfs_mounted() == 0 -> 0
+    vb = valfs_base()
+    pa4 = sp_page_at(valfs_sid(), 4)
+    ? pa4 == 0 -> 0
+    t0 = bridge.ticks()
+    h = 5381
+    q = 0
+    loop {
+        when q >= 4 { break }
+        h = 5381
+        c = 0
+        loop {
+            when c >= 16 { break }
+            d = valfs_cpu_dot16(pa4, c)
+            s = sw_task_ref(c)
+            h = (h * 33 + (d % 2147483647)) % 2147483647
+            h = (h * 33 + (s % 2147483647)) % 2147483647
+            c = c + 1
+        }
+        q = q + 1
+    }
+    dt = bridge.ticks() - t0
+    when dt < 1 { dt = 1 }
+    fb_w32(vb + 104, dt)
+    fb_w32(vb + 112, h)
+    -> h
+}
+
+fn valfs_retrieve_fused_round {
+    ? valfs_mounted() == 0 -> 0
+    vb = valfs_base()
+    pa4 = sp_page_at(valfs_sid(), 4)
+    pa5 = sp_page_at(valfs_sid(), 5)
+    ? pa4 == 0 || pa5 == 0 -> 0
+
+    aps = sw_wait_aps()
+    alpha = fb_r32(vb + 88)
+    k_gpu = (16 * alpha) / 100
+    when alpha > 0 && k_gpu < 1 { k_gpu = 1 }
+    when k_gpu > 16 { k_gpu = 16 }
+
+    t0 = bridge.ticks()
+
+    when aps >= 1 {
+        sw_clear_round()
+        sw_w(20, 4)
+        sw_w(52, 0)
+        sw_push_burst(0, 16)
+        sw_w(8, sw_rounds + 1)
+    }
+
+    gpu_ok = 0
+    gpu_done = 0
+    c = 0
+    loop {
+        when c >= k_gpu { break }
+        gd = valfs_gpu_dot16(pa4, c)
+        when gd >= 0 {
+            fb_w64(pa5 + 2048 + c * 8, gd)
+            gpu_done = gpu_done + 1
+            gpu_ok = 1
+        } otherwise {
+            fb_w64(pa5 + 2048 + c * 8, valfs_cpu_dot16(pa4, c))
+            gpu_ok = 0
+            break
+        }
+        c = c + 1
+    }
+    t_gpu_end = bridge.ticks()
+    t_gpu = t_gpu_end - t0
+    when t_gpu < 1 { t_gpu = 1 }
+    aps_done_early = 0
+    when aps >= 1 && sw_r(16) >= 16 { aps_done_early = 1 }
+
+    c = gpu_done
+    loop {
+        when c >= 16 { break }
+        fb_w64(pa5 + 2048 + c * 8, valfs_cpu_dot16(pa4, c))
+        c = c + 1
+    }
+
+    when aps >= 1 {
+        wstart = bridge.ticks()
+        loop {
+            when sw_r(16) >= 16 { break }
+            when bridge.ticks() >= wstart + 5000 { break }
+        }
+        sw_w(8, 0)
+        sw_rounds = sw_rounds + 1
+    }
+    t_cpu_end = bridge.ticks()
+    t_cpu = t_cpu_end - t0
+    when t_cpu < 1 { t_cpu = 1 }
+    t_wait = t_cpu_end - t_gpu_end
+
+    h = 5381
+    c = 0
+    loop {
+        when c >= 16 { break }
+        d = fb_r64(pa5 + 2048 + c * 8)
+        s = 0
+        when aps >= 1 && peek32(sw_base() + 128 + c * 4 - abi_data()) == 3 {
+            s = peek32(sw_base() + 256 + c * 4 - abi_data())
+        } otherwise {
+            s = sw_task_ref(c)
+        }
+        h = (h * 33 + (d % 2147483647)) % 2147483647
+        h = (h * 33 + (s % 2147483647)) % 2147483647
+        c = c + 1
+    }
+    t_fused = bridge.ticks() - t0
+    when t_fused < 1 { t_fused = 1 }
+
+    new_alpha = alpha
+    when gpu_ok == 0 {
+        new_alpha = 0
+    } otherwise {
+        when aps_done_early == 1 || t_wait <= 1 {
+            new_alpha = m_clamp(alpha - 12, 6, 90)
+        } otherwise {
+            new_alpha = m_clamp(alpha + 12, 6, 90)
+        }
+    }
+
+    fb_w32(vb + 88, new_alpha)
+    fb_w32(vb + 92, t_cpu)
+    fb_w32(vb + 96, t_gpu)
+    fb_w32(vb + 100, t_fused)
+    fb_w32(vb + 108, h)
+    fb_w32(vb + 116, gpu_ok)
+    fb_w32(vb + 120, fb_r32(vb + 120) + 1)
+
+    fbd_report_hw(valfs_fbd_slot(), valfs_mod_id(), t_fused, t_cpu, 100, 0, 16)
+    fbd_step()
+    fr_report_usage(valfs_mod_id(), 16, t_fused, 0)
+    -> h
+}

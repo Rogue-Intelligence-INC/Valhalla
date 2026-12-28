@@ -1,8 +1,8 @@
 # Val-OS
 
-当前 A 测发布版本：**Val-OS v0.1.0-alpha.3**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.4**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
 
-Val-OS v0.1.0-alpha.3 确立“纯 Wave 内核底座 + 可插拔外来兼容系统模块”基线（显式放弃冗余“胶囊”抽象），新增 `val/compat.wave`（`mod_id=13`，默认启动不加载、零开销）。按需调用 `compat_load` 后通过 `Space`（`sid=15`）、`fate_domain`（`uid=2013`）与 `rights` 能力掩码建立有界沙箱，接入 `fate_registry` 与 `fate_bidir` 实现外来字节码 + ABI 垫片的 Mode 0/Mode 1 双向加速、严格越界/越权/非法指令故障拦截与零残留卸载（`[34] fate_compat_module`）。第 3 层动态代码热特化保持**默认关闭**（`l3_off=1`）。
+Val-OS v0.1.0-alpha.4 新增 `val/valfs.wave`（`mod_id=14`、`Space sid=16`、`0x2F5E000..0x2F5EFFF`）与无界 `m_log2_x1000` 固定点对数算子：落地零硬编码自适应维度 `Space` 引擎（`sp_analyze_dim`，按无标签观测轨迹自动推导无上限有效维度 `d_eff` 并动态升维/降维折叠坐标基）、两层四元原生文件系统 `ValFS`（外层 `ValPool` 支持本地多盘无单盘上限条带 `POOL_FIXED` 与可移动盘强制自包含隔离 `POOL_REMOVABLE` + FAT32 兼容适配器；内层 `Q-Unit` 提供双缓冲 CoW 超级块回滚与 O(1) 64 位路径哈希直达索引），以及 Fate 纯代数异构融合双加速检索（CPU 4 核 SMP + 宿主 RTX 4090 CUDA 无预设分工自适应收敛分派比 `alpha`，`[35] fate_space_valfs`）。`val/compat.wave` 保持默认未加载（`pre_off=1`），第 3 层动态代码热特化保持**默认关闭**（`l3_off=1`）。
 
 Val-OS 是自己的独立操作系统，用 Wave 编写。它不是 Linux。系统源码里的条件返回写成 `? cond -> expr`。默认产物是 QEMU 镜像：BIOS 引导后由 Wave 完成 init、登录和 shell。`exit` 回到登录，系统继续运行。默认实施路线见 [`docs/ROUTE.md`](docs/ROUTE.md)：改 Wave 系统，编译镜像，再在 QEMU 里跑 `check.ps1`。当前已经具备的功能见 [`docs/FEATURES.md`](docs/FEATURES.md)。
 
