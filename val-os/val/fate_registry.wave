@@ -158,6 +158,56 @@ fn fr_declare mod_id kind caps init_budget health_init {
     -> cnt
 }
 
+fn fr_deregister mod_id {
+    fr_ensure_init()
+    idx = fr_find(mod_id)
+    ? idx < 0 -> 0
+    rb = fr_base()
+    cnt = fb_r32(rb + 8)
+    da = fr_desc(idx)
+    when fb_r32(da + 12) >= 2 {
+        lnk = fb_r32(rb + 12)
+        when lnk > 0 { fb_w32(rb + 12, lnk - 1) }
+    }
+    k = idx
+    loop {
+        when k + 1 >= cnt { break }
+        dst_d = fr_desc(k)
+        src_d = fr_desc(k + 1)
+        j = 0
+        loop {
+            when j >= 128 { break }
+            fb_w64(dst_d + j, fb_r64(src_d + j))
+            j = j + 8
+        }
+        dst_o = fr_obs(k)
+        src_o = fr_obs(k + 1)
+        j = 0
+        loop {
+            when j >= 256 { break }
+            poke64(dst_o + j, peek64(src_o + j))
+            j = j + 8
+        }
+        k = k + 1
+    }
+    last_d = fr_desc(cnt - 1)
+    j = 0
+    loop {
+        when j >= 128 { break }
+        fb_w64(last_d + j, 0)
+        j = j + 8
+    }
+    last_o = fr_obs(cnt - 1)
+    j = 0
+    loop {
+        when j >= 256 { break }
+        poke64(last_o + j, 0)
+        j = j + 8
+    }
+    fb_w32(rb + 8, cnt - 1)
+    -> 1
+}
+
 fn fr_report_usage mod_id delta_used latency_us err_code {
     fr_ensure_init()
     # Passive SW serialization-demand capture (only once alg_group is live).
