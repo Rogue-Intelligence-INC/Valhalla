@@ -559,3 +559,113 @@ fn val_store_status {
     out fate.r()
     out tile.pools()
 }
+
+fn store_hu_zero dst n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, 0)
+        i = i + 1
+    }
+    -> 0
+}
+
+fn store_hu_cpy dst src n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, peek(src + i))
+        i = i + 1
+    }
+    -> n
+}
+
+# =========================================================================
+# Stage 9B: dynamic package generation store (P-DoubleBuf discipline).
+# Two generation slots (A/B) plus one staging slot. Publish flips the active
+# slot and keeps the previous generation for instant rollback; the previous
+# generation is only retired (overwritten) by the next confirmed publish.
+# =========================================================================
+buf store_hu_a 1024
+buf store_hu_b 1024
+buf store_hu_stage 1024
+store_hu_a_len = 0
+store_hu_b_len = 0
+store_hu_stage_len = 0
+store_hu_active = 0
+store_hu_prev_valid = 0
+store_hu_retired = 0
+store_hu_publishes = 0
+
+fn store_hu_slot s {
+    when s == 0 { -> store_hu_a }
+    -> store_hu_b
+}
+
+fn store_hu_slot_len s {
+    when s == 0 { -> store_hu_a_len }
+    -> store_hu_b_len
+}
+
+fn store_hu_slot_set_len s n {
+    when s == 0 { store_hu_a_len = n } otherwise { store_hu_b_len = n }
+    -> n
+}
+
+fn store_hu_reset {
+    store_hu_zero(store_hu_a, 1024)
+    store_hu_zero(store_hu_b, 1024)
+    store_hu_zero(store_hu_stage, 1024)
+    store_hu_a_len = 0
+    store_hu_b_len = 0
+    store_hu_stage_len = 0
+    store_hu_active = 0
+    store_hu_prev_valid = 0
+    store_hu_retired = 0
+    store_hu_publishes = 0
+    -> 0
+}
+
+# prepare: stage an incoming package image (manifest + payload) into the staging slot.
+fn store_hu_prepare src n {
+    ? n <= 0 || n > 1024 -> 0 - 1
+    store_hu_cpy(store_hu_stage, src, n)
+    store_hu_stage_len = n
+    -> n
+}
+
+fn store_hu_stage_ptr -> store_hu_stage
+fn store_hu_staged_len -> store_hu_stage_len
+
+# publish(gen+1): copy staging into the inactive slot, retire the old previous
+# generation, and atomically flip the active slot pointer.
+fn store_hu_publish {
+    ? store_hu_stage_len <= 0 -> 0 - 1
+    inact = 1 - store_hu_active
+    when store_hu_prev_valid == 1 && store_hu_slot_len(inact) > 0 { store_hu_retired = store_hu_retired + 1 }
+    store_hu_cpy(store_hu_slot(inact), store_hu_stage, store_hu_stage_len)
+    store_hu_slot_set_len(inact, store_hu_stage_len)
+    when store_hu_slot_len(store_hu_active) > 0 { store_hu_prev_valid = 1 }
+    store_hu_active = inact
+    store_hu_stage_len = 0
+    store_hu_publishes = store_hu_publishes + 1
+    -> store_hu_active
+}
+
+# rollback: flip back to the retained previous generation (kept for re-upgrade).
+fn store_hu_rollback {
+    ? store_hu_prev_valid != 1 -> 0 - 1
+    store_hu_active = 1 - store_hu_active
+    -> store_hu_active
+}
+
+fn store_hu_active_ptr -> store_hu_slot(store_hu_active)
+fn store_hu_active_len -> store_hu_slot_len(store_hu_active)
+fn store_hu_prev_ptr -> store_hu_slot(1 - store_hu_active)
+fn store_hu_prev_len {
+    ? store_hu_prev_valid != 1 -> 0
+    -> store_hu_slot_len(1 - store_hu_active)
+}
+fn store_hu_has_prev -> store_hu_prev_valid
+fn store_hu_retired_count -> store_hu_retired
+fn store_hu_publish_count -> store_hu_publishes

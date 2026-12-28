@@ -1799,6 +1799,106 @@ fn bench_25_crypto fail {
     -> bench_pf(ok25, 25, fail)
 }
 
+fn bench_26_hot_update fail {
+    hu_reset()
+    saved26 = val_uid
+    val_uid = 0
+    q26 = fg_mod_hint_quality(1000)
+    ck26 = hu_fate_tune(q26, 1)
+    # 1) initial v1 installed & active (trusted local signed install)
+    cf_from_str(hu_tmp, "VAL-PKG-DEMO-PAYLOAD-V1", 23)
+    n26_1 = hu_build_pkg(hu_img, 7, 1, hu_tmp, 23, 0)
+    v26_1 = hu_install(hu_img, n26_1, 0)
+    g26_1 = hu_gen_get()
+    ok26_v1 = 0
+    when v26_1 == 1 && hu_active_ver_get() == 1 && hu_active_payload_len() == 23 && cs_ct_eq(hu_active_payload_ptr(), hu_tmp, 23) == 1 { ok26_v1 = 1 }
+    # 2) live TLS 1.3 catalog + signed v2 fetch, verify, atomic hot-update v1 -> v2
+    cat26 = hu_live_catalog()
+    v26_2 = hu_live_update(2)
+    g26_2 = hu_gen_get()
+    tr26_live = hu_track_get()
+    cf_from_str(hu_tmp, "VAL-PKG-DEMO-PAYLOAD-V2-HOT", 27)
+    ok26_v2 = 0
+    when cat26 == 3 && v26_2 == 2 && hu_active_ver_get() == 2 && hu_active_payload_len() == 27 && cs_ct_eq(hu_active_payload_ptr(), hu_tmp, 27) == 1 { ok26_v2 = 1 }
+    when hu_disc_ver_get() != 2 || hu_disc_gen_get() != g26_2 || update_version != 2 { ok26_v2 = 0 }
+    vfs26 = hu_vfs_active_matches()
+    when vfs26 != 1 { ok26_v2 = 0 }
+    when g26_2 <= g26_1 { ok26_v2 = 0 }
+    # 3) tampered payload v3 and bad-signature v3 rejected, active v2 untouched
+    cf_from_str(hu_tmp, "VAL-PKG-DEMO-PAYLOAD-V3-NEXT", 28)
+    n26_3 = hu_build_pkg(hu_img, 7, 3, hu_tmp, 28, 0)
+    poke(hu_img + 85, cs_xor8(peek(hu_img + 85), 1))
+    rj26_t = hu_install(hu_img, n26_3, 0)
+    n26_3b = hu_build_pkg(hu_img, 7, 3, hu_tmp, 28, 1)
+    rj26_s = hu_install(hu_img, n26_3b, 0)
+    cf_from_str(hu_tmp, "VAL-PKG-DEMO-PAYLOAD-V1", 23)
+    n26_1 = hu_build_pkg(hu_img, 7, 1, hu_tmp, 23, 0)
+    rj26_d = hu_install(hu_img, n26_1, 0)
+    cf_from_str(hu_tmp, "VAL-PKG-DEMO-PAYLOAD-V2-HOT", 27)
+    ok26_rej = 0
+    when rj26_t == (0 - 2) && rj26_s == (0 - 3) && rj26_d == (0 - 4) && hu_rej_get() >= 2 { ok26_rej = 1 }
+    when hu_active_ver_get() != 2 || hu_gen_get() != g26_2 || cs_ct_eq(hu_active_payload_ptr(), hu_tmp, 27) != 1 { ok26_rej = 0 }
+    when hu_vfs_active_matches() != 1 { ok26_rej = 0 }
+    # 4) rollback v2 -> v1, then re-upgrade v1 -> v2 through Track 2 local channel
+    rb26 = hu_rollback()
+    g26_3 = hu_gen_get()
+    cf_from_str(hu_tmp, "VAL-PKG-DEMO-PAYLOAD-V1", 23)
+    ok26_rb = 0
+    when rb26 == 1 && hu_active_ver_get() == 1 && cs_ct_eq(hu_active_payload_ptr(), hu_tmp, 23) == 1 && g26_3 > g26_2 { ok26_rb = 1 }
+    when hu_vfs_active_matches() != 1 || hu_disc_ver_get() != 1 { ok26_rb = 0 }
+    cf_from_str(hu_tmp, "VAL-PKG-DEMO-PAYLOAD-V2-HOT", 27)
+    n26_2 = hu_build_pkg(hu_img, 7, 2, hu_tmp, 27, 0)
+    up26 = hu_local_track2_install(hu_img, n26_2)
+    g26_4 = hu_gen_get()
+    tr26_end = hu_track_get()
+    ok26_up = 0
+    when up26 == 2 && hu_active_ver_get() == 2 && hu_t2_ok_get() >= 1 && tr26_end == 2 && cs_ct_eq(hu_active_payload_ptr(), hu_tmp, 27) == 1 { ok26_up = 1 }
+    when g26_4 <= g26_3 || hu_vfs_active_matches() != 1 || hu_disc_ver_get() != 2 { ok26_up = 0 }
+    val_uid = saved26
+    inv26 = 0
+    when ok26_v1 != 1 || ok26_v2 != 1 || ok26_rej != 1 || ok26_rb != 1 || ok26_up != 1 { inv26 = 1 }
+    when hu_live_ok_get() != 1 || hu_verified_get() < 2 || hu_rej_get() < 2 || hu_rollbacks_get() < 1 { inv26 = 1 }
+    when tr26_live != 1 || hu_live_fetches_get() < 2 || cat26 != 3 || hu_catalog_n < 3 { inv26 = 1 }
+    when store_hu_retired_count() < 1 { inv26 = 1 }
+    hu_publish(inv26)
+    ro26 = 1
+    us26 = bench_used()
+    cl26 = app_bg_clean()
+    bench_op("  [26] fate_hot_update v1=", v26_1, v26_2)
+    bench_lv(" cat=", cat26)
+    bench_lv("/", hu_catalog_n)
+    bench_lv(" live=", hu_live_ok_get())
+    bench_lv(" fetches=", hu_live_fetches_get())
+    bench_lv(" tr_live=", tr26_live)
+    bench_lv(" rej_t=", rj26_t)
+    bench_lv(" rej_s=", rj26_s)
+    bench_lv(" rej_d=", rj26_d)
+    bench_lv(" tamper_rej=", hu_rej_get())
+    bench_lv(" rb=", rb26)
+    bench_lv(" up2=", up26)
+    bench_lv(" t2=", hu_t2_ok_get())
+    bench_lv(" track=", tr26_end)
+    bench_lv(" ver=", hu_active_ver_get())
+    bench_lv(" gen=", g26_1)
+    bench_lv("->", g26_2)
+    bench_lv("->", g26_3)
+    bench_lv("->", g26_4)
+    bench_lv(" installs=", hu_verified_get())
+    bench_lv(" rollbacks=", hu_rollbacks_get())
+    bench_lv(" retired=", store_hu_retired_count())
+    bench_lv(" disc=", hu_disc_ver_get())
+    bench_lv(" vfs=", vfs26)
+    bench_lv(" chunk=", ck26)
+    bench_lv(" inv=", inv26)
+    bench_ruc(ro26, us26, cl26)
+    ok26 = 1
+    when inv26 != 0 || ro26 != 1 || us26 != 0 || cl26 != 1 { ok26 = 0 }
+    when fb_r32(0x2F03800 + 940) != 1 || fb_r32(0x2F03800 + 944) != 2 || fb_r32(0x2F03800 + 948) != g26_4 { ok26 = 0 }
+    when fb_r32(0x2F03800 + 952) < 2 || fb_r32(0x2F03800 + 956) < 2 || fb_r32(0x2F03800 + 960) < 1 { ok26 = 0 }
+    when fb_r32(0x2F03800 + 964) != 1 || fb_r32(0x2F03800 + 972) != 0 { ok26 = 0 }
+    -> bench_pf(ok26, 26, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -2898,6 +2998,7 @@ fn alg_bench {
     when fb_r32(0x2F03800 + 868) != bops24 || fb_r32(0x2F03800 + 872) != 1 || fb_r32(0x2F03800 + 880) != 1 || fb_r32(0x2F03800 + 888) != 1 || fb_r32(0x2F03800 + 896) != 0 { ok24 = 0 }
     fail = bench_pf(ok24, 24, fail)
     fail = bench_25_crypto(fail)
+    fail = bench_26_hot_update(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

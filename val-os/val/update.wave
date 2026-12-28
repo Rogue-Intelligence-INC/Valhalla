@@ -2,6 +2,8 @@
 # States: 0=IDLE, 1=STAGED, 2=VERIFIED, 3=APPLIED, 4=ROLLED_BACK
 use val/module_contract
 use val/rights
+use val/crypto_fate
+use val/fs
 
 update_ready = 0
 update_state = 0
@@ -94,4 +96,484 @@ fn update_module op arg1 arg2 dst cap {
         -> mc_number(dst, cap, r)
     }
     -> 0 - 4
+}
+
+# =========================================================================
+# Stage 9B: Encrypted Dynamic Package Hot-Update Pipeline.
+# Transport: Stage 9A dual-track crypto (val/crypto_fate.wave).
+#   Track 1 CRYPTO_STD_TLS13  - external online updates (X25519 -> TLS 1.3
+#           HKDF-SHA256 key schedule -> ChaCha20-Poly1305 TLSCiphertext).
+#   Track 2 CRYPTO_CUSTOM_SLOT - trusted local/internal package channel,
+#           same unified crypto_fate session API.
+# Package image "VPKG":
+#   +0  "VPKG"      +4  pkg_id u32be   +8  version u32be   +12 payload_len u32be
+#   +16 SHA-256(payload) 32 bytes      +48 HMAC-SHA256(trusted key, +0..+47) 32 bytes
+#   +80 payload
+# Flow: fetch/stage -> prepare -> validate (digest + signature + anti-downgrade)
+#       -> publish(gen+1) -> previous generation retained for rollback.
+# FateBus 0x2F03800+940..+972:
+#   +940 hot_upd_ready  +944 active_ver  +948 active_gen  +952 verified_installs
+#   +956 tamper_rej     +960 rollbacks   +964 live_srv_ok  +968 active_track  +972 inv
+# =========================================================================
+
+buf hu_key 32
+buf hu_img 1024
+buf hu_tmp 1024
+buf hu_dg 32
+buf hu_mac 32
+buf hu_path 32
+buf hu_priv 32
+buf hu_pub 32
+buf hu_spub 32
+buf hu_base 32
+buf hu_tr 80
+buf hu_th 32
+buf hu_req 16
+buf hu_tx 600
+buf hu_rec 600
+buf hu_pt 600
+buf hu_net 2048
+buf hu_cat 64
+
+hu_ready = 0
+hu_active_ver = 0
+hu_prev_ver = 0
+hu_gen = 0
+hu_prev_gen = 0
+hu_verified = 0
+hu_rej = 0
+hu_rollbacks = 0
+hu_live_ok = 0
+hu_track = 1
+hu_fetches = 0
+hu_live_fetches = 0
+hu_chunk = 480
+hu_cadence = 1
+hu_catalog_ver = 0
+hu_catalog_n = 0
+hu_disc_ver = 0
+hu_disc_gen = 0
+hu_refresh = 0
+hu_installed = 0
+hu_seq = 0
+hu_net_len = 0
+hu_net_pos = 0
+hu_last_err = 0
+hu_t2_ok = 0
+hu_vfs_ok = 0
+
+fn hu_be32_get src off -> peek(src + off) * 16777216 + peek(src + off + 1) * 65536 + peek(src + off + 2) * 256 + peek(src + off + 3)
+fn hu_be32_put dst off v {
+    poke(dst + off, (v / 16777216) % 256)
+    poke(dst + off + 1, (v / 65536) % 256)
+    poke(dst + off + 2, (v / 256) % 256)
+    poke(dst + off + 3, v % 256)
+    -> 4
+}
+
+fn hu_init {
+    when hu_ready == 1 { -> 1 }
+    crypto_init()
+    cf_from_str(hu_key, "VAL-OS-HOTUPDATE-SIGN-KEY-9B!!!!", 32)
+    store_hu_reset()
+    hu_ready = 1
+    -> 1
+}
+
+fn hu_reset {
+    hu_ready = 0
+    hu_init()
+    hu_active_ver = 0
+    hu_prev_ver = 0
+    hu_gen = 0
+    hu_prev_gen = 0
+    hu_verified = 0
+    hu_rej = 0
+    hu_rollbacks = 0
+    hu_live_ok = 0
+    hu_track = 1
+    hu_fetches = 0
+    hu_live_fetches = 0
+    hu_catalog_ver = 0
+    hu_catalog_n = 0
+    hu_disc_ver = 0
+    hu_disc_gen = 0
+    hu_refresh = 0
+    hu_installed = 0
+    hu_seq = 0
+    hu_last_err = 0
+    hu_t2_ok = 0
+    hu_vfs_ok = 0
+    -> 0
+}
+
+# Fate self-optimization: transfer chunk / verify cadence follow fg_mod_hint_quality.
+# TCP service bounce buffers are 512 bytes, so a TLS record chunk stays <= 480.
+fn hu_fate_tune q_hint is_external {
+    hu_init()
+    crypto_fate_tune(q_hint)
+    c = crypto_chunk_sz()
+    when c > 480 { c = 480 }
+    hu_chunk = c
+    hu_cadence = 1
+    when q_hint >= 3 { hu_cadence = 4 }
+    when q_hint == 2 { hu_cadence = 2 }
+    hu_track = crypto_select_track(hu_track, is_external)
+    -> hu_chunk
+}
+
+fn hu_select_track track_id is_external {
+    hu_init()
+    hu_track = crypto_select_track(track_id, is_external)
+    -> hu_track
+}
+
+# Build a signed package image. bad_sig = 1 corrupts the manifest signature.
+fn hu_build_pkg dst pkg_id ver payload plen bad_sig {
+    poke(dst + 0, 86)
+    poke(dst + 1, 80)
+    poke(dst + 2, 75)
+    poke(dst + 3, 71)
+    hu_be32_put(dst, 4, pkg_id)
+    hu_be32_put(dst, 8, ver)
+    hu_be32_put(dst, 12, plen)
+    cs_sha256(payload, plen, dst + 16)
+    cs_hmac_sha256(hu_key, 32, dst, 48, dst + 48)
+    when bad_sig == 1 { poke(dst + 60, cs_xor8(peek(dst + 60), 1)) }
+    when plen > 0 { cs_cpy(dst + 80, payload, plen) }
+    -> 80 + plen
+}
+
+# validate: returns 1 ok, negative reject code.
+#  -1 malformed  -2 payload digest mismatch  -3 bad manifest signature
+#  -4 downgrade/same version  -5 pkg id mismatch
+fn hu_validate img n allow_rollback {
+    ? n < 80 -> 0 - 1
+    ? peek(img) != 86 || peek(img + 1) != 80 || peek(img + 2) != 75 || peek(img + 3) != 71 -> 0 - 1
+    plen = hu_be32_get(img, 12)
+    ? plen + 80 != n -> 0 - 1
+    cs_hmac_sha256(hu_key, 32, img, 48, hu_mac)
+    ? cs_ct_eq(hu_mac, img + 48, 32) != 1 -> 0 - 3
+    cs_sha256(img + 80, plen, hu_dg)
+    ? cs_ct_eq(hu_dg, img + 16, 32) != 1 -> 0 - 2
+    when hu_installed == 1 {
+        ? hu_be32_get(img, 4) != hu_pkg_id -> 0 - 5
+        ver = hu_be32_get(img, 8)
+        when allow_rollback == 0 && ver <= hu_active_ver { -> 0 - 4 }
+    }
+    -> 1
+}
+
+hu_pkg_id = 0
+
+fn hu_path_put s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(hu_path + i, s[i])
+        i = i + 1
+    }
+    poke(hu_path + n, 0)
+    -> hu_path
+}
+
+fn hu_vfs_write s src n {
+    fd = vfs_open(hu_path_put(s), 577)
+    ? fd < 0 -> 0
+    w = vfs_write(fd, src, n)
+    vfs_close(fd)
+    store_touch(hu_path, 2)
+    ? w == n -> 1
+    -> 0
+}
+
+fn hu_vfs_read s dst cap {
+    fd = vfs_open(hu_path_put(s), 0)
+    ? fd < 0 -> 0 - 1
+    n = vfs_read(fd, dst, cap)
+    vfs_close(fd)
+    -> n
+}
+
+# Refresh active package metadata in VFS + Fate store and Fate discovery feedback.
+fn hu_refresh_active {
+    ok = hu_vfs_write("/pkg_active.vpkg", store_hu_active_ptr(), store_hu_active_len())
+    when ok == 1 { hu_vfs_ok = hu_vfs_ok + 1 }
+    update_version = hu_active_ver
+    hu_disc_ver = hu_active_ver
+    hu_disc_gen = hu_gen
+    hu_refresh = hu_refresh + 1
+    fr_report_usage(37, 1, 100, 0)
+    fr_discover_and_enroll()
+    -> ok
+}
+
+# prepare -> validate -> publish(gen+1). Rejected images never touch the active slot.
+fn hu_install img n allow_rollback {
+    hu_init()
+    when store_hu_prepare(img, n) < 0 {
+        hu_rej = hu_rej + 1
+        hu_last_err = 0 - 1
+        -> 0 - 1
+    }
+    hu_vfs_write("/pkg_stage.vpkg", store_hu_stage_ptr(), store_hu_staged_len())
+    vr = hu_validate(store_hu_stage_ptr(), store_hu_staged_len(), allow_rollback)
+    when vr < 0 {
+        hu_rej = hu_rej + 1
+        hu_last_err = vr
+        store_hu_stage_len = 0
+        -> vr
+    }
+    st = store_hu_stage_ptr()
+    new_ver = hu_be32_get(st, 8)
+    new_id = hu_be32_get(st, 4)
+    store_hu_publish()
+    hu_prev_ver = hu_active_ver
+    hu_prev_gen = hu_gen
+    hu_active_ver = new_ver
+    hu_pkg_id = new_id
+    hu_gen = hu_gen + 1
+    when hu_installed == 1 { hu_verified = hu_verified + 1 }
+    hu_installed = 1
+    hu_refresh_active()
+    -> hu_active_ver
+}
+
+# Explicit live rollback to the retained previous generation (generation stays monotonic).
+fn hu_rollback {
+    hu_init()
+    ? store_hu_has_prev() != 1 -> 0 - 1
+    store_hu_rollback()
+    t = hu_active_ver
+    hu_active_ver = hu_prev_ver
+    hu_prev_ver = t
+    hu_prev_gen = hu_gen
+    hu_gen = hu_gen + 1
+    hu_rollbacks = hu_rollbacks + 1
+    hu_refresh_active()
+    -> hu_active_ver
+}
+
+fn hu_active_payload_ptr -> store_hu_active_ptr() + 80
+fn hu_active_payload_len {
+    ? store_hu_active_len() < 80 -> 0
+    -> store_hu_active_len() - 80
+}
+fn hu_active_ver_get -> hu_active_ver
+fn hu_gen_get -> hu_gen
+fn hu_verified_get -> hu_verified
+fn hu_rej_get -> hu_rej
+fn hu_rollbacks_get -> hu_rollbacks
+fn hu_live_ok_get -> hu_live_ok
+fn hu_track_get -> hu_track
+fn hu_disc_ver_get -> hu_disc_ver
+fn hu_disc_gen_get -> hu_disc_gen
+fn hu_refresh_get -> hu_refresh
+fn hu_chunk_get -> hu_chunk
+fn hu_live_fetches_get -> hu_live_fetches
+fn hu_catalog_ver_get -> hu_catalog_ver
+fn hu_last_err_get -> hu_last_err
+fn hu_t2_ok_get -> hu_t2_ok
+
+# Check the VFS active package copy matches the in-memory active generation.
+fn hu_vfs_active_matches {
+    n = hu_vfs_read("/pkg_active.vpkg", hu_tmp, 1024)
+    ? n <= 0 || n != store_hu_active_len() -> 0
+    -> cs_ct_eq(hu_tmp, store_hu_active_ptr(), n)
+}
+
+# ---------------- Track 2: trusted local/internal package channel ----------------
+# Seal the package with the custom-slot provider and unseal it again through the
+# same unified crypto_fate session API, then run the normal verified install.
+fn hu_local_track2_install img n {
+    hu_init()
+    hu_select_track(2, 0)
+    ? hu_track != 2 -> 0 - 9
+    ? n + 24 > 600 -> 0 - 9
+    cf_from_hex(hu_priv, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", 32)
+    cf_from_hex(hu_spub, "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f", 32)
+    cf_from_str(hu_tr, "VAL-OS-HOTUPDATE-LOCAL-TRACK2", 29)
+    cs_sha256(hu_tr, 29, hu_th)
+    sid = crypto_open(2, hu_spub, hu_priv, hu_th)
+    rl = crypto_seal(sid, img, n, hu_tx)
+    ? rl <= 0 -> 0 - 9
+    ul = crypto_unseal(sid, hu_tx, rl, hu_pt)
+    ? ul != n -> 0 - 9
+    hu_t2_ok = hu_t2_ok + 1
+    -> hu_install(hu_pt, ul, 0)
+}
+
+# ---------------- Track 1: live external TLS 1.3 package fetch ----------------
+fn hu_net_reset {
+    hu_net_len = 0
+    hu_net_pos = 0
+    -> 0
+}
+
+fn hu_net_fill slot need {
+    when hu_net_pos > 0 {
+        left = hu_net_len - hu_net_pos
+        i = 0
+        loop {
+            when i >= left { break }
+            poke(hu_net + i, peek(hu_net + hu_net_pos + i))
+            i = i + 1
+        }
+        hu_net_len = left
+        hu_net_pos = 0
+    }
+    tries = 0
+    loop {
+        when hu_net_len >= need || tries >= 16 { break }
+        rc = syscall.hw(58, slot, 2000)
+        when rc <= 0 {
+            tries = 16
+        } otherwise {
+            syscall.hw(63, slot, 0)
+            i = 0
+            loop {
+                when i >= rc { break }
+                when hu_net_len < 2048 {
+                    poke(hu_net + hu_net_len, peek(262144 + i))
+                    hu_net_len = hu_net_len + 1
+                }
+                i = i + 1
+            }
+        }
+        tries = tries + 1
+    }
+    -> hu_net_len - hu_net_pos
+}
+
+fn hu_net_take dst n {
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(dst + i, peek(hu_net + hu_net_pos + i))
+        i = i + 1
+    }
+    hu_net_pos = hu_net_pos + n
+    -> n
+}
+
+fn hu_send slot src n {
+    ? n > 512 -> 0 - 1
+    cs_cpy(262144, src, n)
+    -> syscall.hw(57, slot, n)
+}
+
+# Receive one complete TLS record (5-byte header + body) into hu_rec.
+fn hu_recv_record slot {
+    when hu_net_fill(slot, 5) < 5 { -> 0 - 1 }
+    hu_net_take(hu_rec, 5)
+    body = peek(hu_rec + 3) * 256 + peek(hu_rec + 4)
+    ? body + 5 > 600 -> 0 - 1
+    when hu_net_fill(slot, body) < body { -> 0 - 1 }
+    hu_net_take(hu_rec + 5, body)
+    -> body + 5
+}
+
+# Fetch kind: 0 = catalog, otherwise package version. dst receives plaintext.
+fn hu_live_fetch kind dst {
+    hu_init()
+    hu_select_track(2, 1)
+    hu_fetches = hu_fetches + 1
+    hu_seq = hu_seq + 1
+    slot = syscall.hw(56, 167772674, 5580)
+    ? slot < 0 -> 0 - 1
+    hu_net_reset()
+    cf_from_hex(hu_priv, "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", 32)
+    poke(hu_priv + 16, cs_mod(peek(hu_priv + 16) + hu_seq * 29, 256))
+    cs_zero(hu_base, 32)
+    poke(hu_base, 9)
+    cs_x25519(hu_pub, hu_priv, hu_base)
+    poke(hu_tx + 0, 86)
+    poke(hu_tx + 1, 84)
+    poke(hu_tx + 2, 49)
+    poke(hu_tx + 3, 51)
+    cs_cpy(hu_tx + 4, hu_pub, 32)
+    s1 = hu_send(slot, hu_tx, 36)
+    when s1 != 36 {
+        syscall.hw(59, slot, 0)
+        -> 0 - 2
+    }
+    when hu_net_fill(slot, 36) < 36 {
+        syscall.hw(59, slot, 0)
+        -> 0 - 3
+    }
+    hu_net_take(hu_rec, 36)
+    when peek(hu_rec) != 86 || peek(hu_rec + 1) != 83 || peek(hu_rec + 2) != 49 || peek(hu_rec + 3) != 51 {
+        syscall.hw(59, slot, 0)
+        -> 0 - 3
+    }
+    cs_cpy(hu_spub, hu_rec + 4, 32)
+    poke(hu_tr + 0, 86)
+    poke(hu_tr + 1, 84)
+    poke(hu_tr + 2, 49)
+    poke(hu_tr + 3, 51)
+    cs_cpy(hu_tr + 4, hu_pub, 32)
+    cs_cpy(hu_tr + 36, hu_spub, 32)
+    cs_sha256(hu_tr, 68, hu_th)
+    sid = crypto_open(1, hu_spub, hu_priv, hu_th)
+    when kind == 0 {
+        cf_from_str(hu_req, "GET CATALOG", 11)
+        qn = 11
+    } otherwise {
+        cf_from_str(hu_req, "GET PKG ", 8)
+        poke(hu_req + 8, 48 + kind)
+        qn = 9
+    }
+    rl = crypto_seal(sid, hu_req, qn, hu_tx)
+    s2 = hu_send(slot, hu_tx, rl)
+    when s2 != rl {
+        syscall.hw(59, slot, 0)
+        -> 0 - 4
+    }
+    rr = hu_recv_record(slot)
+    syscall.hw(59, slot, 0)
+    ? rr <= 0 -> 0 - 5
+    plen = crypto_unseal_peer(sid, hu_rec, rr, dst)
+    ? plen <= 0 -> 0 - 6
+    hu_live_fetches = hu_live_fetches + 1
+    -> plen
+}
+
+fn hu_live_catalog {
+    n = hu_live_fetch(0, hu_cat)
+    ? n < 6 -> 0 - 1
+    ? peek(hu_cat) != 86 || peek(hu_cat + 1) != 67 || peek(hu_cat + 2) != 65 || peek(hu_cat + 3) != 84 -> 0 - 1
+    hu_catalog_n = peek(hu_cat + 4) * 256 + peek(hu_cat + 5)
+    ? hu_catalog_n < 1 || 6 + hu_catalog_n * 12 > n -> 0 - 1
+    hu_catalog_ver = 0
+    ci = 0
+    loop {
+        when ci >= hu_catalog_n { break }
+        cv = hu_be32_get(hu_cat, 6 + ci * 12 + 4)
+        when cv > hu_catalog_ver { hu_catalog_ver = cv }
+        ci = ci + 1
+    }
+    -> hu_catalog_ver
+}
+
+# Live encrypted fetch of a signed package version, then verified atomic hot-update.
+fn hu_live_update ver {
+    n = hu_live_fetch(ver, hu_img)
+    ? n <= 0 -> n
+    hu_live_ok = 1
+    -> hu_install(hu_img, n, 0)
+}
+
+fn hu_publish inv {
+    fd_init()
+    fd_w32(0x2F03800 + 940, hu_ready)
+    fd_w32(0x2F03800 + 944, hu_active_ver)
+    fd_w32(0x2F03800 + 948, hu_gen)
+    fd_w32(0x2F03800 + 952, hu_verified)
+    fd_w32(0x2F03800 + 956, hu_rej)
+    fd_w32(0x2F03800 + 960, hu_rollbacks)
+    fd_w32(0x2F03800 + 964, hu_live_ok)
+    fd_w32(0x2F03800 + 968, hu_track)
+    fd_w32(0x2F03800 + 972, inv)
+    -> 1
 }
