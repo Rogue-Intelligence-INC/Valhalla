@@ -24,6 +24,7 @@ use val/crypto_fate
 use val/hw
 use val/smp_ws
 use val/opgraph_fate
+use val/app_pipeline
 
 app_inited = 0
 app_next_id = 1
@@ -2252,6 +2253,110 @@ fn bench_29_opgraph_offload fail {
     -> bench_pf(ok29, 29, fail)
 }
 
+buf pipe_prev_tel 72
+
+# [30] fate_app_pipeline: Stage 11B end-to-end Wave-native app runtime pipeline under Fate
+# (encrypted VPKG install + launch, live IME -> app text -> renderer, app -> Fate opgraph,
+# live hot-update / tamper rejection / rollback with IME text state preserved).
+fn bench_30_app_pipeline fail {
+    saved30 = val_uid
+    val_uid = 0
+    i30 = 0
+    loop {
+        when i30 >= 18 { break }
+        poke32(pipe_prev_tel + i30 * 4, fb_r32(0x2F03300 + i30 * 4))
+        i30 = i30 + 1
+    }
+    smpmagic30 = peek32(0x2F03C00 - abi_data())
+
+    pipe_install_launch()
+    ver30_1 = hu_active_ver_get()
+    st30_1 = app_state_of(pipe_aid)
+    ime30 = pipe_ime_type()
+    txt30 = pipe_text_len
+    pipe_render_quality()
+    pipe_opgraph_job()
+    pipe_hot_update()
+    ver30_end = hu_active_ver_get()
+    gen30_end = hu_gen_get()
+    clean30 = pipe_cleanup()
+
+    inv30 = 0
+    when pipe_v1_ok != 1 || pipe_vfs_mount != 1 || pipe_launch_ok != 1 || pipe_state_alloc != 1 || pipe_enrolled != 1 { inv30 = 1 }
+    when ver30_1 != 1 || pipe_gen1 != 1 || st30_1 < 2 { inv30 = 1 }
+    when pipe_ime_commits < 1 || txt30 <= 0 || pipe_ime_events < 1 { inv30 = 1 }
+    when pipe_render_ok != 1 || pipe_opg_ok != 1 { inv30 = 1 }
+    when pipe_tamper_rej < 1 || pipe_tamper_untouched != 1 || pipe_up_ok != 1 || pipe_v2_render_ok != 1 { inv30 = 1 }
+    when pipe_rb_ok != 1 || pipe_reup_ok != 1 || pipe_state_ok != 1 { inv30 = 1 }
+    when ver30_end != 2 || clean30 != 1 { inv30 = 1 }
+    ready30 = pipe_publish(inv30)
+    tel30 = 1
+    i30 = 0
+    loop {
+        when i30 >= 18 { break }
+        when fb_r32(0x2F03300 + i30 * 4) != peek32(pipe_prev_tel + i30 * 4) { tel30 = 0 }
+        i30 = i30 + 1
+    }
+    smpint30 = 0
+    when smpmagic30 == 1465082681 && peek32(0x2F03C00 - abi_data()) == smpmagic30 && sw_r(4) == 0 { smpint30 = 1 }
+    ro30 = 1
+    us30 = bench_used()
+    cl30 = app_bg_clean()
+    val_uid = saved30
+    bench_lv("  [30] fate_app_pipeline v1=", ver30_1)
+    bench_lv(" pkg_ok=", pipe_v1_ok)
+    bench_lv(" vfs=", pipe_vfs_mount)
+    bench_lv(" aid=", pipe_aid)
+    bench_lv(" launch=", pipe_launch_ok)
+    bench_lv(" state_alloc=", pipe_state_alloc)
+    bench_lv(" enrolled=", pipe_enrolled)
+    bench_lv(" gen1=", pipe_gen1)
+    bench_lv(" ime=", ime30)
+    bench_lv(" ime_commits=", pipe_ime_commits)
+    bench_lv(" ime_cps=", pipe_ime_events)
+    bench_lv(" text_len=", txt30)
+    bench_lv(" q=", pipe_fx_auto)
+    bench_lv("->", pipe_fx_manual)
+    bench_lv(" mode=", pipe_mode_auto)
+    bench_lv("->", pipe_mode_manual)
+    bench_lv(" fh_auto=", pipe_hash_auto)
+    bench_lv(" fh_manual=", pipe_hash_manual)
+    bench_lv(" present=", pipe_present_hash)
+    bench_lv(" render_ok=", pipe_render_ok)
+    bench_lv(" opg_backend=", pipe_opg_backend)
+    bench_op(" opg_hash=", pipe_opg_hash, pipe_opg_ref)
+    bench_lv(" opg_ok=", pipe_opg_ok)
+    bench_lv(" tamper_rc=", pipe_tamper_rc)
+    bench_lv(" tamper_rej=", pipe_tamper_rej)
+    bench_lv(" tamper_untouched=", pipe_tamper_untouched)
+    bench_lv(" up=", pipe_up_ok)
+    bench_lv(" fh_v2=", pipe_hash_v2)
+    bench_lv(" v2_render=", pipe_v2_render_ok)
+    bench_lv(" rb_ok=", pipe_rb_ok)
+    bench_lv(" reup_ok=", pipe_reup_ok)
+    bench_lv(" state_preserved=", pipe_state_ok)
+    bench_lv(" state_hash=", pipe_state_hash0)
+    bench_lv(" reloads=", pipe_reloads)
+    bench_lv(" ver=", ver30_end)
+    bench_lv(" gen=", pipe_gen1)
+    bench_lv("->", pipe_gen_up)
+    bench_lv("->", pipe_gen_rb)
+    bench_lv("->", gen30_end)
+    bench_lv(" ready=", ready30)
+    bench_lv(" tel_intact=", tel30)
+    bench_lv(" smp_intact=", smpint30)
+    bench_lv(" pipe_clean=", clean30)
+    bench_lv(" inv=", inv30)
+    bench_ruc(ro30, us30, cl30)
+    ok30 = 1
+    when inv30 != 0 || ro30 != 1 || us30 != 0 || cl30 != 1 { ok30 = 0 }
+    when fb_r32(0x2F03300 + 72) != 1 || fb_r32(0x2F03300 + 76) != 2 || fb_r32(0x2F03300 + 80) != gen30_end { ok30 = 0 }
+    when fb_r32(0x2F03300 + 84) < 1 || fb_r32(0x2F03300 + 88) != 1 || fb_r32(0x2F03300 + 92) != 1 { ok30 = 0 }
+    when fb_r32(0x2F03300 + 96) != 1 || fb_r32(0x2F03300 + 100) < 1 || fb_r32(0x2F03300 + 104) != 0 { ok30 = 0 }
+    when tel30 != 1 || smpint30 != 1 { ok30 = 0 }
+    -> bench_pf(ok30, 30, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -3055,6 +3160,8 @@ fn alg_bench {
     hr21 = lf_headroom()
     gen21 = lf_gen()
     inv21 = lf_inv()
+    lf_dyn_ensure()
+    binv21 = lf_buf_inv()
     align21 = 0
     when abi_data() % abi_region() == 0 { align21 = 1 }
     us21 = bench_used()
@@ -3066,13 +3173,14 @@ fn alg_bench {
     bench_lv("% gen=", gen21)
     bench_lv(" vscore=", vs21_rec)
     bench_lv(" inv=", inv21)
+    bench_lv(" buf_inv=", binv21)
     bench_op(" i=", i21_lo, i21_hi)
     bench_op(" e=", e21_lo, e21_hi)
     bench_op(" r=", r21_lo, r21_hi)
     bench_ruc(1, us21, cl21)
     ok21 = 1
     when room21 < 8388608 || align21 != 1 || pdes21 < 5 || hr21 < 50 { ok21 = 0 }
-    when gen21 < 2 || vs21_rec <= 0 || vs21_hi <= 0 || vs21_lo <= 0 || inv21 != 0 { ok21 = 0 }
+    when gen21 < 2 || vs21_rec <= 0 || vs21_hi <= 0 || vs21_lo <= 0 || inv21 != 0 || binv21 != 0 { ok21 = 0 }
     when i21_hi == i21_lo || e21_hi == e21_lo || r21_hi == r21_lo { ok21 = 0 }
     when fb_r32(lf_fb(0)) != abi_code() || fb_r32(lf_fb(4)) != abi_data() || fb_r32(lf_fb(8)) != abi_code_room() { ok21 = 0 }
     when us21 != 0 || cl21 != 1 { ok21 = 0 }
@@ -3355,6 +3463,7 @@ fn alg_bench {
     fail = bench_27_smp_net_dma(fail)
     fail = bench_28_opgraph_dispatch(fail)
     fail = bench_29_opgraph_offload(fail)
+    fail = bench_30_app_pipeline(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

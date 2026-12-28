@@ -1,0 +1,578 @@
+# val/app_pipeline.wave - Stage 11B: end-to-end Wave-native application pipeline under Fate.
+# Pure Wave, pure integer arithmetic (no bitwise operators).
+#
+#   1. Encrypted app bundle: signed VPKG v1 built and verified through the Stage 9B
+#      dual-track hot-update verifier (hu_validate / hu_install: SHA-256 payload digest +
+#      HMAC-SHA256 manifest signature), mounted in VFS at /apps/note_v1.vpkg, launched as a
+#      Wave native runtime instance (app_launch_uid) with a Space-managed app state page
+#      (sid 13) and the runtime display surface; passively enrolled into Fate discovery and
+#      the global display governor (auto + manual quality override).
+#   2. Live Wave-native IME: real pinyin keystrokes through ime_feed_key / ime_select, the
+#      committed code points routed by the compositor to the focused app event topic and
+#      appended (UTF-8) to the app's live text buffer in Space; the app frame + committed
+#      text is drawn through the real gfx2d / font / compositor effects pipeline, with the
+#      Fate display quality switched auto -> manual.
+#   3. App -> Fate operator graph: the running app submits the reference graph through
+#      opgraph_fate on the backend Fate's Stage 11A cost model selected, verified by hash.
+#   4. Live hot-update v1 -> v2 without reboot: tampered v2 rejected, signed v2 published
+#      atomically (P-DoubleBuf, gen+1), v2 logic reloaded while the live IME text is kept
+#      byte-exact; rollback v2 -> v1 and re-upgrade v1 -> v2 keep the text intact.
+#   5. Cleanup of app instance, state Space, opgraph scratch and VFS scratch.
+#
+# Telemetry: 0x2F03300+72..+104 (Stage 10 owns +0..+32, Stage 11A +36..+68).
+#   +72 pipe_ready  +76 pipe_app_ver  +80 pipe_gen  +84 pipe_ime_commits
+#   +88 pipe_render_ok  +92 pipe_opg_ok  +96 pipe_state_ok  +100 pipe_tamper_rej  +104 pipe_inv
+
+use val/update
+use val/store
+use val/crypto_std
+use val/ime
+use val/font
+use val/unicode
+use val/surface
+use val/gfx2d
+use val/compositor
+use val/disp_governor
+use val/opgraph_fate
+use val/space
+use val/fate_domain
+use val/fate_registry
+
+fn pipe_state_sid -> 13
+fn pipe_pkg_id -> 11
+
+buf pipe_ev 96
+buf pipe_logic 128
+buf pipe_snap 256
+buf pipe_path 32
+buf pipe_lbl 32
+
+pipe_state_pa = 0
+pipe_state_ok_alloc = 0
+pipe_state_pages_before = 0
+pipe_aid = 0
+pipe_sid = 0 - 1
+pipe_wid = 0 - 1
+pipe_text_len = 0
+pipe_ime_commits = 0
+pipe_ime_events = 0
+pipe_loaded_ver = 0
+pipe_logic_len = 0
+pipe_logic_hash = 0
+pipe_logic_v1_hash = 0
+pipe_logic_v2_hash = 0
+pipe_reloads = 0
+
+pipe_v1_ok = 0
+pipe_vfs_mount = 0
+pipe_launch_ok = 0
+pipe_gen1 = 0
+pipe_enrolled = 0
+pipe_state_alloc = 0
+
+pipe_q_auto = 0
+pipe_q_manual = 0
+pipe_mode_auto = 0
+pipe_mode_manual = 0
+pipe_fx_auto = 0
+pipe_fx_manual = 0
+pipe_hash_auto = 0
+pipe_hash_manual = 0
+pipe_present_hash = 0
+pipe_render_ok = 0
+
+pipe_opg_ok = 0
+pipe_opg_backend = 0
+pipe_opg_hash = 0
+pipe_opg_ref = 0
+pipe_opg_alloc = 0
+pipe_opg_rel = 0
+
+pipe_tamper_rc = 0
+pipe_tamper_rej = 0
+pipe_tamper_untouched = 0
+pipe_up_ok = 0
+pipe_gen_up = 0
+pipe_hash_v2 = 0
+pipe_v2_render_ok = 0
+pipe_rb_ok = 0
+pipe_gen_rb = 0
+pipe_reup_ok = 0
+pipe_gen_reup = 0
+pipe_state_ok = 0
+pipe_state_hash0 = 0
+pipe_clean = 0
+pipe_ready = 0
+
+# ---------------- Space-managed app state page ----------------
+fn pipe_b rd_off -> peek(pipe_state_pa + rd_off - abi_data())
+fn pipe_pb off v {
+    poke(pipe_state_pa + off - abi_data(), v % 256)
+    -> 0
+}
+
+fn pipe_state_page_alloc {
+    sp_ensure_init()
+    sid = pipe_state_sid()
+    d = sp_desc(sid)
+    when fb_r32(d + 44) > 0 {
+        sp_set_used(sid, 0)
+        sp_reclaim_gen(sid, 0)
+    }
+    pipe_state_pages_before = opg_sb_used()
+    sp_create(sid, 4096, 0, 3)
+    sp_set_used(sid, 4096)
+    g = sp_grow(sid, 1)
+    pipe_state_ok_alloc = 0
+    pipe_state_pa = 0
+    when g != 0 && fb_r32(d + 44) >= 1 {
+        pipe_state_pa = sp_page_at(sid, 0)
+        when pipe_state_pa != 0 && pipe_state_pa % 4096 == 0 { pipe_state_ok_alloc = 1 }
+    }
+    when pipe_state_ok_alloc == 1 {
+        i = 0
+        loop {
+            when i >= 1024 { break }
+            pipe_pb(i, 0)
+            i = i + 1
+        }
+    }
+    pipe_text_len = 0
+    -> pipe_state_ok_alloc
+}
+
+fn pipe_state_release {
+    sid = pipe_state_sid()
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    ok = 0
+    when fb_r32(sp_desc(sid) + 44) == 0 && opg_sb_used() == pipe_state_pages_before { ok = 1 }
+    pipe_state_pa = 0
+    pipe_state_ok_alloc = 0
+    -> ok
+}
+
+fn pipe_text_hash {
+    h = 2166136261 % 2147483647
+    i = 0
+    loop {
+        when i >= pipe_text_len { break }
+        h = (h * 33 + pipe_b(i) + 1) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+
+fn pipe_snapshot {
+    i = 0
+    loop {
+        when i >= pipe_text_len { break }
+        poke(pipe_snap + i, pipe_b(i))
+        i = i + 1
+    }
+    -> pipe_text_len
+}
+
+fn pipe_snapshot_matches n0 h0 {
+    ? n0 <= 0 || pipe_text_len != n0 -> 0
+    i = 0
+    loop {
+        when i >= n0 { break }
+        ? pipe_b(i) != peek(pipe_snap + i) -> 0
+        i = i + 1
+    }
+    ? pipe_text_hash() != h0 -> 0
+    -> 1
+}
+
+# ---------------- VFS helpers ----------------
+fn pipe_path_put s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(pipe_path + i, s[i])
+        i = i + 1
+    }
+    poke(pipe_path + n, 0)
+    -> pipe_path
+}
+
+fn pipe_vfs_mount_active s {
+    fd = vfs_open(pipe_path_put(s), 577)
+    ? fd < 0 -> 0
+    n = store_hu_active_len()
+    w = vfs_write(fd, store_hu_active_ptr(), n)
+    vfs_close(fd)
+    ? w != n -> 0
+    rd = hu_vfs_read(s, hu_tmp, 1024)
+    ? rd != n -> 0
+    -> cs_ct_eq(hu_tmp, store_hu_active_ptr(), n)
+}
+
+fn pipe_vfs_rm s {
+    vfs_rm(pipe_path_put(s))
+    -> 1
+}
+
+# ---------------- package payloads (app logic) ----------------
+fn pipe_payload v {
+    when v == 1 { cf_from_str(hu_tmp, "NOTE-APP;ver=1;theme=plain;title=Notes", 38) }
+    otherwise { cf_from_str(hu_tmp, "NOTE-APP;ver=2;theme=accent;title=Notes-Plus", 44) }
+    -> 1
+}
+
+fn pipe_payload_len v {
+    ? v == 1 -> 38
+    -> 44
+}
+
+fn pipe_buf_hash p n {
+    h = 2166136261 % 2147483647
+    i = 0
+    loop {
+        when i >= n { break }
+        h = (h * 33 + peek(p + i) + 1) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+
+# Reload the app logic/handler from the verified active generation.
+fn pipe_reload_logic {
+    n = hu_active_payload_len()
+    ? n <= 0 || n > 120 -> 0
+    cs_cpy(pipe_logic, hu_active_payload_ptr(), n)
+    pipe_logic_len = n
+    pipe_logic_hash = pipe_buf_hash(pipe_logic, n)
+    pipe_loaded_ver = hu_active_ver_get()
+    pipe_reloads = pipe_reloads + 1
+    -> 1
+}
+
+# ---------------- 1. install v1 + launch ----------------
+fn pipe_install_launch {
+    hu_reset()
+    vfs_mkdir(pipe_path_put("/apps"))
+    pipe_payload(1)
+    n1 = hu_build_pkg(hu_img, pipe_pkg_id(), 1, hu_tmp, pipe_payload_len(1), 0)
+    vr = hu_validate(hu_img, n1, 0)
+    iv = hu_install(hu_img, n1, 0)
+    pipe_gen1 = hu_gen_get()
+    pipe_v1_ok = 0
+    when vr == 1 && iv == 1 && hu_active_ver_get() == 1 && hu_vfs_active_matches() == 1 { pipe_v1_ok = 1 }
+    pipe_vfs_mount = pipe_vfs_mount_active("/apps/note_v1.vpkg")
+    pipe_reload_logic()
+    pipe_logic_v1_hash = pipe_logic_hash
+
+    app_runtime_init()
+    unicode_init()
+    font_init()
+    ime_register()
+    surf_reset_pools()
+    comp_inited = 0
+    comp_init()
+    app_pkg_register(pipe_pkg_id(), 4, 193, 39, "note_app", "/apps/note_v1.vpkg")
+    app_pkg_set_budget(pipe_pkg_id(), 3, 256, 16000)
+    pipe_aid = app_launch_uid(pipe_pkg_id(), 0, 8, 8, 200, 80)
+    pipe_state_alloc = pipe_state_page_alloc()
+    when pipe_aid > 0 { app_swap_dynamic_surf(pipe_aid, 200, 80) }
+    pipe_launch_ok = 0
+    when pipe_aid > 0 {
+        pipe_sid = app_surf_of(pipe_aid)
+        pipe_wid = app_win_of(pipe_aid)
+        when pipe_sid >= 0 && pipe_wid >= 0 && surf_backing_mode(pipe_sid) == 1 { pipe_launch_ok = 1 }
+    }
+    app_focus(pipe_aid)
+    k = 0
+    loop {
+        when k >= 16 { break }
+        when app_poll_event(pipe_aid, pipe_ev, 96) < 0 { break }
+        k = k + 1
+    }
+    # Passive Fate discovery enrollment + global display resource / quality management.
+    fr_report_usage(11, 200 * 80 * 4, 50, 0)
+    fr_discover_and_enroll()
+    disp_gov_set(1, 0)
+    disp_gov_set(4, 0 - 1)
+    disp_gov_tick(8000)
+    pipe_enrolled = 0
+    when fr_find(11) >= 0 && fr_find(9) >= 0 { pipe_enrolled = 1 }
+    -> pipe_v1_ok
+}
+
+# ---------------- 2. IME -> app text buffer -> render ----------------
+fn pipe_ev_cp {
+    ? peek(pipe_ev) != 69 || peek(pipe_ev + 1) != 51 || peek(pipe_ev + 2) != 58 -> 0 - 1
+    v = 0
+    i = 3
+    loop {
+        c = peek(pipe_ev + i)
+        when c == 58 || c == 0 || i > 16 { break }
+        ? c < 48 || c > 57 -> 0 - 1
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    -> v
+}
+
+fn pipe_text_append_cp cp {
+    n = utf8_encode(cp, pipe_lbl)
+    ? pipe_text_len + n > 240 -> 0
+    i = 0
+    loop {
+        when i >= n { break }
+        pipe_pb(pipe_text_len, peek(pipe_lbl + i))
+        pipe_text_len = pipe_text_len + 1
+        i = i + 1
+    }
+    pipe_pb(pipe_text_len, 0)
+    -> n
+}
+
+fn pipe_drain_commits {
+    got = 0
+    k = 0
+    loop {
+        when k >= 16 { break }
+        when app_poll_event(pipe_aid, pipe_ev, 96) < 0 { break }
+        cp = pipe_ev_cp()
+        when cp > 0 {
+            pipe_ime_events = pipe_ime_events + 1
+            when pipe_text_append_cp(cp) > 0 { got = got + 1 }
+        }
+        k = k + 1
+    }
+    when got > 0 { pipe_ime_commits = pipe_ime_commits + 1 }
+    -> got
+}
+
+fn pipe_ime_type {
+    ime_set_mode(1)
+    pipe_ime_commits = 0
+    pipe_ime_events = 0
+    # "nihao" + space -> commit candidate 0 (ni hao)
+    ime_feed_key(110)
+    ime_feed_key(105)
+    ime_feed_key(104)
+    ime_feed_key(97)
+    ime_feed_key(111)
+    c1 = ime_cand_count()
+    ime_feed_key(32)
+    g1 = pipe_drain_commits()
+    # "shi" + '2' -> commit candidate 1
+    ime_feed_key(115)
+    ime_feed_key(104)
+    ime_feed_key(105)
+    c2 = ime_cand_count()
+    ime_feed_key(50)
+    g2 = pipe_drain_commits()
+    ime_clear()
+    -> c1 * 1000 + c2 * 100 + g1 * 10 + g2
+}
+
+fn pipe_lbl_put s {
+    n = len(s)
+    i = 0
+    loop {
+        when i >= n { break }
+        poke(pipe_lbl + i, s[i])
+        i = i + 1
+    }
+    poke(pipe_lbl + n, 0)
+    -> n
+}
+
+# Draw the running app frame: chrome + version logic + live IME text, with effects
+# gated by the Fate display quality level.
+fn pipe_render {
+    sid = pipe_sid
+    ? surf_valid(sid) == 0 -> 0
+    w = surf_w(sid)
+    h = surf_h(sid)
+    fx = dg_fx_level
+    surf_clear(sid, px_rgb(18, 22, 32))
+    when fx >= 2 { gfx_fill_grad_v(sid, 0, 0, w, h, px_rgb(40, 60, 100), px_rgb(16, 20, 30)) }
+    when dg_fx_allows(4) == 1 { gfx_fill_rect_alpha(sid, 6, 6, w - 8, h - 8, px_argb(90, 0, 0, 0)) }
+    body = px_rgb(30, 36, 52)
+    when pipe_loaded_ver == 2 { body = px_rgb(36, 52, 44) }
+    when dg_fx_allows(8) == 1 { gfx_fill_rounded_rect(sid, 4, 4, w - 8, h - 8, 6, body) }
+    otherwise { gfx_fill_rect(sid, 4, 4, w - 8, h - 8, body) }
+    gfx_draw_border(sid, 4, 4, w - 8, h - 8, px_rgb(110, 175, 255))
+    when pipe_loaded_ver == 2 { pipe_lbl_put("Notes-Plus v2") }
+    otherwise { pipe_lbl_put("Notes v1") }
+    font_draw_utf8(sid, 10, 8, pipe_lbl, px_rgb(255, 220, 110))
+    # live committed IME text from the Space state page
+    i = 0
+    loop {
+        when i >= pipe_text_len { break }
+        poke(pipe_lbl + i, pipe_b(i))
+        i = i + 1
+    }
+    poke(pipe_lbl + i, 0)
+    font_draw_utf8(sid, 10, 30, pipe_lbl, px_rgb(240, 244, 250))
+    # quality tier indicator bars
+    q = 0
+    loop {
+        when q > fx { break }
+        gfx_fill_rect(sid, 10 + q * 8, h - 14, 5, 6, px_rgb(120, 230, 160))
+        q = q + 1
+    }
+    surf_mark_dirty(sid, 0, 0, w, h)
+    -> 1
+}
+
+fn pipe_frame_hash -> ime_bench_rect_hash(pipe_sid, 0, 0, surf_w(pipe_sid), surf_h(pipe_sid))
+
+fn pipe_render_quality {
+    disp_gov_set(1, 0)
+    disp_gov_set(4, 0 - 1)
+    disp_gov_set(2, 3)
+    disp_gov_tick(4000)
+    pipe_mode_auto = dg_mode
+    pipe_q_auto = dg_preset
+    pipe_fx_auto = dg_fx_level
+    pipe_render()
+    pipe_hash_auto = pipe_frame_hash()
+    disp_gov_set(1, 1)
+    disp_gov_set(4, 1)
+    pipe_mode_manual = dg_mode
+    pipe_q_manual = dg_preset
+    pipe_fx_manual = dg_fx_level
+    pipe_render()
+    pipe_hash_manual = pipe_frame_hash()
+    comp_present()
+    pipe_present_hash = dhal_last_hash
+    pipe_render_ok = 0
+    when pipe_hash_auto != 0 && pipe_hash_manual != 0 && pipe_hash_auto != pipe_hash_manual && pipe_present_hash != 0 && pipe_mode_auto == 0 && pipe_mode_manual == 1 && pipe_fx_auto != pipe_fx_manual { pipe_render_ok = 1 }
+    -> pipe_render_ok
+}
+
+# ---------------- 3. app -> Fate operator graph ----------------
+fn pipe_opgraph_job {
+    pipe_opg_alloc = opg_scratch_alloc()
+    opg_build_reference()
+    opg_fill_inputs()
+    opg_exec_cpu(opg_n())
+    pipe_opg_ref = opg_result_hash()
+    opg_base_hash = pipe_opg_ref
+    opg_fuse_pass()
+    b = opg_offload_backend
+    pipe_opg_backend = b
+    ok = 0
+    pipe_opg_hash = 0
+    when b == 4 {
+        ok = opg_run_cuda_fused_graph()
+        pipe_opg_hash = opg_fg_hash
+    }
+    when b == 6 {
+        opg_cuda_dispatch()
+        pipe_opg_hash = opg_cuda_hash
+        when opg_cuda_live == 1 { ok = 1 }
+    }
+    when b == 5 {
+        r = opg_vein_subgraph()
+        ok = r / 10
+        pipe_opg_hash = opg_result_hash()
+    }
+    when b == 2 {
+        ok = opg_smp_dispatch(16)
+        pipe_opg_hash = opg_smp_hash
+    }
+    when b == 1 {
+        opg_exec_cpu(opg_tile)
+        ok = 1
+        pipe_opg_hash = opg_result_hash()
+    }
+    pipe_opg_rel = opg_scratch_release()
+    pipe_opg_ok = 0
+    when pipe_opg_alloc == 1 && pipe_opg_rel == 1 && ok == 1 && pipe_opg_ref == 1978093118 && pipe_opg_hash == pipe_opg_ref { pipe_opg_ok = 1 }
+    -> pipe_opg_ok
+}
+
+# ---------------- 4. live hot-update ----------------
+fn pipe_hot_update {
+    n0 = pipe_snapshot()
+    h0 = pipe_text_hash()
+    pipe_state_hash0 = h0
+    rej0 = hu_rej_get()
+    # tampered v2 rejected, running v1 + text untouched
+    pipe_payload(2)
+    nt = hu_build_pkg(hu_img, pipe_pkg_id(), 2, hu_tmp, pipe_payload_len(2), 0)
+    poke(hu_img + 84, cs_xor8(peek(hu_img + 84), 1))
+    pipe_tamper_rc = hu_install(hu_img, nt, 0)
+    pipe_tamper_rej = hu_rej_get() - rej0
+    pipe_tamper_untouched = 0
+    when pipe_tamper_rc < 0 && hu_active_ver_get() == 1 && hu_gen_get() == pipe_gen1 && pipe_loaded_ver == 1 && pipe_snapshot_matches(n0, h0) == 1 { pipe_tamper_untouched = 1 }
+    # signed v2 -> atomic publish
+    pipe_payload(2)
+    n2 = hu_build_pkg(hu_img, pipe_pkg_id(), 2, hu_tmp, pipe_payload_len(2), 0)
+    up = hu_install(hu_img, n2, 0)
+    pipe_gen_up = hu_gen_get()
+    pipe_reload_logic()
+    pipe_logic_v2_hash = pipe_buf_hash(pipe_logic, pipe_logic_len)
+    pipe_vfs_mount_active("/apps/note_v2.vpkg")
+    pipe_up_ok = 0
+    when up == 2 && hu_active_ver_get() == 2 && pipe_loaded_ver == 2 && pipe_gen_up > pipe_gen1 && pipe_logic_v2_hash != pipe_logic_v1_hash && hu_vfs_active_matches() == 1 { pipe_up_ok = 1 }
+    s_up = pipe_snapshot_matches(n0, h0)
+    pipe_render()
+    pipe_hash_v2 = pipe_frame_hash()
+    pipe_v2_render_ok = 0
+    when pipe_hash_v2 != 0 && pipe_hash_v2 != pipe_hash_manual { pipe_v2_render_ok = 1 }
+    # rollback v2 -> v1
+    rb = hu_rollback()
+    pipe_gen_rb = hu_gen_get()
+    pipe_reload_logic()
+    s_rb = pipe_snapshot_matches(n0, h0)
+    pipe_rb_ok = 0
+    when rb == 1 && hu_active_ver_get() == 1 && pipe_loaded_ver == 1 && pipe_logic_hash == pipe_logic_v1_hash && pipe_gen_rb > pipe_gen_up && s_rb == 1 { pipe_rb_ok = 1 }
+    pipe_render()
+    # re-upgrade v1 -> v2 through the Track 2 local channel
+    pipe_payload(2)
+    n2 = hu_build_pkg(hu_img, pipe_pkg_id(), 2, hu_tmp, pipe_payload_len(2), 0)
+    ru = hu_local_track2_install(hu_img, n2)
+    pipe_gen_reup = hu_gen_get()
+    pipe_reload_logic()
+    s_ru = pipe_snapshot_matches(n0, h0)
+    pipe_reup_ok = 0
+    when ru == 2 && hu_active_ver_get() == 2 && pipe_loaded_ver == 2 && pipe_logic_hash == pipe_logic_v2_hash && pipe_gen_reup > pipe_gen_rb && s_ru == 1 { pipe_reup_ok = 1 }
+    pipe_render()
+    pipe_state_ok = 0
+    when s_up == 1 && s_rb == 1 && s_ru == 1 && pipe_tamper_untouched == 1 && n0 > 0 { pipe_state_ok = 1 }
+    -> pipe_state_ok
+}
+
+# ---------------- 5. cleanup ----------------
+fn pipe_cleanup {
+    when pipe_aid > 0 { app_kill(pipe_aid) }
+    rel = pipe_state_release()
+    pipe_vfs_rm("/apps/note_v1.vpkg")
+    pipe_vfs_rm("/apps/note_v2.vpkg")
+    pipe_vfs_rm("/pkg_active.vpkg")
+    pipe_vfs_rm("/pkg_stage.vpkg")
+    pipe_vfs_rm("/apps")
+    ime_set_mode(0)
+    ime_clear()
+    disp_gov_set(1, 0)
+    disp_gov_set(4, 0 - 1)
+    disp_gov_set(2, 2)
+    pipe_clean = 0
+    when rel == 1 && app_count_active() == 0 && comp_win_count() == 0 && surf_count_active() == 0 { pipe_clean = 1 }
+    pipe_aid = 0
+    -> pipe_clean
+}
+
+fn pipe_publish inv {
+    pipe_ready = 0
+    when inv == 0 && pipe_clean == 1 { pipe_ready = 1 }
+    fd_w32(0x2F03300 + 72, pipe_ready)
+    fd_w32(0x2F03300 + 76, hu_active_ver_get())
+    fd_w32(0x2F03300 + 80, hu_gen_get())
+    fd_w32(0x2F03300 + 84, pipe_ime_commits)
+    fd_w32(0x2F03300 + 88, pipe_render_ok)
+    fd_w32(0x2F03300 + 92, pipe_opg_ok)
+    fd_w32(0x2F03300 + 96, pipe_state_ok)
+    fd_w32(0x2F03300 + 100, pipe_tamper_rej)
+    fd_w32(0x2F03300 + 104, inv)
+    -> pipe_ready
+}
