@@ -2357,6 +2357,199 @@ fn bench_30_app_pipeline fail {
     -> bench_pf(ok30, 30, fail)
 }
 
+buf sh_src 256
+buf sh_img 512
+buf sh_path_src 32
+buf sh_path_out 32
+buf sh_path_cc 32
+buf sh_path_tmp 16
+
+fn sh_set_paths {
+    sh_path_tmp[0] = 47
+    sh_path_tmp[1] = 116
+    sh_path_tmp[2] = 109
+    sh_path_tmp[3] = 112
+    sh_path_tmp[4] = 0
+    sh_path_src[0] = 47
+    sh_path_src[1] = 116
+    sh_path_src[2] = 109
+    sh_path_src[3] = 112
+    sh_path_src[4] = 47
+    sh_path_src[5] = 115
+    sh_path_src[6] = 104
+    sh_path_src[7] = 95
+    sh_path_src[8] = 115
+    sh_path_src[9] = 114
+    sh_path_src[10] = 99
+    sh_path_src[11] = 46
+    sh_path_src[12] = 119
+    sh_path_src[13] = 97
+    sh_path_src[14] = 118
+    sh_path_src[15] = 101
+    sh_path_src[16] = 0
+    sh_path_out[0] = 47
+    sh_path_out[1] = 116
+    sh_path_out[2] = 109
+    sh_path_out[3] = 112
+    sh_path_out[4] = 47
+    sh_path_out[5] = 115
+    sh_path_out[6] = 104
+    sh_path_out[7] = 95
+    sh_path_out[8] = 111
+    sh_path_out[9] = 117
+    sh_path_out[10] = 116
+    sh_path_out[11] = 46
+    sh_path_out[12] = 119
+    sh_path_out[13] = 97
+    sh_path_out[14] = 118
+    sh_path_out[15] = 101
+    sh_path_out[16] = 0
+    sh_path_cc[0] = 47
+    sh_path_cc[1] = 119
+    sh_path_cc[2] = 97
+    sh_path_cc[3] = 118
+    sh_path_cc[4] = 101
+    sh_path_cc[5] = 99
+    sh_path_cc[6] = 46
+    sh_path_cc[7] = 119
+    sh_path_cc[8] = 97
+    sh_path_cc[9] = 118
+    sh_path_cc[10] = 101
+    sh_path_cc[11] = 0
+    -> 0
+}
+
+fn sh_fill_src {
+    sh_src[0] = 99
+    sh_src[1] = 111
+    sh_src[2] = 110
+    sh_src[3] = 115
+    sh_src[4] = 116
+    sh_src[5] = 32
+    sh_src[6] = 65
+    sh_src[7] = 32
+    sh_src[8] = 61
+    sh_src[9] = 32
+    sh_src[10] = 49
+    sh_src[11] = 50
+    sh_src[12] = 10
+    sh_src[13] = 99
+    sh_src[14] = 111
+    sh_src[15] = 110
+    sh_src[16] = 115
+    sh_src[17] = 116
+    sh_src[18] = 32
+    sh_src[19] = 66
+    sh_src[20] = 32
+    sh_src[21] = 61
+    sh_src[22] = 32
+    sh_src[23] = 49
+    sh_src[24] = 48
+    sh_src[25] = 10
+    sh_src[26] = 111
+    sh_src[27] = 117
+    sh_src[28] = 116
+    sh_src[29] = 32
+    sh_src[30] = 65
+    sh_src[31] = 32
+    sh_src[32] = 38
+    sh_src[33] = 32
+    sh_src[34] = 66
+    sh_src[35] = 10
+    sh_src[36] = 111
+    sh_src[37] = 117
+    sh_src[38] = 116
+    sh_src[39] = 32
+    sh_src[40] = 65
+    sh_src[41] = 32
+    sh_src[42] = 124
+    sh_src[43] = 32
+    sh_src[44] = 66
+    sh_src[45] = 10
+    sh_src[46] = 111
+    sh_src[47] = 117
+    sh_src[48] = 116
+    sh_src[49] = 32
+    sh_src[50] = 65
+    sh_src[51] = 32
+    sh_src[52] = 94
+    sh_src[53] = 32
+    sh_src[54] = 66
+    sh_src[55] = 10
+    sh_src[56] = 111
+    sh_src[57] = 117
+    sh_src[58] = 116
+    sh_src[59] = 32
+    sh_src[60] = 49
+    sh_src[61] = 32
+    sh_src[62] = 60
+    sh_src[63] = 60
+    sh_src[64] = 32
+    sh_src[65] = 51
+    sh_src[66] = 10
+    sh_src[67] = 111
+    sh_src[68] = 117
+    sh_src[69] = 116
+    sh_src[70] = 32
+    sh_src[71] = 51
+    sh_src[72] = 50
+    sh_src[73] = 32
+    sh_src[74] = 62
+    sh_src[75] = 62
+    sh_src[76] = 32
+    sh_src[77] = 50
+    sh_src[78] = 10
+    -> 79
+}
+
+fn alg_bench_wavec_selfhost fail {
+    sh_set_paths()
+    made = vfs_mkdir(sh_path_tmp)
+    nsrc = sh_fill_src()
+    wr = vfs_put(sh_path_src, sh_src, nsrc)
+    pid = syscall.exec4(sh_path_cc, sh_path_src, sh_path_out, "")
+    crc = syscall.wait(pid)
+    nimg = vfs_get(sh_path_out, sh_img, 511)
+    magic = 0
+    when nimg >= 16 {
+        when sh_img[0] == 87 {
+            when sh_img[1] == 65 {
+                when sh_img[2] == 86 {
+                    when sh_img[3] == 69 {
+                        when sh_img[4] == 4 { magic = 1 }
+                    }
+                }
+            }
+        }
+    }
+    rpid = syscall.exec2("wave", sh_path_out)
+    rrc = syscall.wait(rpid)
+    vfs_rm(sh_path_src)
+    vfs_rm(sh_path_out)
+    vfs_rm(sh_path_tmp)
+    inv = 0
+    when wr != 0 { inv = 1 }
+    when crc != 0 { inv = 1 }
+    when nimg <= 16 { inv = 1 }
+    when magic != 1 { inv = 1 }
+    when rrc != 0 { inv = 1 }
+    ro = 1
+    us = bench_used()
+    cl = app_bg_clean()
+    bench_lv("  [31] fate_wavec_selfhost src=", nsrc)
+    bench_lv(" wr=", wr)
+    bench_lv(" cc=", crc)
+    bench_lv(" out=", nimg)
+    bench_lv(" magic=", magic)
+    bench_lv(" run=", rrc)
+    bench_lv(" mkdir=", made)
+    bench_lv(" inv=", inv)
+    bench_ruc(ro, us, cl)
+    ok = 1
+    when inv != 0 || ro != 1 || us != 0 || cl != 1 { ok = 0 }
+    -> bench_pf(ok, 31, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -3464,6 +3657,7 @@ fn alg_bench {
     fail = bench_28_opgraph_dispatch(fail)
     fail = bench_29_opgraph_offload(fail)
     fail = bench_30_app_pipeline(fail)
+    fail = alg_bench_wavec_selfhost(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"
