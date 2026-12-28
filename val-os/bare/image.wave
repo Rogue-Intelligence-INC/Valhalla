@@ -15,8 +15,8 @@ use wave_native
 use runtime_abi
 
 # Both physical PT pages, stack and linear memory must fit the existing stride.
-when abi_prefix() != sp_chunk_size() || abi_data() + abi_linear() > abi_origin() + 2 * abi_region() { fail("invalid Wave address layout") }
-when abi_linear() + sp_chunk_size() > abi_stack_offset() || abi_stack_end() > abi_region() || abi_region() * 2 != PROCESS_REGION_STRIDE { fail("invalid Wave slot layout") }
+when abi_prefix() != sp_chunk_size() || abi_data() % abi_region() != 0 || abi_code_pdes() < 2 || abi_data() + abi_linear() > abi_stack_region() { fail("invalid Wave address layout") }
+when abi_linear() + 66 * sp_chunk_size() > abi_stack_offset() || abi_stack_end() > abi_region() || abi_region() * 2 != PROCESS_REGION_STRIDE { fail("invalid Wave slot layout") }
 image(0x7c00, 16)
 write_boot()
 when here() != 512 { fail("invalid BIOS boot sector") }

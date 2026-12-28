@@ -1246,7 +1246,7 @@ fn pr_exec state pathp argvp bg {
         i = i + 1
     }
     core = pr_f32(state, slot, 48)
-    stack_at = 0x8e0000
+    stack_at = abi_stack_mid()
     when core > 0 {
         when bare.call(pr_read(state, 74), core) != 0 {
             stack_at = bare.call(pr_read(state, 75), core)
@@ -1262,7 +1262,7 @@ fn pr_exec state pathp argvp bg {
                     stack_at = bare.call(pr_read(state, 75), core)
                 }
             }
-            when stack_at == 0x8e0000 {
+            when stack_at == abi_stack_mid() {
                 pr_f32_put(state, slot, 48, 0)
                 core = 0
             }
@@ -1290,7 +1290,7 @@ fn pr_exec state pathp argvp bg {
         pr_copy(pr_read(state, 6) + slot * pr_fdmax(state) * 228, pr_read(state, 10), pr_fdmax(state) * 228)
         pr_copy_str(pr_read(state, 7) + slot * pr_pathmax(state), pr_read(state, 13), pr_pathmax(state))
         poke64(pr_read(state, 2) + slot * 8 - abi_data(), abi_code() + entry)
-        poke64(pr_read(state, 3) + slot * 8 - abi_data(), 0x8e0000)
+        poke64(pr_read(state, 3) + slot * 8 - abi_data(), abi_stack_mid())
         poke64(pr_read(state, 4) + slot * 8 - abi_data(), 514)
         poke32(pr_read(state, 5) + slot * 4 - abi_data(), 1)
         bare.call(pr_read(state, 58), core, 1)
@@ -1327,7 +1327,7 @@ fn pr_exec state pathp argvp bg {
     pr_s32_put(state, 22, 0)
     pr_s64_put(state, 27, 0)
     pr_suspend(state)
-    bare.call(pr_read(state, 51), abi_code() + entry, 0x8e0000)
+    bare.call(pr_read(state, 51), abi_code() + entry, abi_stack_mid())
     pr_resume(state)
     -> 0 - 1
 }

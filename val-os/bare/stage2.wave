@@ -45,7 +45,7 @@ fn write_stage2 {
     fetch(32, rax, absolute, 0x8018, 0)
     save_to(32, rax, absolute, 0, "tmp_lba")
     fetch(32, rcx, absolute, 0x801C, 0)
-    store_value(32, absolute, 0, "park_dst", 0x2000000)
+    store_value(32, absolute, 0, "park_dst", abi_park_base())
 
     compare(32, rcx, (abi_code_room() + 511) / 512)
     branch(on_below_equal, "payload_fits")
@@ -484,7 +484,7 @@ fn write_stage2 {
     load_segment(seg_ds, rax)
     load_segment(seg_es, rax)
     load_segment(seg_ss, rax)
-    literal(64, rsp, 0x900000)
+    literal(64, rsp, abi_stack_region() + 0x100000)
     locate(rsi, pc, 0, "msg64")
     invoke("print64")
     # boot_payload validates the parked image before its only copy.

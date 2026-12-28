@@ -204,7 +204,7 @@ fn gn_dispatch ctx {
     aoff = gn_slot(0x20)
     boff = gn_slot(0x28)
     coff = gn_slot(0x30)
-    c = 0xb00000
+    c = 0x1700000
     started = bare.tsc()
     gn_put(0x60, 0)
     gn_put(0xe0, 0)
@@ -217,8 +217,8 @@ fn gn_dispatch ctx {
         gn_vec(c, 0)
         -> 0
     }
-    a = 0xa00000
-    b = 0xa80000
+    a = 0x1600000
+    b = 0x1680000
     work_op = op
     rules = gn_slot(0x40)
     when op == 1 { work_op = gn_cpu(ctx, op, n, rules, aoff, a, b, 0) }

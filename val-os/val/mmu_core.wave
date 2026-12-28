@@ -72,7 +72,7 @@ fn vm_stack_table pt stack {
     i = 0
     loop {
         ? i == 512 -> 0
-        value = 0x800000 + i * 4096 + 3
+        value = abi_stack_region() + i * 4096 + 3
         when i >= 208 && i < 208 + abi_stack_pages() { value = stack + (i - 208) * 4096 + 7 }
         vm_write(pt + i * 8, value)
         i = i + 1
@@ -84,12 +84,12 @@ fn vm_split_stack state {
     pt = vm_alloc(state)
     ? pt == 0 -> 0
     vm_write(state + 8, pt)
-    vm_stack_table(pt, 0x8d0000)
-    vm_write(0x92000 + 32, pt + 7)
+    vm_stack_table(pt, abi_stack_base())
+    vm_write(0x92000 + abi_stack_pde() * 8, pt + 7)
     -> 0
 }
 
-fn vm_stage -> 0 - 5224448
+fn vm_stage -> abi_bridge_mb()
 fn vm_user_pending dt ctrl flags {
     st = vm_stage()
     ? peek32(st) != 1448232201 -> 0
@@ -134,18 +134,35 @@ fn vm_user_pending dt ctrl flags {
     }
     -> n
 }
-fn vm_realize state code bytes bridge {    chunk = sp_chunk_size()
+fn vm_code_pt state idx {
+    ? idx == 0 -> vm_read(state + 24)
+    -> vm_read(state + 40 + (idx - 1) * 8)
+}
+
+fn vm_realize state code bytes bridge {
+    chunk = sp_chunk_size()
     region = abi_region()
     os = code == abi_origin()
     ? bytes <= 0 || bytes > abi_code_room() -> 0 - 1
     pt = code
     data = code + region
     dt = data + abi_linear()
+    ut = dt + 65 * chunk
     flags = 5
+    n_code = abi_code_pdes()
     when os {
-        ? vm_can_alloc(state, 2) == 0 -> 0 - 1
+        ? vm_can_alloc(state, n_code + 1) == 0 -> 0 - 1
         pt = vm_alloc(state)
         dt = vm_alloc(state)
+        vm_write(state + 24, pt)
+        vm_write(state + 32, dt)
+        vm_write(state + 112, n_code)
+        k = 1
+        loop {
+            when k >= n_code { break }
+            vm_write(state + 40 + (k - 1) * 8, vm_alloc(state))
+            k = k + 1
+        }
         data = abi_data()
         flags = 1
     } otherwise {
@@ -154,11 +171,12 @@ fn vm_realize state code bytes bridge {    chunk = sp_chunk_size()
         ? bridge == 0 || bridge % chunk != 0 -> 0 - 1
         ? abi_user_bridge() < abi_origin() + region || abi_user_bridge() >= abi_data() -> 0 - 1
         vm_zero(dt, chunk)
-        vm_write(dt + (abi_user_bridge() % region / chunk) * 8, bridge + flags)
+        vm_zero(ut, chunk)
+        vm_write(ut + (abi_user_bridge() % region / chunk) * 8, bridge + flags)
         ctrl = data + abi_linear() + chunk + (peek32(vm_stage() + 36) % 64) * chunk
         vm_zero(ctrl, chunk)
-        vm_write(dt + (abi_user_ctrl() % region / chunk) * 8, ctrl + flags + 2)
-        vm_user_pending(dt, ctrl, flags)
+        vm_write(ut + (abi_user_ctrl() % region / chunk) * 8, ctrl + flags + 2)
+        vm_user_pending(ut, ctrl, flags)
         vm_zero(data + abi_stack_offset(), abi_stack_pages() * chunk)
     }
     vm_write(pt, bytes * 2)
@@ -167,7 +185,7 @@ fn vm_realize state code bytes bridge {    chunk = sp_chunk_size()
     loop {
         when p >= end { break }
         page = pt
-        when p >= region { page = dt }
+        when os { page = vm_code_pt(state, p / region) }
         vm_write(page + (p % region) / chunk * 8, code + p + flags)
         p = p + chunk
     }
@@ -183,9 +201,14 @@ fn vm_realize state code bytes bridge {    chunk = sp_chunk_size()
         vm_write(dt + (first + p / chunk) * 8, data + p + flags + 2)
         p = p + chunk
     }
+    # Preserve supervisor-only identity RW mapping for upper half of data PDE (e.g. 0xF00000 disk bounce)
+    p = abi_linear()
+    loop {
+        when p >= region { break }
+        vm_write(dt + (first + p / chunk) * 8, abi_data() + p + 3)
+        p = p + chunk
+    }
     when os {
-        vm_write(state + 24, pt)
-        vm_write(state + 32, dt)
         vm_view(state, code, data, 0)
     }
     -> 0
@@ -195,22 +218,35 @@ fn vm_view state code data user {
     rec = vm_current_record(state)
     pd = 0x92000
     when rec != 0 { pd = vm_read(rec + 32) }
-    code_pt = vm_read(state + 24) + 3
-    data_pt = vm_read(state + 32) + 3
+    n_code = abi_code_pdes()
+    dpde = abi_data_pde()
     when user {
         when rec == 0 {
             vm_split_stack(state)
             when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), data + abi_stack_offset()) }
         }
-        code_pt = code + 7
-        data_pt = data + abi_linear() + 7
+        vm_write(pd + 16, code + 7)
+        k = 1
+        loop {
+            when k >= n_code - 1 { break }
+            vm_write(pd + (2 + k) * 8, 0)
+            k = k + 1
+        }
+        ut = data + abi_linear() + 65 * sp_chunk_size()
+        vm_write(pd + (dpde - 1) * 8, ut + 7)
+        vm_write(pd + dpde * 8, data + abi_linear() + 7)
     } otherwise {
         when rec == 0 {
-            when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), 0x8d0000) }
+            when vm_read(state + 8) != 0 { vm_stack_table(vm_read(state + 8), abi_stack_base()) }
         }
+        k = 0
+        loop {
+            when k >= n_code { break }
+            vm_write(pd + (2 + k) * 8, vm_code_pt(state, k) + 3)
+            k = k + 1
+        }
+        vm_write(pd + dpde * 8, vm_read(state + 32) + 3)
     }
-    vm_write(pd + 16, code_pt)
-    vm_write(pd + 24, data_pt)
     bare.load_cr3(bare.cr3())
 }
 
@@ -261,9 +297,15 @@ fn vm_prepare state cpu {
     when flags / 4 % 2 == 0 { flags = flags + 4 }
     vm_write(root, pdpt + flags)
     vm_stack_table(pt, stack)
-    vm_write(pd_base + 16, vm_read(state + 24) + 3)
-    vm_write(pd_base + 24, vm_read(state + 32) + 3)
-    vm_write(pd_base + 32, pt + 7)
+    k = 0
+    n_code = abi_code_pdes()
+    loop {
+        when k >= n_code { break }
+        vm_write(pd_base + (2 + k) * 8, vm_code_pt(state, k) + 3)
+        k = k + 1
+    }
+    vm_write(pd_base + abi_data_pde() * 8, vm_read(state + 32) + 3)
+    vm_write(pd_base + abi_stack_pde() * 8, pt + 7)
     vm_write(rec, vm_read(state + 16))
     vm_write(rec + 8, cpu)
     vm_write(rec + 16, root)
@@ -335,7 +377,7 @@ fn mmu_core op state a b bridge unused_d unused_e {
     when op == 4 {
         rec = vm_rec(state, a)
         ? rec != 0 -> vm_read(rec + 24) + 0x10000
-        -> 0x8e0000
+        -> abi_stack_mid()
     }
     when op == 5 {
         rec = vm_rec(state, a)

@@ -306,6 +306,7 @@ fn fg_step reason {
     net_fate_adapt_tick()
     fr_harvest_all()
     disp_gov_sync()
+    lf_step(3)
 
     # 5b. Advance Space epoch & maintain dynamic offload/reload hygiene
     sb = sp_base()

@@ -11,8 +11,17 @@ PROCESS_REGION_STRIDE = 0x400000
 # Absolute addresses are the Wave v4 compiler ABI (checked against its ELF).
 # Physical backing is selected separately by each view.
 fn abi_code -> 0x401000
-fn abi_data -> 0x700000
+fn abi_data -> 0xE00000
 fn abi_linear -> 0x100000
+fn abi_code_pdes -> (abi_data() - abi_origin()) / abi_region()
+fn abi_data_pde -> abi_data() / abi_region()
+fn abi_stack_region -> 0x1000000
+fn abi_stack_pde -> abi_stack_region() / abi_region()
+fn abi_stack_base -> abi_stack_region() + 0xd0000
+fn abi_stack_mid -> abi_stack_region() + 0xe0000
+fn abi_stack_top -> abi_stack_region() + 0xf0000
+fn abi_park_base -> 0x5000000
+fn abi_bridge_mb -> 0x204800 - abi_data()
 fn abi_version -> 4
 # Wave language ABI. One shared RX leaf outside both the payload and linear RAM.
 fn abi_ticks -> 0x3000

@@ -24,7 +24,7 @@ fn k_user_span ptr n write root {
         -> k_inside(ptr, n, abi_code(), abi_code() + bytes)
     }
     ? k_inside(ptr, n, abi_data(), abi_data() + abi_linear()) -> 1
-    -> k_inside(ptr, n, 0x8d0000, 0x8f0000)
+    -> k_inside(ptr, n, abi_stack_base(), abi_stack_top())
 }
 
 fn k_user_address ptr n write root {
