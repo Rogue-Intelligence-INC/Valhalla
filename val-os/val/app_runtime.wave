@@ -2582,6 +2582,60 @@ fn alg_bench {
         when fail == 0 { fail = 14 }
     }
 
+    sh15 = surf_create_dynamic(64, 48, 2, 0, 0)
+    img_go(sh15, "/apps/vid_mjpeg.mf", 4)
+    f15 = app_last_mfmt
+    ohi15 = app_last_mops
+    p15a = surf_get_px(sh15, 0, 0)
+    p15b = surf_get_px(sh15, 9, 9)
+    ro15 = app_last_ro
+    surf_mark_dirty(sh15, 0, 0, 64, 48)
+    comp_present()
+    q15_0 = fg_mod_hint_quality(1000)
+    q15_1 = fg_mod_bidir_feedback(1000, ohi15, 22000, 7)
+    img_go(sh15, "/apps/vid_mjpeg.mf", 4)
+    flo15 = app_last_mfmt
+    olo15 = app_last_mops
+    ql15 = app_last_mqual
+    q15_2 = fg_mod_bidir_feedback(1000, olo15, 6000, 7)
+    ro15 = ro15 * app_last_ro
+    surf_free(sh15)
+    us15 = fg_domain_pages_used(1000) + surf_space_pages_total()
+    cl15 = app_bg_clean()
+    out "  [15] vfs_vid_mjpeg fmt="
+    out f15
+    out "/"
+    out flo15
+    out " px="
+    out p15a
+    out "/"
+    out p15b
+    out " q="
+    out q15_0
+    out "->"
+    out q15_1
+    out "->"
+    out q15_2
+    out " mq="
+    out ql15
+    out " ops="
+    out ohi15
+    out "/"
+    out olo15
+    out " ro="
+    out ro15
+    out " used="
+    out us15
+    out " clean="
+    out cl15
+    ok15 = 1
+    when f15 != 7 || flo15 != 7 || p15a == 0 || p15b == 0 || p15a == 4278190080 || p15b == 4278190080 || p15a == p15b || ohi15 <= 0 { ok15 = 0 }
+    when q15_0 != 3 || q15_1 != 2 || q15_2 != 3 || ql15 != 2 || olo15 <= 0 || olo15 >= ohi15 || ro15 != 1 || us15 != 0 || cl15 != 1 { ok15 = 0 }
+    when ok15 == 1 { out " PASS\n" } otherwise {
+        out " FAIL\n"
+        when fail == 0 { fail = 15 }
+    }
+
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"
