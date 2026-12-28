@@ -15,31 +15,23 @@ fn hw_pow2 n {
 }
 
 fn hw_shr v n {
-    -> v / hw_pow2(n)
+    ? n < 0 -> v
+    ? n >= 64 -> 0
+    -> v >> n
 }
 
 fn hw_shl v n {
-    -> v * hw_pow2(n)
+    ? n < 0 -> v
+    ? n >= 64 -> 0
+    -> v << n
 }
 
 fn hw_bit v n {
-    x = hw_shr(v, n)
-    -> x - (x / 2) * 2
+    -> hw_shr(v, n) & 1
 }
 
 fn hw_and a b {
-    r = 0
-    bit = 1
-    i = 0
-    loop {
-        ? i >= 32 -> r
-        when hw_bit(a, i) == 1 {
-            when hw_bit(b, i) == 1 { r = r + bit }
-        }
-        bit = bit + bit
-        i = i + 1
-    }
-    -> r
+    -> (a & b) & 4294967295
 }
 
 fn hw_or a b {

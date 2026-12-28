@@ -455,14 +455,7 @@ rtx_g_launch = 0
 rtx_g_n = 0
 
 fn rtx_pow2 k {
-    p = 1
-    i = 0
-    loop {
-        when i >= k { break }
-        p = p * 2
-        i = i + 1
-    }
-    -> p
+    -> 1 << k
 }
 fn rtx_gzero {
     i = 0
@@ -479,8 +472,8 @@ fn rtx_put_bits bit w v {
     loop {
         when i >= w { break }
         b = bit + i
-        when (v / rtx_pow2(i)) % 2 == 1 {
-            poke(rtx_gbytes + b / 8, peek(rtx_gbytes + b / 8) + rtx_pow2(b % 8))
+        when ((v >> i) & 1) == 1 {
+            poke(rtx_gbytes + (b >> 3), peek(rtx_gbytes + (b >> 3)) | (1 << (b & 7)))
         }
         i = i + 1
     }
@@ -492,7 +485,7 @@ fn rtx_get_bits bit w {
     loop {
         when i >= w { break }
         b = bit + i
-        when (peek(rtx_gbytes + b / 8) / rtx_pow2(b % 8)) % 2 == 1 { v = v + rtx_pow2(i) }
+        when ((peek(rtx_gbytes + (b >> 3)) >> (b & 7)) & 1) == 1 { v = v | (1 << i) }
         i = i + 1
     }
     -> v

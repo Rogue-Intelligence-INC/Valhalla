@@ -56,7 +56,7 @@ buf cs_tls_inner 1024
 cs_inited = 0
 
 fn cs_mask32 v {
-    -> v - (v / 4294967296) * 4294967296
+    -> v & 4294967295
 }
 
 fn cs_mod v m {
@@ -189,69 +189,36 @@ fn cs_xor8 a b {
 }
 
 fn cs_xor32 a b {
-    r = 0
-    mul = 1
-    i = 0
-    loop {
-        when i >= 8 { break }
-        na = a - (a / 16) * 16
-        nb = b - (b / 16) * 16
-        r = r + peek(cs_xor4 + na * 16 + nb) * mul
-        a = a / 16
-        b = b / 16
-        mul = mul * 16
-        i = i + 1
-    }
-    -> r
+    -> (a ^ b) & 4294967295
 }
 
 fn cs_and32 a b {
-    r = 0
-    mul = 1
-    i = 0
-    loop {
-        when i >= 8 { break }
-        na = a - (a / 16) * 16
-        nb = b - (b / 16) * 16
-        r = r + peek(cs_and4 + na * 16 + nb) * mul
-        a = a / 16
-        b = b / 16
-        mul = mul * 16
-        i = i + 1
-    }
-    -> r
+    -> (a & b) & 4294967295
 }
 
 fn cs_rotr32 x n {
-    d = peek64(cs_p2 + n * 8)
-    m = peek64(cs_p2 + (32 - n) * 8)
-    hi = x / d
-    lo = x - hi * d
-    -> lo * m + hi
+    x = x & 4294967295
+    -> ((x >> n) | (x << (32 - n))) & 4294967295
 }
 
 fn cs_rotl16 x {
-    hi = x / 65536
-    lo = x - hi * 65536
-    -> lo * 65536 + hi
+    x = x & 4294967295
+    -> ((x << 16) | (x >> 16)) & 4294967295
 }
 
 fn cs_rotl12 x {
-    hi = x / 1048576
-    lo = x - hi * 1048576
-    -> lo * 4096 + hi
+    x = x & 4294967295
+    -> ((x << 12) | (x >> 20)) & 4294967295
 }
 
 fn cs_rotl8 x {
-    hi = x / 16777216
-    lo = x - hi * 16777216
-    -> lo * 256 + hi
+    x = x & 4294967295
+    -> ((x << 8) | (x >> 24)) & 4294967295
 }
 
 fn cs_rotl7 x {
-    hi = x / 33554432
-    lo = x - hi * 33554432
-    -> lo * 128 + hi
+    x = x & 4294967295
+    -> ((x << 7) | (x >> 25)) & 4294967295
 }
 
 fn cs_be32_get src off {

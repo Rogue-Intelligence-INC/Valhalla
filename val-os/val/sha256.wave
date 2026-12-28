@@ -10,15 +10,15 @@ buf sha_hex 65
 sha_ready = 0
 
 fn sha_mask v {
-    -> v - (v / 4294967296) * 4294967296
+    -> v & 4294967295
 }
 
 fn sha_shr v n {
-    -> sha_mask(v) / hw_pow2(n)
+    -> sha_mask(v) >> n
 }
 
 fn sha_shl v n {
-    -> sha_mask(sha_mask(v) * hw_pow2(n))
+    -> sha_mask(sha_mask(v) << n)
 }
 
 fn sha_rotr v n {
@@ -27,20 +27,7 @@ fn sha_rotr v n {
 }
 
 fn sha_xor a b {
-    r = 0
-    bit = 1
-    i = 0
-    loop {
-        ? i >= 32 -> r
-        aa = sha_mask(a) - (sha_mask(a) / 2) * 2
-        bb = sha_mask(b) - (sha_mask(b) / 2) * 2
-        when aa != bb { r = r + bit }
-        bit = bit + bit
-        a = sha_mask(a) / 2
-        b = sha_mask(b) / 2
-        i = i + 1
-    }
-    -> r
+    -> (sha_mask(a) ^ sha_mask(b)) & 4294967295
 }
 
 fn sha_not v {
