@@ -1,0 +1,92 @@
+# /apps/llm_bridge.wave - standalone VFS universal LLM / inf-vein bridge module (id=612).
+# Private control page VA 0x6FE000 = -8192. Zero-copy Space Surface VA 0x6E0000 = -131072.
+# +112 quality, +120 fast, +124 mod_ops, +128 mod_us, +132 mod_fmt=14, +144 media_op.
+# Tokens surf+0..255 (64 x u32), outputs surf+1024..1279.
+# inf-vein header surf+8192: +0 magic 'INFV', +4 version, +8 bridge-algebra group,
+# +12 dynamic-unload clean marker, +16 checkpoint hash, +20 output hash, +24 recovered hash.
+# media_op 5: universal LLM operator pass. media_op 6: inf-vein handshake + restart
+# recovery (recompute from checkpoint seed, bit-identical hash).
+# quality >= 3 and fast == 0: full 64x64 integer attention. otherwise: 8-key window.
+
+fn llm_pass depth surf {
+    i = 0
+    loop {
+        when i >= 64 { break }
+        poke32(surf + i * 4, (i * 7 + 3) % 97)
+        i = i + 1
+    }
+    ops = 0
+    i = 0
+    loop {
+        when i >= 64 { break }
+        e = (peek32(surf + i * 4) * 17 + i * 13 + 5) % 251
+        s = 0
+        j = 0
+        loop {
+            when j >= depth { break }
+            k = (i + j) % 64
+            ek = (peek32(surf + k * 4) * 17 + k * 13 + 5) % 251
+            s = (s + e * ek) % 1009
+            j = j + 1
+        }
+        poke32(surf + 1024 + i * 4, (e + s / depth) % 251)
+        ops = ops + depth + 1
+        i = i + 1
+    }
+    -> ops
+}
+fn llm_hash surf {
+    h = 5381
+    i = 0
+    loop {
+        when i >= 64 { break }
+        h = (h * 33 + peek32(surf + 1024 + i * 4)) % 2147483647
+        i = i + 1
+    }
+    -> h
+}
+
+cp = 0 - 8192
+surf = 0 - 131072
+magic = peek32(cp + 0)
+qual = peek32(cp + 112)
+fast = peek32(cp + 120)
+mop = peek32(cp + 144)
+fmt = 0
+ops = 0
+when magic == 1448232015 && (mop == 5 || mop == 6) {
+    depth = 8
+    when qual >= 3 && fast == 0 { depth = 64 }
+    ops = llm_pass(depth, surf)
+    h = llm_hash(surf)
+    poke32(surf + 8192 + 0, 1229866582)
+    poke32(surf + 8192 + 4, 1)
+    poke32(surf + 8192 + 8, 8)
+    poke32(surf + 8192 + 12, 1)
+    when mop == 6 {
+        seed = peek32(surf + 8192 + 16)
+        sd = peek32(surf + 8192 + 28)
+        when sd < 1 || sd > 64 { sd = depth }
+        # restart recovery: recompute from checkpoint seed/depth and verify
+        ops = ops + llm_pass(sd, surf)
+        hr = llm_hash(surf)
+        when seed != 0 && hr != seed { hr = 0 }
+        poke32(surf + 8192 + 24, hr)
+        h = hr
+    } otherwise {
+        poke32(surf + 8192 + 16, h)
+        poke32(surf + 8192 + 28, depth)
+    }
+    poke32(surf + 8192 + 20, h)
+    poke32(surf + 4096, h)
+    when h != 0 { fmt = 14 }
+    poke32(cp + 124, ops)
+    poke32(cp + 128, ops * 2 + 512)
+    poke32(cp + 132, fmt)
+    poke32(cp + 36, 1448232016)
+    poke32(cp + 56, ops * 2 + 512)
+    poke32(cp + 60, peek32(cp + 20) + 1)
+    poke32(cp + 64, peek32(cp + 24) * 2)
+    poke32(cp + 68, 1)
+}
+syscall.exit(0)

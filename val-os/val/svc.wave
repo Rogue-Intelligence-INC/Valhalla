@@ -5,6 +5,7 @@ use val/usb
 use val/audio
 use val/audio_hal
 use val/gpu_equiv
+use val/llm_iface
 use val/disk
 use val/iface
 use val/dev
@@ -25,6 +26,7 @@ fn val_svc_boot verbose {
     a = val_audio_init()
     audio_init()
     gpu_equiv_init()
+    llm_iface_init()
     when verbose {
         out "AUDIO "
         out a == 0

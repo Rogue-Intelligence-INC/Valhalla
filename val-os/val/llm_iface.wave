@@ -1,0 +1,127 @@
+# val/llm_iface.wave - lean universal Fate <-> LLM interface with reserved inf-vein port.
+# Descriptor on FateBus at 0x2F03800+656..692 (GPU equiv owns +624..652):
+# +656 present, +660 engine_id (0=none 1=generic-local 2=inf-vein), +664 state
+# (0=unloaded 1=active 2=unloading 3=recovering), +668 caps (decimal flags:
+# 1=dynamic unload, 10=restart recovery, 100=bridge-algebra, 1000=GPU-equiv offload),
+# +672 gen, +676 ctx_budget, +680 quant_tier, +684 lat_ema, +688 alg_group, +692 ckpt_gen.
+use val/fate_domain
+use val/fate_registry
+use val/math
+
+li_present = 0
+li_engine = 0
+li_state = 0
+li_caps = 0
+li_gen = 0
+li_budget = 2048
+li_tier = 3
+li_ema = 0
+li_group = 0
+li_ckpt = 0
+li_inited = 0
+
+fn llm_publish {
+    fd_init()
+    fd_w32(49298064, li_present)
+    fd_w32(49298068, li_engine)
+    fd_w32(49298072, li_state)
+    fd_w32(49298076, li_caps)
+    fd_w32(49298080, li_gen)
+    fd_w32(49298084, li_budget)
+    fd_w32(49298088, li_tier)
+    fd_w32(49298092, li_ema)
+    fd_w32(49298096, li_group)
+    fd_w32(49298100, li_ckpt)
+    -> 1
+}
+fn llm_iface_init {
+    li_present = 0
+    li_engine = 0
+    li_state = 0
+    li_caps = 0
+    li_budget = 2048
+    li_tier = 3
+    li_ema = 0
+    li_group = 0
+    li_inited = 1
+    llm_publish()
+    -> 1
+}
+# Passive discovery: Fate Registry MOD_INFVEIN (8) wins over MOD_LLM (7).
+fn llm_passive_discover {
+    when li_inited == 0 { llm_iface_init() }
+    eng = 0
+    when fr_find(7) >= 0 { eng = 1 }
+    when fr_find(8) >= 0 { eng = 2 }
+    when eng != li_engine {
+        li_engine = eng
+        li_gen = li_gen + 1
+    }
+    li_present = 0
+    when eng > 0 {
+        li_present = 1
+        when li_state == 0 { li_state = 1 }
+    }
+    when eng == 2 && li_caps == 0 {
+        li_caps = 1111
+        li_group = 8
+    }
+    llm_publish()
+    -> li_engine
+}
+fn llm_infvein_reserve {
+    when li_inited == 0 { llm_iface_init() }
+    li_present = 1
+    li_engine = 2
+    li_state = 1
+    li_caps = 1111
+    li_group = 8
+    li_gen = li_gen + 1
+    llm_publish()
+    -> li_engine
+}
+# Dynamic unload -> checkpoint commit -> restart recovery round trip.
+fn llm_unload_and_recover {
+    ? li_present == 0 -> 0 - 1
+    li_state = 2
+    llm_publish()
+    li_ckpt = li_ckpt + 1
+    li_state = 0
+    llm_publish()
+    li_state = 3
+    llm_publish()
+    li_state = 1
+    li_gen = li_gen + 1
+    llm_publish()
+    -> li_ckpt
+}
+# Bidirectional: module latency + Fate quality hint tune quant tier and ctx budget.
+fn llm_fate_feedback us {
+    when us < 0 { us = 0 }
+    when li_ema == 0 { li_ema = us } otherwise { li_ema = (li_ema * 3 + us) / 4 }
+    -> llm_fate_step()
+}
+fn llm_fate_step {
+    llm_passive_discover()
+    ? li_present == 0 -> 0
+    q = fg_mod_hint_quality(1000)
+    ot = li_tier
+    ob = li_budget
+    li_tier = q
+    li_budget = 512 * q
+    when li_ema > 16000 {
+        li_tier = m_clamp(li_tier - 1, 1, 3)
+        li_budget = li_budget / 2
+    }
+    when ot != li_tier || ob != li_budget { li_gen = li_gen + 1 }
+    llm_publish()
+    -> li_tier
+}
+fn llm_engine_id -> li_engine
+fn llm_caps_of -> li_caps
+fn llm_state_of -> li_state
+fn llm_gen_of -> li_gen
+fn llm_ctx_budget -> li_budget
+fn llm_quant_tier -> li_tier
+fn llm_ckpt_gen -> li_ckpt
+fn llm_alg_group -> li_group
