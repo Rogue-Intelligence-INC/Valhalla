@@ -1,0 +1,206 @@
+# Val-OS Stage 9C: Fate-managed SMP work-stealing scheduler (BSP side) and
+# e1000/wifi DMA unification telemetry.
+# Shared AP block at physical 0x2F03C00 (see val/smp_core.wave for layout).
+# FateBus 0x2F03800+976..+1008:
+#   +976 smp_online_cpus  +980 smp_ap_exec  +984 smp_steals  +988 smp_grain
+#   +992 net_dma_dyn  +996 net_dma_live_ok  +1000 net_q_reg  +1004 smp_hash_ok
+#   +1008 inv
+
+use bare/layout
+use val/fate_bus
+use val/fate_domain
+use val/hw
+use val/net
+
+fn sw_base -> 0x2F03C00
+fn sw_r off -> peek32(sw_base() + off - abi_data())
+fn sw_w off v {
+    poke32(sw_base() + off - abi_data(), v)
+    -> 0
+}
+fn sw_dq c k -> sw_base() + 384 + (c * 32 + k) * 4 - abi_data()
+
+sw_grain = 4
+sw_thresh = 0
+sw_grain_t1 = 0
+sw_grain_t2 = 0
+sw_grain_t3 = 0
+sw_hash_par = 0
+sw_hash_ref = 0
+sw_done = 0
+sw_dup = 0
+sw_lost = 0
+sw_rounds = 0
+sw_hb_ok = 0
+sw_net_live = 0
+sw_net_reloc = 0
+
+fn sw_exec c {
+    ? c < 0 || c >= 4 -> 0
+    -> sw_r(64 + c * 4)
+}
+fn sw_heart c {
+    ? c < 0 || c >= 4 -> 0
+    -> sw_r(80 + c * 4)
+}
+fn sw_steals -> sw_r(28)
+fn sw_ap_exec -> sw_r(32)
+fn sw_grain_get -> sw_grain
+fn sw_thresh_get -> sw_thresh
+
+fn sw_reset_block {
+    i = 0
+    loop {
+        when i >= 1024 { break }
+        poke(sw_base() + i - abi_data(), 0)
+        i = i + 1
+    }
+    sw_w(0, 1465082681)
+    -> 0
+}
+
+# Fate cyclic self-optimization of steal grain / threshold from quality tier
+# and observed steal + contention ratio.
+fn sw_fate_tune qtier {
+    q = m_tier_clamp(qtier)
+    g = 2
+    when q == 2 { g = 4 }
+    when q >= 3 { g = 8 }
+    steals = sw_r(28)
+    cont = sw_r(48)
+    when steals > 0 && cont > steals * 64 { g = g / 2 }
+    when g < 1 { g = 1 }
+    sw_grain = g
+    sw_thresh = 0
+    when q <= 1 { sw_thresh = 1 }
+    sw_w(20, g)
+    sw_w(52, sw_thresh)
+    -> g
+}
+fn m_tier_clamp q {
+    ? q < 1 -> 1
+    ? q > 3 -> 3
+    -> q
+}
+
+fn sw_task_ref id {
+    x = (id * 2654435761 + 12345) % 1000000007
+    k = 0
+    loop {
+        when k >= 3000 { break }
+        x = (x * 31 + id + k) % 1000000007
+        k = k + 1
+    }
+    -> x
+}
+
+# Push a burst of tasks onto one CPU's deque (bottom).
+fn sw_push_burst victim n {
+    i = 0
+    loop {
+        when i >= n || i >= 32 { break }
+        b = sw_r(112 + victim * 4)
+        when b < 32 {
+            poke32(sw_dq(victim, b), i)
+            sw_w(112 + victim * 4, b + 1)
+            poke32(sw_base() + 128 + i * 4 - abi_data(), 1)
+        }
+        i = i + 1
+    }
+    sw_w(12, n)
+    -> n
+}
+
+fn sw_clear_round {
+    i = 0
+    loop {
+        when i >= 4 { break }
+        sw_w(96 + i * 4, 0)
+        sw_w(112 + i * 4, 0)
+        sw_w(64 + i * 4, 0)
+        i = i + 1
+    }
+    i = 0
+    loop {
+        when i >= 32 { break }
+        poke32(sw_base() + 128 + i * 4 - abi_data(), 0)
+        poke32(sw_base() + 256 + i * 4 - abi_data(), 0)
+        i = i + 1
+    }
+    sw_w(12, 0)
+    sw_w(16, 0)
+    sw_w(28, 0)
+    sw_w(32, 0)
+    sw_w(36, 0)
+    sw_w(40, 0)
+    sw_w(44, 0)
+    sw_w(8, 0)
+    -> 0
+}
+
+# Run one burst on victim's deque; BSP does not execute tasks, it only waits.
+fn sw_run_round victim n {
+    sw_clear_round()
+    sw_w(20, sw_grain)
+    sw_w(52, sw_thresh)
+    sw_push_burst(victim, n)
+    ep = sw_r(8)
+    sw_w(8, sw_rounds + 1)
+    start = bridge.ticks()
+    loop {
+        when sw_r(16) >= n { break }
+        when bridge.ticks() >= start + 5000 { break }
+    }
+    sw_w(8, 0)
+    sw_rounds = sw_rounds + 1
+    -> sw_r(16)
+}
+
+fn sw_check_round n {
+    lost = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        when peek32(sw_base() + 128 + i * 4 - abi_data()) != 3 { lost = lost + 1 }
+        i = i + 1
+    }
+    sw_lost = lost
+    sw_dup = sw_r(40)
+    ref = 0
+    par = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        ref = (ref + sw_task_ref(i)) % 1000000007
+        par = (par + peek32(sw_base() + 256 + i * 4 - abi_data())) % 1000000007
+        i = i + 1
+    }
+    sw_hash_ref = ref
+    sw_hash_par = par
+    sw_done = sw_r(16)
+    ? lost == 0 && sw_dup == 0 && sw_done == n && ref == par -> 1
+    -> 0
+}
+
+fn sw_wait_aps {
+    h1 = sw_heart(1)
+    h2 = sw_heart(2)
+    h3 = sw_heart(3)
+    start = bridge.ticks()
+    loop {
+        a = 0
+        when sw_heart(1) != h1 { a = a + 1 }
+        when sw_heart(2) != h2 { a = a + 1 }
+        when sw_heart(3) != h3 { a = a + 1 }
+        when a >= 3 {
+            sw_hb_ok = 3
+            -> 3
+        }
+        when bridge.ticks() >= start + 3000 {
+            sw_hb_ok = a
+            -> a
+        }
+    }
+    -> 0
+}
+

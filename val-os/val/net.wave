@@ -45,9 +45,9 @@ when peek32(net_st + 40) != 1313821745 {
     net_set_ipid(1)
     net_set_ok(0)
     poke32(net_st + 40, 1313821745)
-    poke64(net_st + 48, 0x1220000)
+    poke64(net_st + 48, net_e1000_legacy())
 }
-when peek64(net_st + 48) == 0 { poke64(net_st + 48, 0x1220000) }
+when peek64(net_st + 48) == 0 { poke64(net_st + 48, net_e1000_legacy()) }
 
 
 fn net_put16be b off v {
@@ -401,6 +401,15 @@ fn net_wifi_recv {
 }
 
 fn net_send len {
+    net_q_seq = fq_owner_submit(16)
+    net_q_t0 = bridge.ticks()
+    rc = net_send_raw(len)
+    fq_owner_complete(16, net_q_seq, (bridge.ticks() - net_q_t0) * 1000, 0)
+    -> rc
+
+}
+
+fn net_send_raw len {
     ? net_kind() == 2 -> net_rtl_send(len)
     ? net_kind() == 3 -> net_wifi_send(len)
     desc = net_qbase() + 0x1000 + net_tx() * 16
@@ -422,6 +431,14 @@ fn net_send len {
 }
 
 fn net_recv_here {
+    net_q_seq = fq_owner_submit(16)
+    rc = net_recv_raw()
+    fq_owner_complete(16, net_q_seq, 0, 0)
+    -> rc
+
+}
+
+fn net_recv_raw {
     ? net_kind() == 2 -> net_rtl_recv()
     ? net_kind() == 3 -> net_wifi_recv()
     desc = net_qbase() + net_rx() * 16
@@ -439,7 +456,7 @@ fn net_recv_here {
 fn net_recv {
     n = net_recv_here()
     ? n != 0 -> n
-    when net_qbase() == 0x1220000 { net_extra_service() }
+    when net_qbase() == net_primary_base() { net_extra_service() }
     -> 0
 }
 
@@ -802,7 +819,9 @@ fn val_net_init {
         net_set_ok(1)
         -> 0
     }
-    net_set_qbase(0x1220000)
+    net_dma_bind()
+    net_set_qbase(net_primary_base())
+    qb = net_qbase()
     net_bind_rest(net_nic())
     hw_w32(net_nic(), hw_or(hw_r32(net_nic()), 0x04000000))
     hw_wait_ms(net_nic(), 0x04000000, 0, 200)
@@ -818,21 +837,21 @@ fn val_net_init {
     net_mac[5] = (rah / 256) - (rah / 65536) * 256
     hw_w32(net_nic() + 0x5400, ral)
     hw_w32(net_nic() + 0x5404, hw_or(hw_and(rah, 65535), 0x80000000))
-    hw_zero(0x1220000, 128)
-    hw_zero(0x1221000, 128)
+    hw_zero(qb, 128)
+    hw_zero(qb + 0x1000, 128)
     i = 0
     loop {
         when i >= 8 { break }
-        hw_w64(0x1220000 + i * 16, 0x1222000 + i * 0x0800)
+        hw_w64(qb + i * 16, qb + 0x2000 + i * 0x0800)
         i = i + 1
     }
-    hw_w32(net_nic() + 0x2800, 0x1220000)
+    hw_w32(net_nic() + 0x2800, qb)
     hw_w32(net_nic() + 0x2804, 0)
     hw_w32(net_nic() + 0x2808, 128)
     hw_w32(net_nic() + 0x2810, 0)
     hw_w32(net_nic() + 0x2818, 7)
     hw_w32(net_nic() + 256, 0x0400801E)
-    hw_w32(net_nic() + 0x3800, 0x1221000)
+    hw_w32(net_nic() + 0x3800, qb + 0x1000)
     hw_w32(net_nic() + 0x3804, 0)
     hw_w32(net_nic() + 0x3808, 128)
     hw_w32(net_nic() + 0x3810, 0)
@@ -1823,4 +1842,73 @@ fn val_net_dns name {
         i = i + ln
     }
     -> 0
+}
+
+# Stage 9C: primary e1000 DMA block lives in the architecture-managed DMA span.
+fn net_e1000_legacy -> 19005440
+net_primary_dyn = 0
+fn net_primary_base {
+    ? net_primary_dyn != 0 -> net_primary_dyn
+    -> net_e1000_legacy()
+}
+fn net_dma_bind {
+    b = dma_region(16)
+    when b != 0 { net_primary_dyn = b }
+    dma_region(17)
+    dma_bind_net_queues()
+    -> net_primary_base()
+}
+# Live relocation of an already-armed primary e1000 onto the dynamic block:
+# quiesce RX/TX, rebuild descriptors at the new base, reprogram RDBAL/TDBAL.
+fn net_dma_relocate {
+    old = net_qbase()
+    b = net_dma_bind()
+    ? net_kind() != 1 || net_nic() == 0 -> 0
+    ? b == old -> 1
+    nic = net_nic()
+    hw_w32(nic + 256, 0)
+    hw_w32(nic + 1024, 0)
+    hw_zero(b, 128)
+    hw_zero(b + 0x1000, 128)
+    i = 0
+    loop {
+        when i >= 8 { break }
+        hw_w64(b + i * 16, b + 0x2000 + i * 0x0800)
+        i = i + 1
+    }
+    hw_w32(nic + 0x2800, b)
+    hw_w32(nic + 0x2804, 0)
+    hw_w32(nic + 0x2810, 0)
+    hw_w32(nic + 0x2818, 7)
+    hw_w32(nic + 0x3800, b + 0x1000)
+    hw_w32(nic + 0x3804, 0)
+    hw_w32(nic + 0x3810, 0)
+    hw_w32(nic + 0x3818, 0)
+    hw_w32(nic + 256, 0x0400801E)
+    hw_w32(nic + 1024, 0x0004010A)
+    net_set_qbase(b)
+    net_set_rx(0)
+    net_set_tx(0)
+    -> 1
+}
+fn net_dma_primary_is_dyn {
+    b = net_qbase()
+    ? net_kind() != 1 -> 0
+    ? b == dma_rg_live(16) && b != 0 && b != net_e1000_legacy() && dma_in_span(b, 32768) == 1 -> 1
+    -> 0
+}
+
+# Stage 9C: publish the NIC owner's live DMA placement for observers
+# (the network service owns the NIC; shell benches read these slots).
+# 0x2F03C00+900 qbase  +904 kind  +908 net_ok  +912 wifi dma base  +916 ip
+fn net_dma_publish_live {
+    poke32(0x2F03C00 + 900 - abi_data(), net_qbase())
+    poke32(0x2F03C00 + 904 - abi_data(), net_kind())
+    poke32(0x2F03C00 + 908 - abi_data(), net_ok())
+    poke32(0x2F03C00 + 912 - abi_data(), wifi_dma())
+    poke32(0x2F03C00 + 916 - abi_data(), net_ip())
+    -> 0
+}
+fn ns_pub9c {
+    -> net_dma_publish_live()
 }

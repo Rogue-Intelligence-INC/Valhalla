@@ -22,6 +22,7 @@ use val/gpu_hw
 use val/gpu_rtx
 use val/crypto_fate
 use val/hw
+use val/smp_ws
 
 app_inited = 0
 app_next_id = 1
@@ -1899,6 +1900,148 @@ fn bench_26_hot_update fail {
     -> bench_pf(ok26, 26, fail)
 }
 
+# [27] fate_smp_net_dma: Stage 9C true multi-core SMP work-stealing under Fate
+# plus e1000/wifi DMA unification into the managed DMA span.
+fn bench_27_smp_net_dma fail {
+    saved27 = val_uid
+    val_uid = 0
+    cpus27 = fb_h_online_cpus()
+    sw_reset_block()
+    # Fate grain tuning across quality tiers
+    sw_fate_tune(1)
+    g27_1 = sw_grain_get()
+    sw_fate_tune(2)
+    g27_2 = sw_grain_get()
+    q27 = fg_mod_hint_quality(1000)
+    sw_fate_tune(q27)
+    g27_3 = sw_grain_get()
+    sw_fate_tune(3)
+    g27_q3 = sw_grain_get()
+    sw_fate_tune(q27)
+    # Wake APs into the work-stealing poll loop and confirm they are polling.
+    sw_w(4, 1)
+    hb27 = sw_wait_aps()
+    # Round 1: burst of 24 tasks on CPU 0's deque, stolen by APs.
+    d27_1 = sw_run_round(0, 24)
+    ok27_r1 = sw_check_round(24)
+    e27_0 = sw_exec(0)
+    e27_1 = sw_exec(1)
+    e27_2 = sw_exec(2)
+    e27_3 = sw_exec(3)
+    st27_1 = sw_steals()
+    ap27_1 = sw_ap_exec()
+    hp27_1 = sw_hash_par
+    hr27_1 = sw_hash_ref
+    lost27_1 = sw_lost
+    dup27_1 = sw_dup
+    # Round 2: burst on CPU 1's deque.
+    d27_2 = sw_run_round(1, 24)
+    ok27_r2 = sw_check_round(24)
+    st27_2 = sw_steals()
+    ap27_2 = sw_ap_exec()
+    hp27_2 = sw_hash_par
+    hr27_2 = sw_hash_ref
+    f27_1 = sw_exec(1)
+    lost27_2 = sw_lost
+    dup27_2 = sw_dup
+    sw_w(4, 0)
+    steals27 = st27_1 + st27_2
+    apex27 = ap27_1 + ap27_2
+    hash27 = 0
+    when ok27_r1 == 1 && ok27_r2 == 1 { hash27 = 1 }
+    # e1000 + wifi DMA unification. The NIC is owned by the network service,
+    # which publishes its live DMA placement at 0x2F03C00+900..+916.
+    net_dma_bind()
+    dyn27 = dma_net_regions()
+    qreg27 = dma_bind_net_queues()
+    live27 = 0
+    pg27 = 0 - 1
+    when platform.probe() == 3 {
+        syscall.hw(62, 0, 0)
+        pg27 = syscall.hw(53, 0, 0)
+        syscall.hw(62, 0, 0)
+    }
+    nq27 = peek32(0x2F03C00 + 900 - abi_data())
+    nk27 = peek32(0x2F03C00 + 904 - abi_data())
+    nok27 = peek32(0x2F03C00 + 908 - abi_data())
+    nw27 = peek32(0x2F03C00 + 912 - abi_data())
+    reloc27 = 0
+    dynok27 = 0
+    when nk27 == 1 && nq27 != 0 && nq27 != 19005440 && nq27 % 4096 == 0 && dma_in_span(nq27, 32768) == 1 {
+        dynok27 = 1
+        reloc27 = 1
+    }
+    when dynok27 == 1 && nok27 == 1 && pg27 == 0 { live27 = 1 }
+    wdyn27 = 0
+    when nw27 != 0 && nw27 != 19333120 && nw27 % 4096 == 0 && dma_in_span(nw27, 20480) == 1 && dma_overlap(nw27, nw27 + 20480, nq27, nq27 + 32768) == 0 { wdyn27 = 1 }
+    used27d = dma_used_bytes()
+    cap27d = dma_cap_bytes()
+    inv27d = dma_inv()
+    lf_step(q27)
+    linv27 = lf_inv()
+    inv27 = 0
+    when cpus27 != 4 || hb27 < 3 { inv27 = 1 }
+    when apex27 <= 0 || steals27 <= 0 || hash27 != 1 { inv27 = 1 }
+    when lost27_1 != 0 || lost27_2 != 0 || dup27_1 != 0 || dup27_2 != 0 { inv27 = 1 }
+    when d27_1 != 24 || d27_2 != 24 { inv27 = 1 }
+    when g27_1 == g27_2 || g27_2 == g27_q3 { inv27 = 1 }
+    when dyn27 < 2 || wdyn27 != 1 || live27 != 1 || qreg27 < 2 { inv27 = 1 }
+    when used27d > cap27d || inv27d != 0 || linv27 != 0 { inv27 = 1 }
+    fb_w32(0x2F03800 + 976, cpus27)
+    fb_w32(0x2F03800 + 980, apex27)
+    fb_w32(0x2F03800 + 984, steals27)
+    fb_w32(0x2F03800 + 988, sw_grain_get())
+    fb_w32(0x2F03800 + 992, dyn27)
+    fb_w32(0x2F03800 + 996, live27)
+    fb_w32(0x2F03800 + 1000, qreg27)
+    fb_w32(0x2F03800 + 1004, hash27)
+    fb_w32(0x2F03800 + 1008, inv27)
+    ro27 = 1
+    us27 = bench_used()
+    cl27 = app_bg_clean()
+    val_uid = saved27
+    bench_lv("  [27] fate_smp_net_dma cpus=", cpus27)
+    bench_lv(" hb=", hb27)
+    bench_op(" exec=", e27_0, e27_1)
+    bench_op("/", e27_2, e27_3)
+    bench_lv(" r2_c1=", f27_1)
+    bench_op(" done=", d27_1, d27_2)
+    bench_op(" ap_exec=", ap27_1, ap27_2)
+    bench_op(" steals=", st27_1, st27_2)
+    bench_op(" hash1=", hp27_1, hr27_1)
+    bench_op(" hash2=", hp27_2, hr27_2)
+    bench_lv(" hash_ok=", hash27)
+    bench_op(" lost=", lost27_1, lost27_2)
+    bench_op(" dup=", dup27_1, dup27_2)
+    bench_lv(" grain=", g27_1)
+    bench_lv("->", g27_2)
+    bench_lv("->", g27_q3)
+    bench_lv(" tuned=", sw_grain_get())
+    bench_lv(" net_dyn=", dyn27)
+    bench_lv(" reloc=", reloc27)
+    bench_lv(" svc_qb=", nq27)
+    bench_lv(" svc_kind=", nk27)
+    bench_lv(" svc_ok=", nok27)
+    bench_lv(" ping=", pg27)
+    bench_lv(" svc_wifi=", nw27)
+    bench_lv(" e1000_dyn=", dynok27)
+    bench_lv(" wifi_dyn=", wdyn27)
+    bench_lv(" live=", live27)
+    bench_lv(" qreg=", qreg27)
+    bench_lv(" dma_used=", used27d)
+    bench_lv("/", cap27d)
+    bench_lv(" dinv=", inv27d)
+    bench_lv(" linv=", linv27)
+    bench_lv(" inv=", inv27)
+    bench_ruc(ro27, us27, cl27)
+    ok27 = 1
+    when inv27 != 0 || ro27 != 1 || us27 != 0 || cl27 != 1 { ok27 = 0 }
+    when fb_r32(0x2F03800 + 976) != 4 || fb_r32(0x2F03800 + 980) <= 0 || fb_r32(0x2F03800 + 984) <= 0 { ok27 = 0 }
+    when fb_r32(0x2F03800 + 992) < 2 || fb_r32(0x2F03800 + 996) != 1 || fb_r32(0x2F03800 + 1000) < 2 { ok27 = 0 }
+    when fb_r32(0x2F03800 + 1004) != 1 || fb_r32(0x2F03800 + 1008) != 0 { ok27 = 0 }
+    -> bench_pf(ok27, 27, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -2999,6 +3142,7 @@ fn alg_bench {
     fail = bench_pf(ok24, 24, fail)
     fail = bench_25_crypto(fail)
     fail = bench_26_hot_update(fail)
+    fail = bench_27_smp_net_dma(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

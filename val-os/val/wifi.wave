@@ -7,6 +7,13 @@ use val/dev
 buf wifi_rf 320
 buf wifi_fr 2048
 
+# Stage 9C: wifi DMA rings/buffers are allocated from the managed DMA span
+# (region 17); software state at 0x1275000.. stays where it is.
+fn wifi_dma {
+    b = dma_region(17)
+    ? b == 0 -> 19333120
+    -> b
+}
 fn wifi_pio { -> peek32(0x1275004) }
 fn wifi_base { -> peek32(0x1275000) }
 
@@ -309,13 +316,13 @@ fn wifi_find {
 }
 
 fn wifi_rings {
-    hw_zero(0x1270000, 256)
-    hw_zero(0x1270200, 256)
+    hw_zero(wifi_dma(), 256)
+    hw_zero((wifi_dma() + 0x200), 256)
     i = 0
     loop {
         when i >= 8 { break }
-        desc = 0x1270000 + i * 16
-        bufp = 0x1271000 + i * 2048
+        desc = wifi_dma() + i * 16
+        bufp = (wifi_dma() + 0x1000) + i * 2048
         flags = 2147483648 + 2048
         when i == 7 { flags = flags + 1073741824 }
         hw_w32(desc, flags)
@@ -327,8 +334,8 @@ fn wifi_rings {
     i = 0
     loop {
         when i >= 4 { break }
-        desc = 0x1270200 + i * 32
-        nxt = 0x1270200 + ((i + 1) - ((i + 1) / 4) * 4) * 32
+        desc = (wifi_dma() + 0x200) + i * 32
+        nxt = (wifi_dma() + 0x200) + ((i + 1) - ((i + 1) / 4) * 4) * 32
         hw_zero(desc, 32)
         hw_w32(desc + 16, nxt)
         i = i + 1
@@ -588,11 +595,11 @@ fn wifi_init {
     }
     wifi_wr8(88, 0)
     wifi_rings()
-    wifi_wr32(228, 0x1270000)
-    wifi_wr32(76, 0x1270200)
-    wifi_wr32(40, 0x1270200)
-    wifi_wr32(36, 0x1270200)
-    wifi_wr32(32, 0x1270200)
+    wifi_wr32(228, wifi_dma())
+    wifi_wr32(76, (wifi_dma() + 0x200))
+    wifi_wr32(40, (wifi_dma() + 0x200))
+    wifi_wr32(36, (wifi_dma() + 0x200))
+    wifi_wr32(32, (wifi_dma() + 0x200))
     wifi_wr8(80, 192)
     wifi_wr8(82, wifi_rd8(82) - hw_and(wifi_rd8(82), 8))
     wifi_wr8(80, 0)
@@ -614,9 +621,17 @@ fn wifi_init {
 }
 
 fn wifi_tx len {
+    wq_seq = fq_owner_submit(32)
+    rc = wifi_tx_raw(len)
+    fq_owner_complete(32, wq_seq, 0, 0)
+    -> rc
+
+}
+
+fn wifi_tx_raw len {
     slot = peek32(0x127500C)
-    desc = 0x1270200 + slot * 32
-    bufp = 0x1274400
+    desc = (wifi_dma() + 0x200) + slot * 32
+    bufp = (wifi_dma() + 0x4400)
     hw_to(bufp, wifi_fr, len)
     flags = 2147483648 + 536870912 + 268435456 + len
     hw_w32(desc + 4, 0)
@@ -636,8 +651,16 @@ fn wifi_tx len {
 }
 
 fn wifi_rx {
+    wq_seq = fq_owner_submit(32)
+    rc = wifi_rx_raw()
+    fq_owner_complete(32, wq_seq, 0, 0)
+    -> rc
+
+}
+
+fn wifi_rx_raw {
     idx = peek32(0x1275008)
-    desc = 0x1270000 + idx * 16
+    desc = wifi_dma() + idx * 16
     flags = hw_r32(desc)
     ? hw_bit(flags, 31) == 1 -> 0
     n = 0
@@ -646,12 +669,12 @@ fn wifi_rx {
             n = flags - (flags / 4096) * 4096
             when n > 4 { n = n - 4 }
             when n > 1600 { n = 1600 }
-            hw_from(0x1271000 + idx * 2048, wifi_fr, n)
+            hw_from((wifi_dma() + 0x1000) + idx * 2048, wifi_fr, n)
         }
     }
     own = 2147483648 + 2048
     when idx == 7 { own = own + 1073741824 }
-    hw_w32(desc + 8, 0x1271000 + idx * 2048)
+    hw_w32(desc + 8, (wifi_dma() + 0x1000) + idx * 2048)
     hw_w32(desc, own)
     idx = idx + 1
     when idx >= 8 { idx = 0 }

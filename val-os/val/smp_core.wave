@@ -366,7 +366,14 @@ fn sm_ap_loop state core {
     loop {
         live = sm_read_at(sm_read(state, 144) + core * 8)
         when live == 0 {
-            bare.wait_irq()
+            # Stage 9C: while the Fate work-stealing session is active, idle APs
+            # poll their deque / steal instead of sleeping in wait_irq.
+            when ws_ap_active() == 1 {
+                ws_ap_poll(core)
+                bare.pause()
+            } otherwise {
+                bare.wait_irq()
+            }
         }
         otherwise {
             st = bare.call(sm_read_at(rt), core)
@@ -645,4 +652,164 @@ fn smp_core op state a b c d e {
     ? op == 19 -> sm_apic_id()
     ? op == 22 -> sm_enable_x2apic(state)
     -> 0
+}
+
+# ---------------------------------------------------------------------------
+# Stage 9C: per-CPU work-stealing deques served by idle application processors.
+# Shared block: physical 0x2F03C00..0x2F03FFF (top 1 KiB of the FateGlobal page,
+# after Stage 9B telemetry at 0x2F03800+972). All fields are u32.
+#   +0 magic 0x57535339  +4 active  +8 epoch  +12 ntasks  +16 done  +20 grain
+#   +24 lock  +28 steals  +32 ap_exec  +36 hash  +40 dup  +44 pops  +48 spins
+#   +52 thresh
+#   +64 exec[4]   +80 heart[4]   +96 top[4]   +112 bot[4]
+#   +128 state[32]   +256 result[32]   +384 deque[4][32]
+# ---------------------------------------------------------------------------
+fn ws_base -> 0x2F03C00
+fn ws_r off -> peek32(ws_base() + off - abi_data())
+fn ws_w off v {
+    poke32(ws_base() + off - abi_data(), v)
+    -> 0
+}
+fn ws_ap_active -> ws_r(4)
+
+fn ws_lock {
+    loop {
+        when bare.cas32(ws_base() + 24, 0, 1) != 0 { -> 0 }
+        ws_w(48, ws_r(48) + 1)
+        bare.pause()
+    }
+}
+fn ws_unlock {
+    ws_w(24, 0)
+    -> 0
+}
+
+fn ws_dq c k -> ws_base() + 384 + (c * 32 + k) * 4 - abi_data()
+
+# Deterministic task kernel: identical on AP and BSP reference.
+fn ws_task_work id {
+    x = (id * 2654435761 + 12345) % 1000000007
+    k = 0
+    loop {
+        when k >= 3000 { break }
+        x = (x * 31 + id + k) % 1000000007
+        k = k + 1
+    }
+    -> x
+}
+
+# Execute one claimed task outside the lock, then publish completion.
+fn ws_run_task core id stolen {
+    when id < 0 || id >= 32 {
+        -> 0
+    }
+    st = peek32(ws_base() + 128 + id * 4 - abi_data())
+    when st != 1 {
+        ws_lock()
+        ws_w(40, ws_r(40) + 1)
+        ws_unlock()
+        -> 0
+    }
+    res = ws_task_work(id)
+    ws_lock()
+    when peek32(ws_base() + 128 + id * 4 - abi_data()) == 1 {
+        poke32(ws_base() + 128 + id * 4 - abi_data(), 3)
+        poke32(ws_base() + 256 + id * 4 - abi_data(), res)
+        ws_w(36, (ws_r(36) + res) % 1000000007)
+        ws_w(16, ws_r(16) + 1)
+        when core >= 0 && core < 4 {
+            ws_w(64 + core * 4, ws_r(64 + core * 4) + 1)
+        }
+        when core != 0 { ws_w(32, ws_r(32) + 1) }
+        when stolen == 1 { ws_w(28, ws_r(28) + 1) }
+    } otherwise {
+        ws_w(40, ws_r(40) + 1)
+    }
+    ws_unlock()
+    -> 1
+}
+
+# Owner pop from the bottom of its own deque.
+fn ws_pop_local core {
+    ? core < 0 || core >= 4 -> 0 - 1
+    id = 0 - 1
+    ws_lock()
+    b = ws_r(112 + core * 4)
+    t = ws_r(96 + core * 4)
+    when b > t {
+        b = b - 1
+        ws_w(112 + core * 4, b)
+        id = peek32(ws_dq(core, b))
+        ws_w(44, ws_r(44) + 1)
+    }
+    ws_unlock()
+    -> id
+}
+
+# Thief takes up to grain tasks from the top of a victim deque.
+# Returns number taken; claimed ids are stored in scratch +896 + core*32*4? No:
+# stolen ids are executed immediately one by one, so return first id via slot.
+# Thief takes up to grain tasks from the top of one victim deque, provided
+# the victim holds more than steal_thresh tasks. Stolen ids go to the
+# per-core scratch at +896 + core*32. Returns the number stolen.
+fn ws_steal_batch core {
+    got = 0
+    ? core < 0 || core >= 4 -> 0
+    grain = ws_r(20)
+    when grain < 1 { grain = 1 }
+    when grain > 8 { grain = 8 }
+    ws_lock()
+    v = 0
+    loop {
+        when v >= 4 { break }
+        when v != core && got == 0 {
+            t = ws_r(96 + v * 4)
+            b = ws_r(112 + v * 4)
+            avail = b - t
+            when avail > ws_r(52) {
+                take = grain
+                when take > avail - ws_r(52) { take = avail - ws_r(52) }
+                k = 0
+                loop {
+                    when k >= take { break }
+                    poke32(ws_base() + 896 + (core * 8 + k) * 4 - abi_data(), peek32(ws_dq(v, t + k)))
+                    k = k + 1
+                }
+                ws_w(96 + v * 4, t + take)
+                got = take
+            }
+        }
+        v = v + 1
+    }
+    ws_unlock()
+    -> got
+}
+
+fn ws_ap_poll core {
+    when core >= 0 && core < 4 {
+        ws_w(80 + core * 4, ws_r(80 + core * 4) + 1)
+    }
+    ? ws_r(8) == 0 -> 0
+    n = 0
+    loop {
+        when n >= 4096 { break }
+        when ws_r(16) >= ws_r(12) { break }
+        id = ws_pop_local(core)
+        when id >= 0 {
+            ws_run_task(core, id, 0)
+            n = n + 1
+        } otherwise {
+            got = ws_steal_batch(core)
+            when got <= 0 { -> n }
+            k = 0
+            loop {
+                when k >= got { break }
+                sid = peek32(ws_base() + 896 + (core * 8 + k) * 4 - abi_data())
+                ws_run_task(core, sid, 1)
+                n = n + 1
+                k = k + 1
+            }
+        }
+    }
+    -> n
 }
