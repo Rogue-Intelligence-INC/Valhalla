@@ -223,6 +223,8 @@ fn boot_pack api {
     count = peek32(dir - abi_data() + 8)
     layout = boot_at(api, 48)
     when count > 4 { count = 4 }
+    stage_cur = 0x1800000
+    stage_end = 0x2400000
     i = 0
     loop {
         when i >= count { break }
@@ -230,8 +232,10 @@ fn boot_pack api {
         kind = peek32(rec)
         sector = peek32(rec + 4)
         bytes = peek32(rec + 8)
-        ? bytes == 0 || bytes > 0x100000 -> 0 - 1
-        src = 0x1800000 + i * 0x100000
+        need = (bytes + 4095) / 4096 * 4096
+        ? bytes == 0 || stage_cur + need > stage_end -> 0 - 1
+        src = stage_cur
+        stage_cur = stage_cur + need
         ? boot_disk_io(api, sector, (bytes + 511) / 512, src, 0) != 0 -> 0 - 1
         when kind >= 1 && kind <= 4 {
             image = src - abi_data()
@@ -241,6 +245,7 @@ fn boot_pack api {
             code = boot_at(layout, row)
             mem = boot_at(layout, row + 1)
             ? mem != code + abi_region() -> 0 - 1
+            ? bytes - 16 > abi_region() - abi_prefix() -> 0 - 1
             boot_zero(mem, boot_at(api, 36))
             boot_copy(code + abi_prefix(), src + 16, bytes - 16)
             ? bare.call(boot_at(api, 49), code, bytes - 16) != 0 -> 0 - 1

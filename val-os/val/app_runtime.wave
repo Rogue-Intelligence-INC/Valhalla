@@ -29,6 +29,8 @@ use val/driver
 use val/adapt
 use val/compat
 use val/valfs
+use val/space_mind
+use val/ai_fabric
 
 app_inited = 0
 app_next_id = 1
@@ -2703,7 +2705,9 @@ fn alg_bench_unknown_hw_closed_loop fail {
     when sp_pa == 0 || sp_page_at(14, 0) != sp_pa { sp_ok = 0 }
     sp_solve_four_elements(14, 800, 400, 600)
     when sp_page_at(14, 999) != 0 { sp_ok = 0 }
-    when sp_create(99, 4096, 1, 3) != 0 { sp_ok = 0 }
+    when sp_create(0 - 1, 4096, 1, 3) != 0 { sp_ok = 0 }
+    when sp_create(99, 4096, 1, 3) == 0 { sp_ok = 0 }
+    sp_release_sid(99)
     sp_set_used(14, 0)
     sp_reclaim_gen(14, 0)
     when sp_page_at(14, 0) != 0 { sp_ok = 0 }
@@ -3653,6 +3657,229 @@ fn alg_bench_37_chronicle fail {
     ok37 = 1
     when inv37 != 0 || ro37 != 1 || us37 != 0 || cl37 != 1 { ok37 = 0 }
     -> bench_pf(ok37, 37, fail)
+}
+
+
+buf sm38_clip_src 32
+
+fn alg_bench_38_space_mind fail {
+    clip_register()
+    cnt_pre = fr_count()
+    vm_ok = valfs_mount()
+    p_a = valfs_pool_attach(0, valfs_pool_fixed(), 16, 0)
+    sm_ok = space_mind_mount()
+    reg_ok = 0
+    when fr_find(sm_mod_id()) >= 0 && fr_state_of(sm_mod_id()) >= 2 { reg_ok = 1 }
+
+    # Phase 1: Passive multi-source Space boundary capture (ValFS Q-Unit + Clipboard + App Context)
+    ph0 = valfs_path_hash64(810, 910)
+    qw0 = valfs_qunit_write(0, 1, ph0, 2, 5151, 1)
+    o_fs = sm_capture_valfs(0, 17)
+
+    # Seed clipboard buffer with ASCII bytes ("val-space-mind")
+    poke(sm38_clip_src + 0, 118)
+    poke(sm38_clip_src + 1, 97)
+    poke(sm38_clip_src + 2, 108)
+    poke(sm38_clip_src + 3, 45)
+    poke(sm38_clip_src + 4, 115)
+    poke(sm38_clip_src + 5, 109)
+    poke(sm38_clip_src + 6, 0)
+    clip_set(sm38_clip_src, 6)
+    o_cl = sm_capture_clipboard(29)
+    o_ap = sm_capture_app_ctx(42, 707, 43)
+    src_mask = sm_src_mask()
+
+    # Phase 2: Unbounded adaptive-dimension Space evolution (zero hardcoded caps/thresholds)
+    pa1 = sp_page_at(sm_sid(), 1)
+    i = 0
+    loop {
+        when i >= 24 { break }
+        fb_w32(pa1 + (i * 8 + 0) * 4, i * 10)
+        k = 1
+        loop {
+            when k >= 6 { break }
+            fb_w32(pa1 + (i * 8 + k) * 4, 0)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    d1 = sm_analyze_dim(24, 6)
+    r1 = sm_basis_rank()
+
+    i = 0
+    loop {
+        when i >= 24 { break }
+        k = 0
+        loop {
+            when k >= 6 { break }
+            fb_w32(pa1 + (i * 8 + k) * 4, ((i * (37 + k * 29) + k * 53) % 100) * 4)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    d2 = sm_analyze_dim(24, 6)
+    r2 = sm_basis_rank()
+
+    i = 0
+    loop {
+        when i >= 24 { break }
+        fb_w32(pa1 + (i * 8 + 0) * 4, i * 12)
+        k = 1
+        loop {
+            when k >= 6 { break }
+            fb_w32(pa1 + (i * 8 + k) * 4, 0)
+            k = k + 1
+        }
+        i = i + 1
+    }
+    sm_analyze_dim(24, 6)
+    r3 = sm_basis_rank()
+    rk_up = sm_rank_expands()
+    rk_dn = sm_rank_collapses()
+
+    # Phase 3: Cross-context semantic lookup — serial baseline vs Fate CPU+RTX 4090 fused dispatch
+    h_ref = sm_query_baseline(73)
+    base_t = sm_last_base_ticks()
+    a0 = sm_alpha_pct()
+    hf1 = sm_query_fused_round(73)
+    hf2 = sm_query_fused_round(73)
+    hf3 = sm_query_fused_round(73)
+    a3 = sm_alpha_pct()
+    opt_t = sm_last_fused_ticks()
+    gpu_on = sm_gpu_online()
+    fused_ok = 0
+    when gpu_on == 1 && sm_fused_rounds() >= 3 && a3 != a0 { fused_ok = 1 }
+    match_ok = 0
+    when h_ref > 0 && hf1 == h_ref && hf2 == h_ref && hf3 == h_ref { match_ok = 1 }
+
+    # Phase 4: Zero-copy read-only LLM / inf-vein memory view
+    zpa = sm_zcopy_open_view()
+    zsc0 = sm_zcopy_read_score(zpa, 0)
+    zsc1 = sm_zcopy_read_score(zpa, 1)
+    zsc2 = sm_zcopy_read_score(zpa, 2)
+    sm_zcopy_close_view()
+    zcopy_ok = 0
+    when zpa == sp_page_at(sm_sid(), 3) && zsc0 > 0 && zsc1 > 0 && zsc2 > 0 && sm_zcopy_reads() >= 3 { zcopy_ok = 1 }
+
+    # Phase 5: Clean LIFO teardown
+    sm_un = space_mind_unmount()
+    vm_un = valfs_unmount()
+    dereg_ok = 0
+    when fr_find(sm_mod_id()) < 0 && fr_find(valfs_mod_id()) < 0 && fr_count() == cnt_pre { dereg_ok = 1 }
+
+    inv38 = 0
+    when vm_ok != 1 || p_a != 1 || sm_ok != 1 || reg_ok != 1 { inv38 = 1 }
+    when qw0 == 0 || o_fs < 0 || o_cl < 0 || o_ap < 0 || src_mask != 7 { inv38 = 1 }
+    when d1 <= 0 || d2 <= d1 || r1 != 1 || r2 < 6 || r3 != 1 || rk_up < 5 || rk_dn < 5 { inv38 = 1 }
+    when fused_ok != 1 || match_ok != 1 || opt_t >= base_t || zcopy_ok != 1 { inv38 = 1 }
+    when sm_un != 1 || vm_un != 1 || dereg_ok != 1 { inv38 = 1 }
+
+    ro38 = app_last_ro
+    us38 = bench_used()
+    cl38 = app_bg_clean()
+
+    bench_lv("  [38] fate_space_mind src=", src_mask)
+    bench_lv(" d_eff=", d1)
+    bench_lv("->", d2)
+    bench_lv(" rank=", r1)
+    bench_lv("->", r2)
+    bench_lv("->", r3)
+    bench_lv(" fused=", fused_ok)
+    bench_lv(" gpu=", gpu_on)
+    bench_lv(" alpha=", a0)
+    bench_lv("->", a3)
+    bench_lv(" base_t=", base_t)
+    bench_lv(" opt_t=", opt_t)
+    bench_lv(" match=", match_ok)
+    bench_lv(" zcopy=", zcopy_ok)
+    bench_lv(" inv=", inv38)
+    bench_ruc(ro38, us38, cl38)
+
+    ok38 = 1
+    when inv38 != 0 || ro38 != 1 || us38 != 0 || cl38 != 1 { ok38 = 0 }
+    -> bench_pf(ok38, 38, fail)
+}
+
+fn alg_bench_39_ai_fabric fail {
+    disp_gov_init()
+    cnt_pre = fr_count()
+    vm_ok = valfs_mount()
+    p_a = valfs_pool_attach(0, valfs_pool_fixed(), 16, 0)
+    af_ok = ai_fabric_mount()
+    reg_ok = 0
+    when fr_find(aif_mod_id()) >= 0 && fr_state_of(aif_mod_id()) >= 2 { reg_ok = 1 }
+
+    # Phase 1: Shared model base — 3 apps attach with zero duplicate loading
+    m_ok = aif_register_model(0, 7771, 4, 2026)
+    c0 = aif_attach_client(101, 0, 1)
+    c1 = aif_attach_client(102, 0, 0)
+    c2 = aif_attach_client(103, 0, 0)
+    dup = aif_dup_loads()
+    refs = fb_r32(aif_model_desc(0) + 12)
+    shared_ok = 0
+    when c0 >= 0 && c1 >= 0 && c2 >= 0 && refs == 3 && dup == 0 { shared_ok = 1 }
+
+    # Phase 2: Display/VRAM pressure + Space heat shift -> 3-tier hot-migration (VRAM <-> RAM <-> ValFS)
+    aif_apply_disp_pressure(60)
+    aif_set_shard_heat(0, 900)
+    aif_set_shard_heat(1, 500)
+    aif_set_shard_heat(2, 200)
+    aif_set_shard_heat(3, 150)
+    cy1 = aif_fate_migrate_cycle(0)
+    t2_dem = fb_r32(aif_shard_desc(2) + 12)
+    t3_dem = fb_r32(aif_shard_desc(3) + 12)
+
+    # Shift heat to cold shard 3 -> Fate promotes shard 3 back to VRAM & demotes cooler shard
+    aif_set_shard_heat(3, 950)
+    aif_set_shard_heat(1, 200)
+    cy2 = aif_fate_migrate_cycle(0)
+    t3_pro = fb_r32(aif_shard_desc(3) + 12)
+
+    dem = aif_demotions()
+    pro = aif_promotions()
+    mig_ok = 0
+    when cy1 == 1 && cy2 == 1 && t2_dem == aif_tier_valfs() && t3_dem == aif_tier_valfs() && t3_pro == aif_tier_vram() && dem >= 2 && pro >= 1 { mig_ok = 1 }
+    hash_ok = 0
+    when aif_hash_checks() >= 3 && aif_hash_fails() == 0 { hash_ok = 1 }
+
+    # Phase 3: inf-vein dynamic unload & restart recovery from ValFS
+    recov = aif_unload_and_recover(0)
+
+    # Phase 4: Fate hot-tier speedup vs naive ValFS cold reload
+    spd_eq = aif_bench_cold_vs_hot(0)
+    base_t = aif_last_base_ticks()
+    opt_t = aif_last_opt_ticks()
+
+    # Phase 5: Clean LIFO teardown
+    af_un = ai_fabric_unmount()
+    vm_un = valfs_unmount()
+    dereg_ok = 0
+    when fr_find(aif_mod_id()) < 0 && fr_find(valfs_mod_id()) < 0 && fr_count() == cnt_pre { dereg_ok = 1 }
+
+    inv39 = 0
+    when vm_ok != 1 || p_a != 1 || af_ok != 1 || reg_ok != 1 || m_ok != 1 { inv39 = 1 }
+    when shared_ok != 1 || dup != 0 || mig_ok != 1 || hash_ok != 1 || recov != 1 { inv39 = 1 }
+    when spd_eq != 1 || opt_t >= base_t || af_un != 1 || vm_un != 1 || dereg_ok != 1 { inv39 = 1 }
+
+    ro39 = app_last_ro
+    us39 = bench_used()
+    cl39 = app_bg_clean()
+
+    bench_lv("  [39] fate_ai_fabric shared=", shared_ok)
+    bench_lv(" dup=", dup)
+    bench_lv(" dem=", dem)
+    bench_lv(" pro=", pro)
+    bench_lv(" mig_ok=", mig_ok)
+    bench_lv(" hash_ok=", hash_ok)
+    bench_lv(" recov=", recov)
+    bench_lv(" base_t=", base_t)
+    bench_lv(" opt_t=", opt_t)
+    bench_lv(" inv=", inv39)
+    bench_ruc(ro39, us39, cl39)
+
+    ok39 = 1
+    when inv39 != 0 || ro39 != 1 || us39 != 0 || cl39 != 1 { ok39 = 0 }
+    -> bench_pf(ok39, 39, fail)
 }
 
 fn alg_bench {
@@ -4769,6 +4996,8 @@ fn alg_bench {
     fail = alg_bench_35_valfs(fail)
     fail = alg_bench_36_valpkg(fail)
     fail = alg_bench_37_chronicle(fail)
+    fail = alg_bench_38_space_mind(fail)
+    fail = alg_bench_39_ai_fabric(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

@@ -1,8 +1,8 @@
 # Val-OS 技术文档套件
 
-当前 A 测发布版本：**Val-OS v0.1.0-alpha.5**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.6**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
 
-> 代码基线：Val-OS v0.1.0-alpha.5（在 `cbdcc79` 的 `v0.1.0-alpha.4` 自适应维度 `Space` / `ValFS` 与 `[35]` 之上，新增 Wave 语义包就地坍缩存储 `val/valpkg.wave` `[36]`、全局因果快照与时间旅行引擎 `val/chronicle.wave` `[37]`，并将 `fate_bidir` 扩展至 16 槽），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`（Wave v0.1.0-alpha.1）。
+> 代码基线：Val-OS v0.1.0-alpha.6（在 `33d74f2` 的 `v0.1.0-alpha.5` `ValPkg`/`Fate Chronicle` 与 `[36]`–`[37]` 之上，新增系统级高维语义底座 `val/space_mind.wave` `[38]`、原生模型与显存热调度底座 `val/ai_fabric.wave` `[39]`，并完成 `boot_core`/`space`/`surface`/`fate_registry`/`fate_domain`/`opgraph_fate` 六项旧模块动态去硬编码升级），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`（Wave v0.1.0-alpha.1）。
 >
 > 架构基线：内核、Space、Fate、四元与 Wave 工具链保持 100% 纯 Wave，不引入额外“胶囊”抽象；外部语言与指令兼容统一收口为默认未加载的可插拔系统模块 `val/compat.wave`。第 3 层动态代码热特化继续**默认关闭**（`l3_off=1`）。
 >

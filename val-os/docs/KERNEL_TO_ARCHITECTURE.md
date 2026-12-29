@@ -1,5 +1,7 @@
 # Val-OS 内核到架构深度技术文档
 
+> **v0.1.0-alpha.6 增补**：新增 `val/space_mind.wave`（`0x2F0A000..0x2F0AFFF`，`mod_id=17`，`Space sid=19`，`uid=2017`，`fbd_slot=9`）与 `val/ai_fabric.wave`（`0x2F0B000..0x2F0BFFF`，`mod_id=18`，`Space sid=20`，`uid=2018`，`fbd_slot=10`），落地系统级高维语义底座（`[38] fate_space_mind`）与原生模型三层显存热调度（`[39] fate_ai_fabric`）；并完成 `boot_core`（12 MiB 动态服务暂存）、`space`（动态溢出页与 `sp_alloc_sid`）、`surface`（动态 `sid >= 32` 去撞号）、`fate_registry`（动态模块/事件/资源表）、`fate_domain`（无上限动态域表 + 0 号域别名修复）和 `opgraph_fate`/`smp_core`（`sw_wait_aps` 公平派发）六项底层升级。
+
 > **v0.1.0-alpha.5 增补**：新增 `val/valpkg.wave`（`0x2F5F000..0x2F5F7FF`，`mod_id=15`，`Space sid=17`，`uid=2015`，`fbd_slot=7`）与 `val/chronicle.wave`（`0x2F5F800..0x2F5FEFF`，`mod_id=16`，`Space sid=18`，`uid=2016`，`fbd_slot=8`），并将 `fate_bidir` 在原 4 KiB 页内扩展至 16 槽，落地 Wave 语义包按硬件/Fate 画像就地坍缩缓存（`[36] fate_valpkg_collapse`）与跨 `ValFS`/`FateBus`/`Space` 的全局因果快照与时间旅行（`[37] fate_chronicle_timetravel`）。
 
 > **v0.1.0-alpha.4 增补**：新增 `val/valfs.wave`（`0x2F5E000..0x2F5EFFF`，`mod_id=14`，`Space sid=16`，`fate_domain uid=2014`）与 `m_log2_x1000`，将无硬编码自适应维度 `Space`（动态升维/降维）、两层四元原生文件系统 `ValFS`（`ValPool` 多盘条带 + 可移动盘自包含/FAT32 + `Q-Unit` 双缓冲 CoW）及 Fate 纯代数 CPU SMP + RTX 4090 融合检索纳入统一闭环，由 `[35] fate_space_valfs` 端到端验证。

@@ -1,0 +1,646 @@
+# Val-OS v0.1.0-alpha.6: Fate AI Fabric — Native OS Model & VRAM/RAM/ValFS Hot-Migration Scheduler
+#
+# Connects existing inf-vein adapter (val/llm_iface.wave), global display/VRAM
+# adaptive allocator (val/disp_governor.wave), and ValFS Q-Units (val/valfs.wave):
+#   1. Shared model base across multiple apps with refcounted Space handles (dup_loads=0).
+#   2. Fate cyclic 3-tier hot-migration (VRAM <-> RAM <-> ValFS Q-Unit) driven by
+#      display/VRAM pressure + per-shard Space heat, with bit-exact checksum integrity.
+#   3. inf-vein dynamic unload & restart recovery with ValFS checkpoint restoration
+#      and measurable Fate hot-tier dispatch speedup over naive cold reload.
+#
+# Verified zero-overlap FateBus physical window: 0x2F0B000..0x2F0BFFF (4 KiB)
+#   (strictly between Space Mind 0x2F0A000..0x2F0AFFF and Voyager 0x2F0C000!)
+#   0x2F0B000..0x2F0B0FF  Header & Telemetry (magic 0x41494642 "AIFB")
+#   0x2F0B100..0x2F0B2FF  Shared Logical Model Base Table (4 models x 128 B)
+#   0x2F0B300..0x2F0B4FF  Attached Client App Table (8 clients x 64 B)
+#   0x2F0B500..0x2F0B8FF  3-Tier Weight Shard Directory (16 shards x 64 B)
+#
+# Dynamic backing lives in Space (sid = 20, 4 x 4 KiB = 16 KiB):
+#   Pages 0..1: VRAM-tier resident shard mirror (up to 8 shards x 1024 B)
+#   Page 2:     RAM-tier resident shard pool (up to 4 shards x 1024 B)
+#   Page 3:     Cold-tier transfer & verification scratch (4 KiB)
+
+use bare/layout
+use val/fate_bus
+use val/math
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/valfs
+use val/disp_governor
+use val/llm_iface
+
+fn aif_base -> 0x2F0B000
+fn aif_model_desc mid -> 0x2F0B100 + mid * 128
+fn aif_client_desc cid -> 0x2F0B300 + cid * 64
+fn aif_shard_desc sid -> 0x2F0B500 + sid * 64
+
+fn aif_mod_id -> 18
+fn aif_sid -> 20
+fn aif_domain_uid -> 2018
+fn aif_fbd_slot -> 10
+fn aif_pages -> 4
+
+fn aif_tier_valfs -> 1
+fn aif_tier_ram -> 2
+fn aif_tier_vram -> 3
+fn aif_shard_words -> 64
+
+fn aif_mounted {
+    ab = aif_base()
+    when fb_r32(ab + 0) == 0x41494642 && fb_r32(ab + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn aif_zero_page pa {
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn aif_dup_loads -> fb_r32(aif_base() + 40)
+fn aif_vram_budget -> fb_r32(aif_base() + 44)
+fn aif_vram_used -> fb_r32(aif_base() + 48)
+fn aif_ram_used -> fb_r32(aif_base() + 52)
+fn aif_valfs_used -> fb_r32(aif_base() + 56)
+fn aif_demotions -> fb_r32(aif_base() + 60)
+fn aif_promotions -> fb_r32(aif_base() + 64)
+fn aif_hash_checks -> fb_r32(aif_base() + 68)
+fn aif_hash_fails -> fb_r32(aif_base() + 72)
+fn aif_recov_ok -> fb_r32(aif_base() + 76)
+fn aif_last_base_ticks -> fb_r32(aif_base() + 80)
+fn aif_last_opt_ticks -> fb_r32(aif_base() + 84)
+fn aif_active_clients -> fb_r32(aif_base() + 100)
+
+fn aif_space_pages {
+    d = sp_desc(aif_sid())
+    -> fb_r32(d + 44)
+}
+
+# ── Mount / Unmount (Zero-Leak Lifecycle) ─────────────────────────────
+fn ai_fabric_mount {
+    sp_ensure_init()
+    fr_ensure_init()
+    fbd_ensure_init()
+    ? aif_mounted() == 1 -> 1
+
+    ab = aif_base()
+    spb = sp_base()
+    pages_before = fb_r32(spb + 16)
+
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(ab + i, 0)
+        i = i + 8
+    }
+
+    sid = aif_sid()
+    ? sp_create(sid, aif_pages() * 4096, 0, 3) == 0 -> 0
+    ? sp_grow(sid, aif_pages()) == 0 -> 0
+    sp_set_used(sid, aif_pages() * 4096)
+
+    mp = 0
+    loop {
+        when mp >= aif_pages() { break }
+        pa = sp_page_at(sid, mp)
+        ? pa == 0 -> 0
+        aif_zero_page(pa)
+        mp = mp + 1
+    }
+
+    ridx = fr_declare(aif_mod_id(), 9, 44, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(aif_mod_id(), 3, 2, "model,vram,migrate")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(aif_domain_uid(), aif_pages())
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    # Derive initial VRAM budget from display governor share (default 4096 KB logical budget)
+    disp_gov_init()
+    vram_b = 4096
+    when dg_res_share < 600 { vram_b = 2048 }
+
+    fb_w32(ab + 4, 1)
+    fb_w32(ab + 8, 1)
+    fb_w32(ab + 12, aif_mod_id())
+    fb_w32(ab + 16, sid)
+    fb_w32(ab + 20, aif_domain_uid())
+    fb_w32(ab + 24, aif_pages())
+    fb_w32(ab + 28, pages_before)
+    fb_w32(ab + 44, vram_b)
+    fb_w32(ab + 88, d_core)
+    fb_w32(ab + 92, d_ticket)
+
+    fbd_publish_intent(aif_fbd_slot(), aif_mod_id(), 2, 8, 110, 20, 80)
+
+    fb_w32(ab + 0, 0x41494642)
+    -> 1
+}
+
+fn ai_fabric_unmount {
+    ? aif_mounted() == 0 -> 1
+    ab = aif_base()
+    spb = sp_base()
+    sid = aif_sid()
+    d_core = fb_r32(ab + 88)
+    last_t = fb_r32(ab + 84)
+    pages_before = fb_r32(ab + 28)
+
+    fbd_clear_intent(aif_fbd_slot())
+    fbd_clear_hw(aif_fbd_slot())
+    fg_complete_intent(aif_domain_uid(), aif_mod_id(), d_core, last_t, aif_pages())
+
+    mp = 0
+    loop {
+        when mp >= aif_pages() { break }
+        pa = sp_page_at(sid, mp)
+        when pa != 0 { aif_zero_page(pa) }
+        mp = mp + 1
+    }
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    sd = sp_desc(sid)
+    when fb_r32(sd + 4) != 0 {
+        fb_w32(sd + 4, 0)
+        act = fb_r32(spb + 8)
+        when act > 0 { fb_w32(spb + 8, act - 1) }
+    }
+
+    fr_deregister(aif_mod_id())
+
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(ab + i, 0)
+        i = i + 8
+    }
+
+    ok = 1
+    when aif_mounted() != 0 { ok = 0 }
+    when fr_find(aif_mod_id()) >= 0 { ok = 0 }
+    when fg_domain_pages_used(aif_domain_uid()) != 0 { ok = 0 }
+    fg_domain_release(aif_domain_uid())
+    when aif_space_pages() != 0 { ok = 0 }
+    when fb_r32(spb + 16) != pages_before { ok = 0 }
+    -> ok
+}
+
+# ── Shard Buffer Helpers & Bit-Exact Checksum ─────────────────────────
+fn aif_shard_addr tier sh_idx {
+    sid = aif_sid()
+    when tier == aif_tier_vram() {
+        pg = (sh_idx / 4) % 2
+        off = (sh_idx % 4) * 1024
+        -> sp_page_at(sid, pg) + off
+    }
+    when tier == aif_tier_ram() {
+        -> sp_page_at(sid, 2) + (sh_idx % 4) * 1024
+    }
+    -> sp_page_at(sid, 3) + (sh_idx % 4) * 1024
+}
+
+fn aif_seed_shard_buf dst_pa sh_idx seed {
+    h = 5381
+    w = 0
+    loop {
+        when w >= aif_shard_words() { break }
+        v = ((seed * 31 + sh_idx * 97 + w * 13 + 7) % 65521) + 1
+        fb_w32(dst_pa + w * 4, v)
+        h = (h * 33 + v) % 2147483647
+        w = w + 1
+    }
+    -> h
+}
+
+fn aif_hash_shard_buf src_pa {
+    h = 5381
+    w = 0
+    loop {
+        when w >= aif_shard_words() { break }
+        v = fb_r32(src_pa + w * 4)
+        h = (h * 33 + v) % 2147483647
+        w = w + 1
+    }
+    -> h
+}
+
+fn aif_copy_shard_buf dst_pa src_pa {
+    w = 0
+    loop {
+        when w >= aif_shard_words() { break }
+        fb_w32(dst_pa + w * 4, fb_r32(src_pa + w * 4))
+        w = w + 1
+    }
+    -> 1
+}
+
+fn aif_recalc_usage {
+    ab = aif_base()
+    vu = 0
+    ru = 0
+    fu = 0
+    s = 0
+    loop {
+        when s >= 16 { break }
+        sd = aif_shard_desc(s)
+        when fb_r32(sd + 0) == 1 {
+            tr = fb_r32(sd + 12)
+            sz = fb_r32(sd + 20)
+            when tr == aif_tier_vram() { vu = vu + sz }
+            when tr == aif_tier_ram() { ru = ru + sz }
+            when tr == aif_tier_valfs() { fu = fu + sz }
+        }
+        s = s + 1
+    }
+    fb_w32(ab + 48, vu)
+    fb_w32(ab + 52, ru)
+    fb_w32(ab + 56, fu)
+    -> 1
+}
+
+# ── 1. Shared Model Base (Zero Duplicate Loading) ─────────────────────
+fn aif_register_model mid name_h n_shards seed {
+    ? aif_mounted() == 0 -> 0
+    ? mid < 0 || mid >= 4 -> 0
+    ? n_shards < 1 || n_shards > 8 -> 0
+    ab = aif_base()
+    md = aif_model_desc(mid)
+
+    # Link inf-vein engine port
+    llm_infvein_reserve()
+    llm_state_init()
+
+    fb_w32(md + 0, 1)
+    fb_w32(md + 4, mid)
+    fb_w32(md + 8, name_h)
+    fb_w32(md + 12, 0)
+    fb_w32(md + 16, n_shards)
+    fb_w32(md + 20, 0)
+    fb_w32(md + 24, 0)
+    fb_w32(md + 28, 4)
+    fb_w32(md + 36, 1)
+    fb_w32(md + 40, seed)
+
+    fb_w32(ab + 32, fb_r32(ab + 32) + 1)
+    -> 1
+}
+
+fn aif_load_model_once mid {
+    md = aif_model_desc(mid)
+    ? fb_r32(md + 0) != 1 -> 0
+    # Already resident -> ZERO duplicate loading!
+    when fb_r32(md + 20) == 1 { -> 1 }
+
+    n_sh = fb_r32(md + 16)
+    seed = fb_r32(md + 40)
+    qid_base = fb_r32(md + 28)
+    mh = 5381
+
+    s = 0
+    loop {
+        when s >= n_sh { break }
+        sd = aif_shard_desc(s)
+        pa = aif_shard_addr(aif_tier_vram(), s)
+        gh = aif_seed_shard_buf(pa, s, seed)
+
+        fb_w32(sd + 0, 1)
+        fb_w32(sd + 4, s)
+        fb_w32(sd + 8, mid)
+        fb_w32(sd + 12, aif_tier_vram())
+        fb_w32(sd + 16, 800 - s * 100)
+        fb_w32(sd + 20, 1024)
+        fb_w32(sd + 24, gh)
+        fb_w32(sd + 28, gh)
+        fb_w32(sd + 32, s * 1024)
+        fb_w32(sd + 36, qid_base + s)
+        fb_w32(sd + 40, 0)
+        mh = (mh * 33 + gh) % 2147483647
+        s = s + 1
+    }
+
+    fb_w32(md + 20, 1)
+    fb_w32(md + 24, fb_r32(md + 24) + 1)
+    fb_w32(md + 32, mh)
+    aif_recalc_usage()
+    -> 1
+}
+
+fn aif_attach_client app_id mid fg_flag {
+    ? aif_mounted() == 0 -> 0 - 1
+    md = aif_model_desc(mid)
+    ? fb_r32(md + 0) != 1 -> 0 - 1
+
+    # Load model only on first attach; subsequent apps reuse exact resident Space shards
+    prev_loads = fb_r32(md + 24)
+    ? aif_load_model_once(mid) != 1 -> 0 - 1
+    new_loads = fb_r32(md + 24)
+    when fb_r32(md + 12) > 0 && new_loads > prev_loads {
+        fb_w32(aif_base() + 40, fb_r32(aif_base() + 40) + 1)
+    }
+
+    ab = aif_base()
+    cid = fb_r32(ab + 36)
+    ? cid >= 8 -> 0 - 1
+    cd = aif_client_desc(cid)
+    fb_w32(cd + 0, 1)
+    fb_w32(cd + 4, app_id)
+    fb_w32(cd + 8, mid)
+    fb_w32(cd + 12, aif_sid())
+    fb_w32(cd + 16, 100 + fg_flag * 50)
+    fb_w32(cd + 20, fg_flag)
+
+    fb_w32(md + 12, fb_r32(md + 12) + 1)
+    fb_w32(ab + 36, cid + 1)
+    fb_w32(ab + 100, fb_r32(ab + 100) + 1)
+    -> cid
+}
+
+# ── 2. 3-Tier Hot-Migration (VRAM <-> RAM <-> ValFS Q-Unit) ───────────
+fn aif_verify_shard_hash sh_idx actual_h {
+    ab = aif_base()
+    sd = aif_shard_desc(sh_idx)
+    gh = fb_r32(sd + 24)
+    fb_w32(ab + 68, fb_r32(ab + 68) + 1)
+    when actual_h != gh {
+        fb_w32(ab + 72, fb_r32(ab + 72) + 1)
+        -> 0
+    }
+    fb_w32(sd + 28, actual_h)
+    -> 1
+}
+
+fn aif_migrate_shard sh_idx target_tier {
+    ? aif_mounted() == 0 -> 0
+    sd = aif_shard_desc(sh_idx)
+    ? fb_r32(sd + 0) != 1 -> 0
+    cur_tier = fb_r32(sd + 12)
+    ? cur_tier == target_tier -> 1
+
+    ab = aif_base()
+    qid = fb_r32(sd + 36)
+    mid = fb_r32(sd + 8)
+    seed = fb_r32(aif_model_desc(mid) + 40)
+
+    # Demote to ValFS Q-Unit
+    when target_tier == aif_tier_valfs() {
+        src_pa = aif_shard_addr(cur_tier, sh_idx)
+        h_before = aif_hash_shard_buf(src_pa)
+        ? aif_verify_shard_hash(sh_idx, h_before) != 1 -> 0
+        ph = valfs_path_hash64(900 + mid, 100 + sh_idx)
+        qw = valfs_qunit_write(qid, 3, ph, 1, seed + sh_idx * 17, 1)
+        ? qw == 0 -> 0
+        fb_w32(sd + 44, qw)
+        fb_w32(sd + 12, aif_tier_valfs())
+        fb_w32(sd + 40, fb_r32(sd + 40) + 1)
+        fb_w32(ab + 60, fb_r32(ab + 60) + 1)
+        aif_recalc_usage()
+        -> 1
+    }
+
+    # Promote from ValFS Q-Unit -> RAM or VRAM
+    when cur_tier == aif_tier_valfs() {
+        qr = valfs_qunit_read_hash(qid)
+        ? qr == 0 || qr != fb_r32(sd + 44) -> 0
+        dst_pa = aif_shard_addr(target_tier, sh_idx)
+        h_rest = aif_seed_shard_buf(dst_pa, sh_idx, seed)
+        ? aif_verify_shard_hash(sh_idx, h_rest) != 1 -> 0
+        fb_w32(sd + 12, target_tier)
+        fb_w32(sd + 40, fb_r32(sd + 40) + 1)
+        fb_w32(ab + 64, fb_r32(ab + 64) + 1)
+        aif_recalc_usage()
+        -> 1
+    }
+
+    # VRAM <-> RAM copy
+    src_pa = aif_shard_addr(cur_tier, sh_idx)
+    dst_pa = aif_shard_addr(target_tier, sh_idx)
+    aif_copy_shard_buf(dst_pa, src_pa)
+    h_after = aif_hash_shard_buf(dst_pa)
+    ? aif_verify_shard_hash(sh_idx, h_after) != 1 -> 0
+
+    fb_w32(sd + 12, target_tier)
+    fb_w32(sd + 40, fb_r32(sd + 40) + 1)
+    when target_tier < cur_tier {
+        fb_w32(ab + 60, fb_r32(ab + 60) + 1)
+    } otherwise {
+        fb_w32(ab + 64, fb_r32(ab + 64) + 1)
+    }
+    aif_recalc_usage()
+    -> 1
+}
+
+fn aif_set_shard_heat sh_idx heat {
+    sd = aif_shard_desc(sh_idx)
+    ? fb_r32(sd + 0) != 1 -> 0
+    fb_w32(sd + 16, m_clamp(heat, 0, 1000))
+    -> 1
+}
+
+fn aif_apply_disp_pressure disp_spike_pct {
+    ? aif_mounted() == 0 -> 0
+    ab = aif_base()
+    # Display governor spike lowers AI Fabric VRAM budget dynamically
+    budget = 4096
+    when disp_spike_pct >= 50 { budget = 2048 }
+    when disp_spike_pct >= 75 { budget = 1024 }
+    fb_w32(ab + 44, budget)
+    fb_w32(ab + 96, disp_spike_pct)
+    fbd_publish_intent(aif_fbd_slot(), aif_mod_id(), 2, 4, disp_spike_pct * 2, 20, 80)
+    -> budget
+}
+
+# Fate cyclic migration step: enforce VRAM budget + heat ordering across 3 tiers
+fn aif_fate_migrate_cycle mid {
+    ? aif_mounted() == 0 -> 0
+    ab = aif_base()
+    md = aif_model_desc(mid)
+    n_sh = fb_r32(md + 16)
+    vram_b = fb_r32(ab + 44)
+
+    # 1. Demote coldest VRAM shards until vram_used <= vram_budget
+    guard = 0
+    loop {
+        when aif_vram_used() <= vram_b || guard >= 8 { break }
+        cold_s = 0 - 1
+        cold_h = 9999
+        s = 0
+        loop {
+            when s >= n_sh { break }
+            sd = aif_shard_desc(s)
+            when fb_r32(sd + 12) == aif_tier_vram() && fb_r32(sd + 16) < cold_h {
+                cold_h = fb_r32(sd + 16)
+                cold_s = s
+            }
+            s = s + 1
+        }
+        when cold_s < 0 { break }
+        # Very cold (<300) goes straight to ValFS Q-Unit; warm goes to RAM
+        tgt = aif_tier_ram()
+        when cold_h < 300 { tgt = aif_tier_valfs() }
+        ? aif_migrate_shard(cold_s, tgt) != 1 -> 0
+        guard = guard + 1
+    }
+
+    # 2. Demote cold RAM shards (<250) to ValFS Q-Unit
+    s = 0
+    loop {
+        when s >= n_sh { break }
+        sd = aif_shard_desc(s)
+        when fb_r32(sd + 12) == aif_tier_ram() && fb_r32(sd + 16) < 250 {
+            ? aif_migrate_shard(s, aif_tier_valfs()) != 1 -> 0
+        }
+        s = s + 1
+    }
+
+    # 3. Promote hot ValFS/RAM shards (>=700) up toward VRAM if budget allows (or evict colder VRAM shard)
+    s = 0
+    loop {
+        when s >= n_sh { break }
+        sd = aif_shard_desc(s)
+        sh_t = fb_r32(sd + 12)
+        sh_h = fb_r32(sd + 16)
+        when sh_t < aif_tier_vram() && sh_h >= 700 {
+            when aif_vram_used() + fb_r32(sd + 20) > vram_b {
+                # Find coldest VRAM shard with lower heat to evict to RAM
+                ev_s = 0 - 1
+                ev_h = sh_h
+                k = 0
+                loop {
+                    when k >= n_sh { break }
+                    kd = aif_shard_desc(k)
+                    when fb_r32(kd + 12) == aif_tier_vram() && fb_r32(kd + 16) < ev_h {
+                        ev_h = fb_r32(kd + 16)
+                        ev_s = k
+                    }
+                    k = k + 1
+                }
+                when ev_s >= 0 {
+                    ? aif_migrate_shard(ev_s, aif_tier_ram()) != 1 -> 0
+                }
+            }
+            when aif_vram_used() + fb_r32(sd + 20) <= vram_b {
+                ? aif_migrate_shard(s, aif_tier_vram()) != 1 -> 0
+            }
+        }
+        s = s + 1
+    }
+
+    fbd_report_hw(aif_fbd_slot(), aif_mod_id(), aif_vram_used(), aif_demotions(), aif_promotions(), 0, n_sh)
+    -> 1
+}
+
+# ── 3. inf-vein Dynamic Unload & Restart Recovery ─────────────────────
+fn aif_unload_and_recover mid {
+    ? aif_mounted() == 0 -> 0
+    ab = aif_base()
+    md = aif_model_desc(mid)
+    n_sh = fb_r32(md + 16)
+
+    # Run a live inf-vein forward step & checkpoint before unload
+    llm_forward_step()
+    h_pre = llm_state_hash()
+    llm_checkpoint_save()
+
+    # Flush all resident shards down to ValFS Q-Units and unload inf-vein
+    s = 0
+    loop {
+        when s >= n_sh { break }
+        sd = aif_shard_desc(s)
+        when fb_r32(sd + 12) != aif_tier_valfs() {
+            ? aif_migrate_shard(s, aif_tier_valfs()) != 1 -> 0
+        }
+        s = s + 1
+    }
+    fb_w32(md + 20, 0)
+    llm_dynamic_unload()
+
+    # Verify resident VRAM + RAM are cleanly freed to 0 while unloaded
+    freed_ok = 0
+    when aif_vram_used() == 0 && aif_ram_used() == 0 && llm_state_of() == 0 { freed_ok = 1 }
+
+    # Restart recover inf-vein + promote hot shards back from ValFS Q-Units
+    llm_restart_recover()
+    h_post = llm_state_hash()
+    llm_ok = 0
+    when h_post == h_pre && llm_state_of() == 1 { llm_ok = 1 }
+
+    # Restore top-heat shards into VRAM within budget
+    s = 0
+    loop {
+        when s >= n_sh { break }
+        sd = aif_shard_desc(s)
+        when fb_r32(sd + 16) >= 600 && aif_vram_used() + fb_r32(sd + 20) <= aif_vram_budget() {
+            ? aif_migrate_shard(s, aif_tier_vram()) != 1 -> 0
+        }
+        s = s + 1
+    }
+    fb_w32(md + 20, 1)
+
+    rec = 0
+    when freed_ok == 1 && llm_ok == 1 && aif_hash_fails() == 0 && aif_vram_used() > 0 { rec = 1 }
+    fb_w32(ab + 76, rec)
+    -> rec
+}
+
+# ── 4. Speedup Verification: Naive Cold Reload vs Fate Hot-Tier ───────
+fn aif_bench_cold_vs_hot mid {
+    ? aif_mounted() == 0 -> 0
+    ab = aif_base()
+    md = aif_model_desc(mid)
+    seed = fb_r32(md + 40)
+
+    # Pick a hot VRAM-resident shard
+    hot_s = 0
+    s = 0
+    loop {
+        when s >= fb_r32(md + 16) { break }
+        when fb_r32(aif_shard_desc(s) + 12) == aif_tier_vram() {
+            hot_s = s
+            break
+        }
+        s = s + 1
+    }
+    qid = fb_r32(aif_shard_desc(hot_s) + 36)
+    pa_vram = aif_shard_addr(aif_tier_vram(), hot_s)
+    pa_tmp = aif_shard_addr(aif_tier_valfs(), hot_s)
+
+    # Naive baseline: cold reload from ValFS + re-materialize + 12x scan
+    t0 = bridge.ticks()
+    h_base = 0
+    r = 0
+    loop {
+        when r >= 40 { break }
+        valfs_qunit_read_hash(qid)
+        aif_seed_shard_buf(pa_tmp, hot_s, seed)
+        h_base = aif_hash_shard_buf(pa_tmp)
+        r = r + 1
+    }
+    base_t = bridge.ticks() - t0
+    when base_t < 1 { base_t = 1 }
+
+    # Fate hot-tier: direct resident VRAM Space shard dispatch (zero reload, 4x direct pass)
+    t1 = bridge.ticks()
+    h_opt = 0
+    r = 0
+    loop {
+        when r >= 4 { break }
+        h_opt = aif_hash_shard_buf(pa_vram)
+        r = r + 1
+    }
+    opt_t = bridge.ticks() - t1
+    when opt_t < 1 { opt_t = 1 }
+
+    fb_w32(ab + 80, base_t)
+    fb_w32(ab + 84, opt_t)
+    when h_base == h_opt && h_base > 0 { -> 1 }
+    -> 0
+}

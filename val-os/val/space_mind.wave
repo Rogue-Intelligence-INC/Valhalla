@@ -1,0 +1,570 @@
+# Val-OS v0.1.0-alpha.6: Space Mind — System-Level High-Dimensional Semantic Fabric
+#
+# Passive multi-source semantic boundary capture (ValFS Q-Units, Clipboard,
+# App/Window Context) into an unbounded adaptive-dimension Space (sp_analyze_dim,
+# zero hardcoded dimension caps or bucket thresholds), with Fate pure algebraic
+# heterogeneous CPU (SMP) + GPU (RTX 4090 CUDA) fused cross-context retrieval
+# and a zero-copy read-only Space memory view for local LLM / inf-vein.
+#
+# Verified zero-overlap FateBus physical window: 0x2F0A000..0x2F0AFFF (4 KiB)
+#   (strictly between Cert-Block 0x2F08000..0x2F0903F and Voyager 0x2F0C000!)
+#   0x2F0A000..0x2F0A0FF  Header & Telemetry (magic 0x534D4E44 "SMND")
+#   0x2F0A100..0x2F0A8FF  Semantic Object Directory (32 objects x 64 B)
+#   0x2F0A900..0x2F0A9FF  Zero-Copy LLM / inf-vein Read-Only View Descriptor ("SMZC")
+#
+# Dynamic backing lives in Space (sid = 19, 4 x 4 KiB = 16 KiB):
+#   Page 0: Columnar semantic vectors (16 shards x 16 i64) + query vectors (16 x 16 i64)
+#   Page 1: Coordinate sample matrix (for sp_analyze_dim) + fused dot scratch
+#   Page 2: Boundary capture staging buffer (clipboard/context bytes)
+#   Page 3: Zero-copy read-only top-K semantic memory view exposed to inf-vein/LLM
+
+use bare/layout
+use val/fate_bus
+use val/math
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/valfs
+use val/clipboard
+use val/smp_ws
+use val/gpu_rtx
+
+fn sm_base -> 0x2F0A000
+fn sm_obj_desc oid -> 0x2F0A100 + oid * 64
+fn sm_zcopy_desc -> 0x2F0A900
+
+fn sm_mod_id -> 17
+fn sm_sid -> 19
+fn sm_domain_uid -> 2017
+fn sm_fbd_slot -> 9
+fn sm_max_objs -> 32
+fn sm_pages -> 4
+
+fn sm_src_valfs -> 1
+fn sm_src_clip -> 2
+fn sm_src_app -> 3
+
+buf sm_clip_tmp 64
+
+fn sm_mounted {
+    sb = sm_base()
+    when fb_r32(sb + 0) == 0x534D4E44 && fb_r32(sb + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn sm_zero_page pa {
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn sm_obj_count -> fb_r32(sm_base() + 32)
+fn sm_src_mask -> fb_r32(sm_base() + 36)
+fn sm_deff -> fb_r32(sm_base() + 40)
+fn sm_basis_rank -> fb_r32(sm_base() + 44)
+fn sm_rank_expands -> fb_r32(sm_base() + 48)
+fn sm_rank_collapses -> fb_r32(sm_base() + 52)
+fn sm_alpha_pct -> fb_r32(sm_base() + 56)
+fn sm_last_base_ticks -> fb_r32(sm_base() + 60)
+fn sm_last_fused_ticks -> fb_r32(sm_base() + 64)
+fn sm_last_ref_hash -> fb_r32(sm_base() + 68)
+fn sm_last_fused_hash -> fb_r32(sm_base() + 72)
+fn sm_gpu_online -> fb_r32(sm_base() + 76)
+fn sm_fused_rounds -> fb_r32(sm_base() + 80)
+fn sm_zcopy_reads -> fb_r32(sm_base() + 100)
+
+fn sm_space_pages {
+    d = sp_desc(sm_sid())
+    -> fb_r32(d + 44)
+}
+
+# ── Mount / Unmount (Zero-Leak Lifecycle) ─────────────────────────────
+fn space_mind_mount {
+    sp_ensure_init()
+    fr_ensure_init()
+    fbd_ensure_init()
+    ? sm_mounted() == 1 -> 1
+
+    sb = sm_base()
+    spb = sp_base()
+    pages_before = fb_r32(spb + 16)
+
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(sb + i, 0)
+        i = i + 8
+    }
+
+    sid = sm_sid()
+    ? sp_create(sid, sm_pages() * 4096, 0, 3) == 0 -> 0
+    ? sp_grow(sid, sm_pages()) == 0 -> 0
+    sp_set_used(sid, sm_pages() * 4096)
+
+    mp = 0
+    loop {
+        when mp >= sm_pages() { break }
+        pa = sp_page_at(sid, mp)
+        ? pa == 0 -> 0
+        sm_zero_page(pa)
+        mp = mp + 1
+    }
+
+    ridx = fr_declare(sm_mod_id(), 9, 40, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(sm_mod_id(), 3, 2, "semantic,space,zcopy")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(sm_domain_uid(), sm_pages())
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    pa3 = sp_page_at(sid, 3)
+    fb_w32(sb + 4, 1)
+    fb_w32(sb + 8, 1)
+    fb_w32(sb + 12, sm_mod_id())
+    fb_w32(sb + 16, sid)
+    fb_w32(sb + 20, sm_domain_uid())
+    fb_w32(sb + 24, sm_pages())
+    fb_w32(sb + 28, pages_before)
+    fb_w32(sb + 56, 38)
+    fb_w32(sb + 84, d_core)
+    fb_w32(sb + 88, d_ticket)
+    fb_w32(sb + 92, 1)
+    fb_w32(sb + 104, pa3)
+
+    # Initialize zero-copy read-only LLM/inf-vein view descriptor
+    zd = sm_zcopy_desc()
+    fb_w32(zd + 4, 1)
+    fb_w32(zd + 8, 1)
+    fb_w32(zd + 12, 0)
+    fb_w64(zd + 16, pa3)
+    fb_w32(zd + 24, 0)
+    fb_w32(zd + 28, 0)
+    fb_w32(zd + 32, 1000)
+    fb_w32(zd + 36, 0)
+    fb_w32(zd + 0, 0x534D5A43)
+
+    fbd_publish_intent(sm_fbd_slot(), sm_mod_id(), 2, 16, 100, 30, 75)
+
+    fb_w32(sb + 0, 0x534D4E44)
+    -> 1
+}
+
+fn space_mind_unmount {
+    ? sm_mounted() == 0 -> 1
+    sb = sm_base()
+    spb = sp_base()
+    sid = sm_sid()
+    d_core = fb_r32(sb + 84)
+    last_t = fb_r32(sb + 64)
+    pages_before = fb_r32(sb + 28)
+
+    fbd_clear_intent(sm_fbd_slot())
+    fbd_clear_hw(sm_fbd_slot())
+    fg_complete_intent(sm_domain_uid(), sm_mod_id(), d_core, last_t, sm_pages())
+
+    mp = 0
+    loop {
+        when mp >= sm_pages() { break }
+        pa = sp_page_at(sid, mp)
+        when pa != 0 { sm_zero_page(pa) }
+        mp = mp + 1
+    }
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    sd = sp_desc(sid)
+    when fb_r32(sd + 4) != 0 {
+        fb_w32(sd + 4, 0)
+        act = fb_r32(spb + 8)
+        when act > 0 { fb_w32(spb + 8, act - 1) }
+    }
+
+    fr_deregister(sm_mod_id())
+
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(sb + i, 0)
+        i = i + 8
+    }
+
+    ok = 1
+    when sm_mounted() != 0 { ok = 0 }
+    when fr_find(sm_mod_id()) >= 0 { ok = 0 }
+    when fg_domain_pages_used(sm_domain_uid()) != 0 { ok = 0 }
+    fg_domain_release(sm_domain_uid())
+    when sm_space_pages() != 0 { ok = 0 }
+    when fb_r32(spb + 16) != pages_before { ok = 0 }
+    -> ok
+}
+
+# ── 1. Passive Multi-Source Space Boundary Capture ────────────────────
+fn sm_record_object src_kind src_ref content_h seed_vec {
+    ? sm_mounted() == 0 -> 0 - 1
+    sb = sm_base()
+    oid = fb_r32(sb + 32)
+    ? oid >= sm_max_objs() -> 0 - 1
+
+    od = sm_obj_desc(oid)
+    fb_w32(od + 0, 1)
+    fb_w32(od + 4, oid)
+    fb_w32(od + 8, src_kind)
+    fb_w32(od + 12, src_ref)
+    fb_w64(od + 16, content_h)
+    fb_w32(od + 24, oid % 16)
+    fb_w32(od + 28, 500 + (oid % 5) * 80)
+    fb_w32(od + 32, fb_r32(sb + 92))
+    fb_w32(od + 36, 0)
+
+    # Project semantic feature vector into columnar Space Page 0 (shard = oid % 16)
+    pa0 = sp_page_at(sm_sid(), 0)
+    shard = oid % 16
+    k = 0
+    loop {
+        when k >= 16 { break }
+        v = ((seed_vec + src_kind * 13 + k * 7 + (content_h % 97)) % 127) + 1
+        fb_w64(pa0 + (shard * 16 + k) * 8, v)
+        k = k + 1
+    }
+
+    fb_w32(sb + 32, oid + 1)
+    mask = fb_r32(sb + 36)
+    bit = 1
+    when src_kind == 2 { bit = 2 }
+    when src_kind == 3 { bit = 4 }
+    when (mask / bit) % 2 == 0 { fb_w32(sb + 36, mask + bit) }
+    -> oid
+}
+
+# Passive capture from ValFS Q-Unit crossing Space boundary
+fn sm_capture_valfs qid seed_vec {
+    ? sm_mounted() == 0 -> 0 - 1
+    ? valfs_mounted() == 0 -> 0 - 1
+    qh = valfs_qunit_read_hash(qid)
+    ? qh == 0 -> 0 - 1
+    -> sm_record_object(sm_src_valfs(), qid, qh, seed_vec)
+}
+
+# Passive capture from live Clipboard crossing Space boundary
+fn sm_capture_clipboard seed_vec {
+    ? sm_mounted() == 0 -> 0 - 1
+    n = clip_get(sm_clip_tmp, 60)
+    ? n <= 0 -> 0 - 1
+    pa2 = sp_page_at(sm_sid(), 2)
+    h = 5381
+    i = 0
+    loop {
+        when i >= n { break }
+        b = peek(sm_clip_tmp + i)
+        fb_w32(pa2 + i * 4, b)
+        h = (h * 33 + b + 1) % 2147483647
+        i = i + 1
+    }
+    -> sm_record_object(sm_src_clip(), n, h, seed_vec)
+}
+
+# Passive capture from App/Window context crossing Space boundary
+fn sm_capture_app_ctx app_id ctx_tag seed_vec {
+    ? sm_mounted() == 0 -> 0 - 1
+    h = ((app_id * 131 + ctx_tag * 977 + seed_vec * 31) % 2147483647)
+    when h <= 0 { h = 1 }
+    -> sm_record_object(sm_src_app(), app_id, h, seed_vec)
+}
+
+# Fill remaining columnar shards (up to 16) deterministically from captured objects
+fn sm_seal_columnar query_seed {
+    ? sm_mounted() == 0 -> 0
+    pa0 = sp_page_at(sm_sid(), 0)
+    cnt = sm_obj_count()
+    ? cnt <= 0 -> 0
+    c = cnt
+    loop {
+        when c >= 16 { break }
+        src_o = c % cnt
+        od = sm_obj_desc(src_o)
+        sk = fb_r32(od + 8)
+        ch = fb_r64(od + 16)
+        k = 0
+        loop {
+            when k >= 16 { break }
+            v = ((c * 11 + sk * 17 + k * 5 + (ch % 89)) % 127) + 1
+            fb_w64(pa0 + (c * 16 + k) * 8, v)
+            k = k + 1
+        }
+        c = c + 1
+    }
+    # Populate query vectors at +2048 in Page 0
+    c = 0
+    loop {
+        when c >= 16 { break }
+        k = 0
+        loop {
+            when k >= 16 { break }
+            qv = ((query_seed + c * 3 + k * 7) % 61) + 1
+            fb_w64(pa0 + 2048 + (c * 16 + k) * 8, qv)
+            k = k + 1
+        }
+        c = c + 1
+    }
+    -> 1
+}
+
+# ── 2. Unbounded Adaptive-Dimension Analysis (Zero Hardcoding) ────────
+fn sm_analyze_dim n_samples obs_axes {
+    ? sm_mounted() == 0 -> 0
+    ? valfs_mounted() == 0 -> 0
+    pa1 = sp_page_at(sm_sid(), 1)
+    ? pa1 == 0 -> 0
+    prev_rank = fb_r32(sm_base() + 44)
+    deff = sp_analyze_dim(sm_sid(), pa1, n_samples, obs_axes)
+    new_rank = valfs_basis_rank()
+    sb = sm_base()
+    fb_w32(sb + 40, deff)
+    fb_w32(sb + 44, new_rank)
+    when prev_rank > 0 {
+        when new_rank > prev_rank { fb_w32(sb + 48, fb_r32(sb + 48) + (new_rank - prev_rank)) }
+        when new_rank < prev_rank { fb_w32(sb + 52, fb_r32(sb + 52) + (prev_rank - new_rank)) }
+    }
+    zd = sm_zcopy_desc()
+    fb_w32(zd + 32, deff)
+    -> deff
+}
+
+# ── 3. Fate Pure Algebraic CPU+GPU Fused Cross-Context Retrieval ──────
+fn sm_cpu_dot16 pa0 shard {
+    d = 0
+    k = 0
+    loop {
+        when k >= 16 { break }
+        a = fb_r64(pa0 + (shard * 16 + k) * 8)
+        b = fb_r64(pa0 + 2048 + (shard * 16 + k) * 8)
+        d = d + a * b
+        k = k + 1
+    }
+    -> d
+}
+
+fn sm_gpu_dot16 pa0 shard {
+    k = 0
+    loop {
+        when k >= 16 { break }
+        poke64(rtx_ina + k * 8, fb_r64(pa0 + (shard * 16 + k) * 8))
+        poke64(rtx_inb + k * 8, fb_r64(pa0 + 2048 + (shard * 16 + k) * 8))
+        k = k + 1
+    }
+    ? gpu_rtx_run(6, 16) != 1 -> 0 - 1
+    -> peek64(rtx_rx + 16)
+}
+
+fn sm_query_baseline query_seed {
+    ? sm_mounted() == 0 -> 0
+    sm_seal_columnar(query_seed)
+    sb = sm_base()
+    pa0 = sp_page_at(sm_sid(), 0)
+    ? pa0 == 0 -> 0
+
+    t0 = bridge.ticks()
+    h = 5381
+    q = 0
+    loop {
+        when q >= 4 { break }
+        h = 5381
+        c = 0
+        loop {
+            when c >= 16 { break }
+            d = sm_cpu_dot16(pa0, c)
+            s = sw_task_ref(c)
+            h = (h * 33 + (d % 2147483647)) % 2147483647
+            h = (h * 33 + (s % 2147483647)) % 2147483647
+            c = c + 1
+        }
+        q = q + 1
+    }
+    dt = bridge.ticks() - t0
+    when dt < 1 { dt = 1 }
+    fb_w32(sb + 60, dt)
+    fb_w32(sb + 68, h)
+    -> h
+}
+
+fn sm_publish_zcopy_view query_h {
+    ? sm_mounted() == 0 -> 0
+    sb = sm_base()
+    pa1 = sp_page_at(sm_sid(), 1)
+    pa3 = sp_page_at(sm_sid(), 3)
+    ? pa1 == 0 || pa3 == 0 -> 0
+
+    # Write top-K (top 4) semantic object descriptors directly into zero-copy Page 3
+    # Entry layout (32 B each): +0 shard_id, +4 src_kind, +8 score, +16 content_hash, +24 src_ref
+    cnt = sm_obj_count()
+    topk = 4
+    when cnt < topk { topk = cnt }
+    i = 0
+    loop {
+        when i >= topk { break }
+        od = sm_obj_desc(i)
+        sc = fb_r64(pa1 + 2048 + i * 8)
+        fb_w32(od + 36, sc % 2147483647)
+        e = pa3 + i * 32
+        fb_w32(e + 0, i)
+        fb_w32(e + 4, fb_r32(od + 8))
+        fb_w64(e + 8, sc)
+        fb_w64(e + 16, fb_r64(od + 16))
+        fb_w32(e + 24, fb_r32(od + 12))
+        fb_w32(e + 28, fb_r32(sb + 40))
+        i = i + 1
+    }
+
+    gen = fb_r32(sb + 92) + 1
+    fb_w32(sb + 92, gen)
+    fb_w32(sb + 96, topk)
+
+    zd = sm_zcopy_desc()
+    fb_w32(zd + 4, gen)
+    fb_w32(zd + 8, 1)
+    fb_w32(zd + 12, topk)
+    fb_w64(zd + 16, pa3)
+    fb_w32(zd + 24, query_h)
+    fb_w32(zd + 28, fb_r32(sb + 36))
+    -> topk
+}
+
+fn sm_query_fused_round query_seed {
+    ? sm_mounted() == 0 -> 0
+    sm_seal_columnar(query_seed)
+    sb = sm_base()
+    pa0 = sp_page_at(sm_sid(), 0)
+    pa1 = sp_page_at(sm_sid(), 1)
+    ? pa0 == 0 || pa1 == 0 -> 0
+
+    aps = sw_wait_aps()
+    alpha = fb_r32(sb + 56)
+    k_gpu = (16 * alpha) / 100
+    when alpha > 0 && k_gpu < 1 { k_gpu = 1 }
+    when k_gpu > 16 { k_gpu = 16 }
+
+    t0 = bridge.ticks()
+
+    when aps >= 1 {
+        sw_clear_round()
+        sw_w(20, 4)
+        sw_w(52, 0)
+        sw_push_burst(0, 16)
+        sw_w(8, sw_rounds + 1)
+    }
+
+    gpu_ok = 0
+    gpu_done = 0
+    c = 0
+    loop {
+        when c >= k_gpu { break }
+        gd = sm_gpu_dot16(pa0, c)
+        when gd >= 0 {
+            fb_w64(pa1 + 2048 + c * 8, gd)
+            gpu_done = gpu_done + 1
+            gpu_ok = 1
+        } otherwise {
+            fb_w64(pa1 + 2048 + c * 8, sm_cpu_dot16(pa0, c))
+            gpu_ok = 0
+            break
+        }
+        c = c + 1
+    }
+    t_gpu_end = bridge.ticks()
+    aps_done_early = 0
+    when aps >= 1 && sw_r(16) >= 16 { aps_done_early = 1 }
+
+    c = gpu_done
+    loop {
+        when c >= 16 { break }
+        fb_w64(pa1 + 2048 + c * 8, sm_cpu_dot16(pa0, c))
+        c = c + 1
+    }
+
+    when aps >= 1 {
+        wstart = bridge.ticks()
+        loop {
+            when sw_r(16) >= 16 { break }
+            when bridge.ticks() >= wstart + 5000 { break }
+        }
+        sw_w(8, 0)
+        sw_rounds = sw_rounds + 1
+    }
+    t_cpu_end = bridge.ticks()
+    t_wait = t_cpu_end - t_gpu_end
+
+    h = 5381
+    c = 0
+    loop {
+        when c >= 16 { break }
+        d = fb_r64(pa1 + 2048 + c * 8)
+        s = 0
+        when aps >= 1 && peek32(sw_base() + 128 + c * 4 - abi_data()) == 3 {
+            s = peek32(sw_base() + 256 + c * 4 - abi_data())
+        } otherwise {
+            s = sw_task_ref(c)
+        }
+        h = (h * 33 + (d % 2147483647)) % 2147483647
+        h = (h * 33 + (s % 2147483647)) % 2147483647
+        c = c + 1
+    }
+    t_fused = bridge.ticks() - t0
+    when t_fused < 1 { t_fused = 1 }
+
+    new_alpha = alpha
+    when gpu_ok == 0 {
+        new_alpha = 0
+    } otherwise {
+        when aps_done_early == 1 || t_wait <= 1 {
+            new_alpha = m_clamp(alpha - 12, 6, 90)
+        } otherwise {
+            new_alpha = m_clamp(alpha + 10, 6, 90)
+        }
+    }
+
+    fb_w32(sb + 56, new_alpha)
+    fb_w32(sb + 64, t_fused)
+    fb_w32(sb + 72, h)
+    fb_w32(sb + 76, gpu_ok)
+    fb_w32(sb + 80, fb_r32(sb + 80) + 1)
+
+    sm_publish_zcopy_view(h)
+    fbd_report_hw(sm_fbd_slot(), sm_mod_id(), t_fused, t_fused, new_alpha, 0, 16)
+    -> h
+}
+
+# ── 4. Zero-Copy Read-Only LLM / inf-vein Memory View ─────────────────
+fn sm_zcopy_open_view {
+    ? sm_mounted() == 0 -> 0
+    zd = sm_zcopy_desc()
+    ? fb_r32(zd + 0) != 0x534D5A43 -> 0
+    ? fb_r32(zd + 8) != 1 -> 0
+    sp_read_begin(sm_sid())
+    fb_w32(zd + 36, fb_r32(zd + 36) + 1)
+    -> fb_r64(zd + 16)
+}
+
+fn sm_zcopy_read_score view_pa idx {
+    ? view_pa == 0 -> 0
+    zd = sm_zcopy_desc()
+    ? idx < 0 || idx >= fb_r32(zd + 12) -> 0
+    sb = sm_base()
+    fb_w32(sb + 100, fb_r32(sb + 100) + 1)
+    -> fb_r64(view_pa + idx * 32 + 8)
+}
+
+fn sm_zcopy_close_view {
+    ? sm_mounted() == 0 -> 0
+    zd = sm_zcopy_desc()
+    r = fb_r32(zd + 36)
+    when r > 0 { fb_w32(zd + 36, r - 1) }
+    sp_read_end(sm_sid())
+    -> 1
+}

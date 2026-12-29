@@ -260,6 +260,19 @@ sequenceDiagram
 - **`Fate Chronicle`（`val/chronicle.wave`）**：以原子因果帧统一绑定 `ValFS` CoW 超级块/Q-Unit 元数据与载荷、`FateBus` `P-DoubleBuf` + `fate_bidir` 调度策略变体及 `Space` 自适应维度 `d_eff`/坐标基秩，并附加 `Cert-Block` 完整性摘要；当出现跨存储/策略/空间的复合故障回归时，一步原子回滚至目标因果世代，并支持经验证的前向重放。
 - **物理窗口与资源分配**：`val/fate_bidir.wave` 槽位在既有 `0x2F5C000..0x2F5CFFF` 页内向后兼容扩展为 16 槽（槽 8..15 位于 `0x2F5C900..0x2F5CCFF`）；`ValPkg` 占用 `0x2F5F000..0x2F5F7FF`（2 KiB，`mod_id=15`、`Space sid=17` 3 页、`uid=2015`、`fbd_slot=7`）；`Fate Chronicle` 占用 `0x2F5F800..0x2F5FEFF`（1792 B，严格位于 Virtio-Serial `0x2F5FF00` 之前，`mod_id=16`、`Space sid=18` 4 页、`uid=2016`、`fbd_slot=8`），两者均在卸载时零残留回收。
 
+### 4.7 系统级高维语义底座（`val/space_mind.wave`）、原生模型热调度底座（`val/ai_fabric.wave`）与核心基础设施动态去硬编码（v0.1.0-alpha.6）
+
+- **`Space Mind`（`val/space_mind.wave`）**：在 `Space` 边界被动捕获 `ValFS Q-Unit`、剪贴板与应用/窗口上下文三源语义对象（`src=7`），由 `sp_analyze_dim` 驱动无上限自适应维度演化（`d_eff=808->3426`，坐标基秩动态升维/折叠 `1->6->1`），复用 Fate 纯代数异构融合引擎将 4 核 SMP 与宿主 RTX 4090 CUDA 融合检索（`alpha=38->6`），并在 `Space` 第 3 页暴露零拷贝只读语义内存视图（`"SMZC"`）直接服务本地 LLM / `inf-vein`。
+- **`Fate AI Fabric`（`val/ai_fabric.wave`）**：打通 `val/llm_iface.wave`（`inf-vein`）、`val/disp_governor.wave`（显示/显存自适应调度）与 `val/valfs.wave`：多应用通过引用计数共享同一逻辑模型底座（`shared=1 dup=0`）；Fate 按显示显存压力与分片热度在 `VRAM <-> RAM <-> ValFS Q-Unit` 三层之间执行逐比特校验热迁移（`dem=3 pro=1 mig_ok=1 hash_ok=1`），并支持 `inf-vein` 动态卸载后的 `ValFS` 检查点热恢复（`recov=1`）。
+- **六项核心基础设施动态去硬编码**：
+  1. `val/boot_core.wave`：移除旧 `bytes > 0x100000`（1 MiB）服务暂存硬限与 1 MiB 固定步长，改为在 `0x1800000..0x2400000`（12 MiB）内按 4 KiB 顺序对齐动态暂存并按 `abi_region() - abi_prefix()`（~2 MiB）校验；同步将 `build.ps1` 中 `machine.wave` 内核缓冲升至 1 MiB。
+  2. `val/space.wave`：保留 `0..31` 内联描述符零开销兼容，为 `sid >= 32` 与 `eid >= 256` 引入基于 `Space` 物理页链表的动态溢出页扩缩（每页 20 个 Space 描述符 + Offload Meta），新增 `sp_alloc_sid(min_sid)` 与 `sp_release_sid(sid)`（尾页全空自动回收）。
+  3. `val/surface.wave`：移除旧硬编码 `ssid = 16 + slot`（彻底消除与 `valfs=16`、`valpkg=17`、`chronicle=18`、`space_mind=19`、`ai_fabric=20`、`fate_domain` 溢出页 `21` 的撞号），改为调用 `sp_alloc_sid(32)` 动态分配并在 `surf_free` 按存储的 `sid` 精准回收。
+  4. `val/fate_registry.wave`：模块槽（`fr_cap_mods()`）、发现事件环（`fr_cap_evts()`）与被动资源表（`fr_res_cap()`）全部支持基于 `Space` 溢出页的动态扩容与空闲回收，消除固定 `30`/`24`/`32` 上限。
+  5. `val/fate_domain.wave`：基于 `Space sid=21` 每页 64 域动态扩缩并修复 `fd_dom(d)` 缺失溢出页时误回退 `0x2F03820`（0 号域）的隐患，改为安全返回 `0` 且全部调用点显式判空。
+  6. `val/opgraph_fate.wave` & `val/smp_core.wave`：`opg_smp_dispatch` 派发前调用 `sw_wait_aps()` 等待全部 AP 核就绪，`ws_ap_poll` 在算子图模式下每完成一轮窃取后礼让回轮询环，保证多核公平负载均衡（`cores=3`）且结果哈希逐比特等价。
+- **物理窗口与资源分配**：`Space Mind` 占用 `0x2F0A000..0x2F0AFFF`（4 KiB，`mod_id=17`、`Space sid=19` 4 页、`uid=2017`、`fbd_slot=9`）；`Fate AI Fabric` 占用 `0x2F0B000..0x2F0BFFF`（4 KiB，`mod_id=18`、`Space sid=20` 4 页、`uid=2018`、`fbd_slot=10`），两者严格位于 `Cert-Block`（`0x2F08000`）与 `Voyager`（`0x2F0C000`）之间的零重叠窗口，卸载零残留。
+
 ## 5. 物理内存、扩展 ABI 与 Fate 物理窗口
 
 ### 5.1 物理分区（`bare/layout.wave`）

@@ -27,11 +27,68 @@ use val/math
 fn sp_base -> 0x2F50000
 fn sp_pool_base -> 0x2F60000
 fn sp_pool_cap -> 655360
-fn sp_max_spaces -> 32
-fn sp_max_chunks -> 160
+fn sp_inline_spaces -> 32
+fn sp_inline_exts -> 256
+fn sp_inline_chunks -> 160
+fn sp_desc_per_spill -> 20
+fn sp_ext_per_spill -> 127
 
-fn sp_desc sid -> sp_base() + 256 + sid * 128
-fn sp_ext eid -> sp_base() + 8192 + eid * 32
+fn sp_cap_spaces {
+    sb = sp_base()
+    ? fb_r32(sb) != 0x53504143 -> sp_inline_spaces()
+    c = fb_r32(sb + 136)
+    when c < sp_inline_spaces() { -> sp_inline_spaces() }
+    -> c
+}
+
+fn sp_cap_chunks {
+    sb = sp_base()
+    ? fb_r32(sb) != 0x53504143 -> sp_inline_chunks()
+    c = fb_r32(sb + 20)
+    when c <= 0 { -> sp_inline_chunks() }
+    -> c
+}
+
+fn sp_max_spaces -> sp_cap_spaces()
+fn sp_max_chunks -> sp_cap_chunks()
+
+fn sp_desc_spill_page pg {
+    sb = sp_base()
+    pa = fb_r64(sb + 128)
+    k = 0
+    loop {
+        when pa == 0 || k >= pg { break }
+        pa = fb_r64(pa + 4088)
+        k = k + 1
+    }
+    -> pa
+}
+
+fn sp_desc sid {
+    ? sid < 0 -> 0
+    when sid < sp_inline_spaces() { -> sp_base() + 256 + sid * 128 }
+    idx = sid - sp_inline_spaces()
+    pa = sp_desc_spill_page(idx / sp_desc_per_spill())
+    ? pa == 0 -> 0
+    -> pa + (idx % sp_desc_per_spill()) * 128
+}
+
+fn sp_ext eid {
+    ? eid < 0 -> 0
+    when eid < sp_inline_exts() { -> sp_base() + 8192 + eid * 32 }
+    idx = eid - sp_inline_exts()
+    sb = sp_base()
+    pa = fb_r64(sb + 144)
+    pg = idx / sp_ext_per_spill()
+    k = 0
+    loop {
+        when pa == 0 || k >= pg { break }
+        pa = fb_r64(pa + 4088)
+        k = k + 1
+    }
+    ? pa == 0 -> 0
+    -> pa + (idx % sp_ext_per_spill()) * 32
+}
 
 fn sp_violation {
     sb = sp_base()
@@ -67,11 +124,11 @@ fn sp_ensure_init {
         }
     }
     chunks = cap / sp_chunk_size()
-    when chunks > sp_max_chunks() { chunks = sp_max_chunks() }
+    when chunks > sp_inline_chunks() { chunks = sp_inline_chunks() }
 
     fb_w32(sb + 4, 1)
     fb_w32(sb + 8, 0)
-    fb_w32(sb + 12, sp_max_spaces())
+    fb_w32(sb + 12, sp_inline_spaces())
     fb_w32(sb + 16, 0)
     fb_w32(sb + 20, chunks)
     fb_w64(sb + 24, sp_pool_base())
@@ -88,11 +145,16 @@ fn sp_ensure_init {
     fb_w64(sb + 96, 0)
     fb_w64(sb + 104, 0)
     fb_w64(sb + 112, 0)
+    fb_w64(sb + 128, 0)
+    fb_w32(sb + 136, sp_inline_spaces())
+    fb_w32(sb + 140, 0)
+    fb_w64(sb + 144, 0)
+    fb_w32(sb + 152, sp_inline_exts())
 
-    # Clear all logical space descriptors
+    # Clear all inline logical space descriptors
     i = 0
     loop {
-        when i >= sp_max_spaces() { break }
+        when i >= sp_inline_spaces() { break }
         d = sp_desc(i)
         fb_w32(sp_offload_meta(i) + 48, 0)
         fb_w32(d + 0, i)
@@ -139,11 +201,197 @@ fn sp_ensure_init {
     -> 1
 }
 
+# ── Dynamic spill-page growth for Space descriptors (sid >= 32) ────────
+fn sp_raw_alloc_page {
+    sb = sp_base()
+    hb = fb_h_base()
+    h_low = fb_r64(hb + 16)
+    chunks = sp_cap_chunks()
+    e = 0
+    loop {
+        when e >= chunks { break }
+        ea = sp_ext(e)
+        when ea != 0 && fb_r32(ea + 20) == 0 {
+            pa = fb_r64(ea + 0)
+            sz = fb_r64(ea + 8)
+            when h_low > 0 && pa + sz > h_low {
+                sp_violation()
+                -> 0
+            }
+            fb_w32(ea + 16, 0xFFFFFFFE)
+            fb_w32(ea + 20, 2)
+            fb_w32(ea + 24, 0)
+            fb_w32(ea + 28, 0xFFFFFFFF)
+            fb_w32(sb + 16, fb_r32(sb + 16) + 1)
+            fb_w64(sb + 40, fb_r64(sb + 40) + sz)
+            -> pa
+        }
+        e = e + 1
+    }
+    -> 0
+}
+
+fn sp_raw_free_page pa {
+    ? pa == 0 -> 0
+    sb = sp_base()
+    chunks = sp_cap_chunks()
+    e = 0
+    loop {
+        when e >= chunks { break }
+        ea = sp_ext(e)
+        when ea != 0 && fb_r32(ea + 20) == 2 && fb_r64(ea + 0) == pa {
+            sz = fb_r64(ea + 8)
+            fb_w32(ea + 16, 0xFFFFFFFF)
+            fb_w32(ea + 20, 0)
+            fb_w32(ea + 24, 0)
+            fb_w32(ea + 28, 0xFFFFFFFF)
+            u = fb_r32(sb + 16)
+            when u > 0 { fb_w32(sb + 16, u - 1) }
+            ub = fb_r64(sb + 40)
+            when ub >= sz { fb_w64(sb + 40, ub - sz) } otherwise { fb_w64(sb + 40, 0) }
+            -> 1
+        }
+        e = e + 1
+    }
+    -> 0
+}
+
+fn sp_grow_desc_table {
+    sb = sp_base()
+    pa = sp_raw_alloc_page()
+    ? pa == 0 -> 0
+    k = 0
+    loop {
+        when k >= 4096 { break }
+        fb_w64(pa + k, 0)
+        k = k + 8
+    }
+    base_sid = sp_cap_spaces()
+    i = 0
+    loop {
+        when i >= sp_desc_per_spill() { break }
+        d = pa + i * 128
+        fb_w32(d + 0, base_sid + i)
+        fb_w32(d + 40, 0xFFFFFFFF)
+        fb_w32(d + 80, 1000)
+        fb_w32(d + 84, 15)
+        fb_w32(d + 88, 250)
+        fb_w32(d + 92, 250)
+        fb_w32(d + 96, 250)
+        fb_w32(d + 100, 250)
+        i = i + 1
+    }
+    head = fb_r64(sb + 128)
+    when head == 0 {
+        fb_w64(sb + 128, pa)
+    } otherwise {
+        cur = head
+        loop {
+            nxt = fb_r64(cur + 4088)
+            when nxt == 0 { break }
+            cur = nxt
+        }
+        fb_w64(cur + 4088, pa)
+    }
+    new_cap = base_sid + sp_desc_per_spill()
+    fb_w32(sb + 136, new_cap)
+    fb_w32(sb + 12, new_cap)
+    fb_w32(sb + 140, fb_r32(sb + 140) + 1)
+    -> 1
+}
+
+fn sp_shrink_desc_table {
+    sb = sp_base()
+    loop {
+        np = fb_r32(sb + 140)
+        when np <= 0 { break }
+        tail_pa = sp_desc_spill_page(np - 1)
+        when tail_pa == 0 { break }
+        busy = 0
+        i = 0
+        loop {
+            when i >= sp_desc_per_spill() { break }
+            d = tail_pa + i * 128
+            when fb_r32(d + 4) != 0 || fb_r32(d + 44) != 0 {
+                busy = 1
+                break
+            }
+            i = i + 1
+        }
+        when busy != 0 { break }
+        when np == 1 {
+            fb_w64(sb + 128, 0)
+        } otherwise {
+            prev_pa = sp_desc_spill_page(np - 2)
+            when prev_pa != 0 { fb_w64(prev_pa + 4088, 0) }
+        }
+        sp_raw_free_page(tail_pa)
+        new_cap = sp_cap_spaces() - sp_desc_per_spill()
+        when new_cap < sp_inline_spaces() { new_cap = sp_inline_spaces() }
+        fb_w32(sb + 136, new_cap)
+        fb_w32(sb + 12, new_cap)
+        fb_w32(sb + 140, np - 1)
+    }
+    -> 1
+}
+
+fn sp_ensure_sid sid {
+    sp_ensure_init()
+    ? sid < 0 -> 0
+    loop {
+        when sid < sp_cap_spaces() { -> 1 }
+        ? sp_grow_desc_table() == 0 -> 0
+    }
+    -> 1
+}
+
+fn sp_alloc_sid min_sid {
+    sp_ensure_init()
+    when min_sid < 0 { min_sid = 0 }
+    ? sp_ensure_sid(min_sid) == 0 -> 0 - 1
+    cap = sp_cap_spaces()
+    sid = min_sid
+    loop {
+        when sid >= cap { break }
+        d = sp_desc(sid)
+        when d != 0 && fb_r32(d + 4) == 0 && fb_r32(d + 44) == 0 {
+            -> sid
+        }
+        sid = sid + 1
+    }
+    ? sp_grow_desc_table() == 0 -> 0 - 1
+    -> cap
+}
+
+fn sp_release_sid sid {
+    sp_ensure_init()
+    ? sid < 0 || sid >= sp_cap_spaces() -> 0
+    d = sp_desc(sid)
+    ? d == 0 -> 0
+    sp_set_used(sid, 0)
+    sp_reclaim_gen(sid, 0)
+    when fb_r32(d + 4) != 0 {
+        fb_w32(d + 4, 0)
+        sb = sp_base()
+        act = fb_r32(sb + 8)
+        when act > 0 { fb_w32(sb + 8, act - 1) }
+    }
+    om = sp_offload_meta(sid)
+    when om != 0 {
+        fb_w32(om + 8, 0)
+        fb_w64(om + 40, 0)
+        fb_w32(om + 48, 0)
+    }
+    when sid >= sp_inline_spaces() { sp_shrink_desc_table() }
+    -> 1
+}
+
 # ── Concept 1: Logical Space creation & reader guards ─────────────────
 fn sp_create sid logical_span neighbor_mask flags {
     sp_ensure_init()
-    ? sid < 0 || sid >= sp_max_spaces() -> 0
+    ? sp_ensure_sid(sid) == 0 -> 0
     d = sp_desc(sid)
+    ? d == 0 -> 0
     when fb_r32(d + 4) == 0 {
         sb = sp_base()
         fb_w32(sb + 8, fb_r32(sb + 8) + 1)
@@ -229,7 +477,11 @@ fn sp_alloc_chunk sid {
 
 # A realized Tile page stays pinned until its view no longer addresses it.
 # The head is the newest extent, so existing logical indices survive growth.
-fn sp_mapped sid -> fb_r32(sp_offload_meta(sid) + 48)
+fn sp_mapped sid {
+    om = sp_offload_meta(sid)
+    ? om == 0 -> 0
+    -> fb_r32(om + 48)
+}
 # Placement and commit must see the same supply. Only full private pages
 # consume extents. Edge fragments are already backed by Wave linear memory.
 fn sp_tile_free sid base span bump {
@@ -250,6 +502,7 @@ fn sp_place_choice -> 0x1213018
 fn sp_place_ready -> sp_place_choice() + 4
 fn sp_page_at sid index {
     d = sp_desc(sid)
+    ? d == 0 -> 0
     n = fb_r32(d + 44)
     ? index < 0 || index >= n -> 0
     e = fb_r32(d + 40)
@@ -614,8 +867,15 @@ fn sp_boot_selftest {
 }
 
 # ── Phase B Step 5: Dynamic Resource Offload, Single-Page Fast Path & Lossless Reload ──
-# Metadata table at 0x2F54000..0x2F547FF (32 x 64 B, strictly 8-byte aligned, zero overlap).
-fn sp_offload_meta sid -> 0x2F54000 + sid * 64
+# Metadata table at 0x2F54000..0x2F547FF (32 inline x 64 B) + dynamic spill pages for sid >= 32.
+fn sp_offload_meta sid {
+    ? sid < 0 -> 0
+    when sid < sp_inline_spaces() { -> 0x2F54000 + sid * 64 }
+    idx = sid - sp_inline_spaces()
+    pa = sp_desc_spill_page(idx / sp_desc_per_spill())
+    ? pa == 0 -> 0
+    -> pa + 2560 + (idx % sp_desc_per_spill()) * 64
+}
 
 fn sp_seed_chunk_sig sid pa {
     # Deterministic verifiable content signature in the first 32 bytes of chunk pa

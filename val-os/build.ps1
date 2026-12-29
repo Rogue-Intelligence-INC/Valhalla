@@ -43,6 +43,12 @@ $system = Join-Path (Split-Path -Parent $wave0) "system"
 foreach ($unit in "machine.wave","x86.wave","elf_object.wave") {
     Copy-Item -LiteralPath (Join-Path $system $unit) -Destination "out/$unit" -Force -ErrorAction Stop
 }
+# Allow valkern.bin to grow up to 1 MiB (stage2 supports up to abi_origin - 0x200000 = 2 MiB).
+$mwPath = Join-Path $PSScriptRoot "out/machine.wave"
+$mwText = [System.IO.File]::ReadAllText($mwPath) -replace '589824','1048576'
+[System.IO.File]::WriteAllText($mwPath, $mwText, (New-Object System.Text.UTF8Encoding($false)))
+if ($false) {
+}
 # The existing Wave-in-Wave host emits both packers. The ELF from the
 # selected guest compiler supplies an independent address/size cross-check.
 $hostCompiler = Join-Path (Split-Path -Parent $wave0) "out/host-bootstrap/frozen-candidate-v1/candidate-final.exe"

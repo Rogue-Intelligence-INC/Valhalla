@@ -810,6 +810,7 @@ fn ws_ap_poll core {
                 n = n + 1
                 k = k + 1
             }
+            when ws_r(56) != 0 { -> n }
         }
     }
     -> n

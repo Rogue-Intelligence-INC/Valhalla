@@ -1,5 +1,7 @@
 # Val-OS 安全、域隔离与双轨加密技术规范
 
+> **v0.1.0-alpha.6 隔离域、动态边界与模型热迁移完整性更新**：`val/fate_domain.wave` 修复 `fd_dom(d)` 溢出页缺失时的 0 号域回退隐患（安全返回 `0` 且全调用点判空），`val/surface.wave` 改为 `sp_alloc_sid(32)` 动态隔离 `Space` 彻底消除桌面 Surface 与系统核心 `Space` 越界撞号；`val/space_mind.wave` 以只读零拷贝页视图向本地 LLM / `inf-vein` 暴露语义检索结果；`val/ai_fabric.wave` 在 VRAM/RAM/`ValFS` 三层权重热迁移与 `inf-vein` 故障恢复全程校验逐比特摘要（`hash_ok=1 recov=1`）。
+
 > **v0.1.0-alpha.5 语义坍缩与因果回滚完整性更新**：`val/valpkg.wave` 的语义包就地坍缩严格执行 `P-DoubleBuf` 四步验证与 W^X 封存（先验逐比特等价再封只读发布、旧代退役，`wx=1`），且全程保持第 3 层热特化默认关闭（`l3_off=1`）；`val/chronicle.wave` 为每个因果帧计算覆盖 `ValFS` 元数据/载荷、`FateBus`/`fate_bidir` 策略与 `Space` 维度的 `Cert-Block` 摘要（`cert_ok=1`），拒绝向被篡改帧回滚，保证复合故障下全系统原子恢复。
 
 > **v0.1.0-alpha.4 存储完整性与介质隔离更新**：`val/valfs.wave` 在 `ValPool` 层强制隔离 `POOL_FIXED` 与 `POOL_REMOVABLE`（任何跨固定盘/可移动盘条带请求直接拒绝，`rem_iso=1`）；内层 `Q-Unit` 对象头携带 `Cert-Block` 签名与双轨加密标志槽，元数据提交严格执行 `P-DoubleBuf` 风格四步 CoW 校验，超级块被篡改时原子回滚至上一有效代（`cow_rb=1`）。

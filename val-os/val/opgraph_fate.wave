@@ -655,6 +655,7 @@ fn opg_smp_dispatch tile {
     }
     sw_w(56, opg_p0)
     sw_w(4, 1)
+    sw_wait_aps()
     opg_smp_done = sw_run_round(0, nt)
     sw_w(4, 0)
     sw_w(56, 0)

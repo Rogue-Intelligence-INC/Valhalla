@@ -40,12 +40,148 @@ fn fr_base -> 0x2F54800
 # +216,224 are scoped input extent and pointer, +232,240 are plan and
 # generation. +248 is the next byte operand projected by the current equation.
 buf fr_observations 7680
-fn fr_max_mods -> 30
-fn fr_obs idx -> fr_observations + idx * 256
-fn fr_desc idx -> 0x2F54880 + idx * 128
+fn fr_inline_mods -> 30
+fn fr_mods_per_page -> 10
+fn fr_inline_evts -> 24
+fn fr_evts_per_page -> 50
 fn fr_evt_base -> 0x2F55800
-fn fr_evt_max -> 24
-fn fr_evt_rec idx -> fr_evt_base() + 32 + idx * 80
+
+fn fr_mod_spill_pages {
+    rb = fr_base()
+    ? fb_r32(rb) != 0x46524547 -> 0
+    sid = fb_r32(rb + 56)
+    ? sid <= 0 -> 0
+    sd = sp_desc(sid)
+    ? sd == 0 || fb_r32(sd + 4) == 0 -> 0
+    -> fb_r32(sd + 44)
+}
+
+fn fr_cap_mods -> fr_inline_mods() + fr_mod_spill_pages() * fr_mods_per_page()
+fn fr_max_mods -> fr_cap_mods()
+
+fn fr_desc idx {
+    ? idx < 0 -> 0
+    when idx < fr_inline_mods() { -> 0x2F54880 + idx * 128 }
+    sid = fb_r32(fr_base() + 56)
+    ? sid <= 0 -> 0
+    ov = idx - fr_inline_mods()
+    pa = sp_page_at(sid, ov / fr_mods_per_page())
+    ? pa == 0 -> 0
+    -> pa + (ov % fr_mods_per_page()) * 128
+}
+
+fn fr_obs idx {
+    ? idx < 0 -> 0
+    when idx < fr_inline_mods() { -> fr_observations + idx * 256 }
+    sid = fb_r32(fr_base() + 56)
+    ? sid <= 0 -> 0
+    ov = idx - fr_inline_mods()
+    pa = sp_page_at(sid, ov / fr_mods_per_page())
+    ? pa == 0 -> 0
+    -> (pa + 1280 + (ov % fr_mods_per_page()) * 256) - abi_data()
+}
+
+fn fr_grow_mods {
+    sp_ensure_init()
+    rb = fr_base()
+    sid = fb_r32(rb + 56)
+    when sid <= 0 {
+        sid = sp_alloc_sid(32)
+        ? sid < 0 -> 0
+        ? sp_create(sid, 4096, 0, 3) == 0 -> 0
+        fb_w32(rb + 56, sid)
+    }
+    sd = sp_desc(sid)
+    ? sd == 0 -> 0
+    cur = fb_r32(sd + 44)
+    pa = sp_alloc_chunk(sid)
+    ? pa == 0 -> 0
+    k = 0
+    loop {
+        when k >= 4096 { break }
+        fb_w64(pa + k, 0)
+        k = k + 8
+    }
+    np = cur + 1
+    fb_w64(sd + 8, np * 4096)
+    sp_set_used(sid, np * 4096)
+    -> 1
+}
+
+fn fr_shrink_mods {
+    rb = fr_base()
+    sid = fb_r32(rb + 56)
+    ? sid <= 0 -> 0
+    cnt = fb_r32(rb + 8)
+    loop {
+        np = fr_mod_spill_pages()
+        when np <= 0 { break }
+        keep_cap = fr_inline_mods() + (np - 1) * fr_mods_per_page()
+        when cnt > keep_cap { break }
+        pg = np - 1
+        sd = sp_desc(sid)
+        sp_set_used(sid, pg * 4096)
+        sp_reclaim_gen(sid, pg)
+        when sd != 0 { fb_w64(sd + 8, pg * 4096) }
+        when pg == 0 {
+            sp_release_sid(sid)
+            fb_w32(rb + 56, 0)
+            break
+        }
+    }
+    -> 1
+}
+
+fn fr_evt_spill_pages {
+    eb = fr_evt_base()
+    ? fb_r32(eb) != 0x46564554 -> 0
+    sid = fb_r32(eb + 16)
+    ? sid <= 0 -> 0
+    sd = sp_desc(sid)
+    ? sd == 0 || fb_r32(sd + 4) == 0 -> 0
+    -> fb_r32(sd + 44)
+}
+
+fn fr_cap_evts -> fr_inline_evts() + fr_evt_spill_pages() * fr_evts_per_page()
+fn fr_evt_max -> fr_cap_evts()
+
+fn fr_evt_rec idx {
+    ? idx < 0 -> 0
+    when idx < fr_inline_evts() { -> fr_evt_base() + 32 + idx * 80 }
+    sid = fb_r32(fr_evt_base() + 16)
+    ? sid <= 0 -> 0
+    ov = idx - fr_inline_evts()
+    pa = sp_page_at(sid, ov / fr_evts_per_page())
+    ? pa == 0 -> 0
+    -> pa + (ov % fr_evts_per_page()) * 80
+}
+
+fn fr_grow_evts {
+    sp_ensure_init()
+    eb = fr_evt_base()
+    sid = fb_r32(eb + 16)
+    when sid <= 0 {
+        sid = sp_alloc_sid(32)
+        ? sid < 0 -> 0
+        ? sp_create(sid, 4096, 0, 3) == 0 -> 0
+        fb_w32(eb + 16, sid)
+    }
+    sd = sp_desc(sid)
+    ? sd == 0 -> 0
+    cur = fb_r32(sd + 44)
+    pa = sp_alloc_chunk(sid)
+    ? pa == 0 -> 0
+    k = 0
+    loop {
+        when k >= 4096 { break }
+        fb_w64(pa + k, 0)
+        k = k + 8
+    }
+    np = cur + 1
+    fb_w64(sd + 8, np * 4096)
+    sp_set_used(sid, np * 4096)
+    -> 1
+}
 
 fn fb_r8 phys -> peek(phys - abi_data())
 fn fb_w8 phys v {
@@ -67,10 +203,11 @@ fn fr_ensure_init {
     fb_w64(rb + 40, 0)
     fb_w32(rb + 48, 0)
     fb_w32(rb + 52, 0)
+    fb_w32(rb + 56, 0)
 
     i = 0
     loop {
-        when i >= fr_max_mods() { break }
+        when i >= fr_inline_mods() { break }
         da = fr_desc(i)
         j = 0
         loop {
@@ -120,9 +257,12 @@ fn fr_declare mod_id kind caps init_budget health_init {
     }
     rb = fr_base()
     cnt = fb_r32(rb + 8)
-    ? cnt >= fr_max_mods() -> 0 - 1
+    when cnt >= fr_cap_mods() {
+        ? fr_grow_mods() == 0 -> 0 - 1
+    }
 
     da = fr_desc(cnt)
+    ? da == 0 -> 0 - 1
     when init_budget < 64 { init_budget = 64 }
     when health_init <= 0 { health_init = 1000 }
     when health_init > 1000 { health_init = 1000 }
@@ -204,8 +344,9 @@ fn fr_deregister mod_id {
         poke64(last_o + j, 0)
         j = j + 8
     }
-    when fb_r32(0x2F5C000) == 0x46424431 { fb_w64(0x2F5C500 + idx * 32, 0) }
+    when idx < fr_inline_mods() && fb_r32(0x2F5C000) == 0x46424431 { fb_w64(0x2F5C500 + idx * 32, 0) }
     fb_w32(rb + 8, cnt - 1)
+    fr_shrink_mods()
     -> 1
 }
 
@@ -721,6 +862,14 @@ fn fr_mod_name_out mod_id {
         out "chronicle"
         -> 0
     }
+    when mod_id == 17 {
+        out "space_mind"
+        -> 0
+    }
+    when mod_id == 18 {
+        out "ai_fabric"
+        -> 0
+    }
     out "mod"
     out mod_id
     -> 0
@@ -743,6 +892,8 @@ fn fr_name_put mod_id dst pos cap {
     when mod_id == 14 { -> lc_put_str(dst, pos, cap, "valfs") }
     when mod_id == 15 { -> lc_put_str(dst, pos, cap, "valpkg") }
     when mod_id == 16 { -> lc_put_str(dst, pos, cap, "chronicle") }
+    when mod_id == 17 { -> lc_put_str(dst, pos, cap, "space_mind") }
+    when mod_id == 18 { -> lc_put_str(dst, pos, cap, "ai_fabric") }
     pos = lc_put_str(dst, pos, cap, "mod")
     -> lc_put_int(dst, pos, cap, mod_id)
 }
@@ -1028,8 +1179,9 @@ fn fr_emit_discovery_buf kind detail_ptr {
     eb = fr_evt_base()
     seq = fb_r32(eb + 4) + 1
     fb_w32(eb + 4, seq)
-    slot = (seq - 1) % fr_evt_max()
+    slot = (seq - 1) % fr_cap_evts()
     ra = fr_evt_rec(slot)
+    ? ra == 0 -> seq
     fb_w32(ra + 0, seq)
     fb_w32(ra + 4, kind)
     i = 0
@@ -1093,14 +1245,62 @@ fr_res_epochs = 0
 fr_res_global_pressure = 0
 fr_res_total_wd = 0
 fr_res_discovered_cnt = 0
+fr_res_spill_sid = 0
 
-fn fr_res_slot idx -> fr_res_tbl + idx * 64
+fn fr_res_inline_cap -> 32
+fn fr_res_per_page -> 64
+
+fn fr_res_spill_pages {
+    ? fr_res_spill_sid <= 0 -> 0
+    sd = sp_desc(fr_res_spill_sid)
+    ? sd == 0 || fb_r32(sd + 4) == 0 -> 0
+    -> fb_r32(sd + 44)
+}
+
+fn fr_res_cap -> fr_res_inline_cap() + fr_res_spill_pages() * fr_res_per_page()
+
+fn fr_res_slot idx {
+    ? idx < 0 -> 0
+    when idx < fr_res_inline_cap() { -> fr_res_tbl + idx * 64 }
+    ? fr_res_spill_sid <= 0 -> 0
+    ov = idx - fr_res_inline_cap()
+    pa = sp_page_at(fr_res_spill_sid, ov / fr_res_per_page())
+    ? pa == 0 -> 0
+    -> (pa + (ov % fr_res_per_page()) * 64) - abi_data()
+}
+
+fn fr_res_grow {
+    sp_ensure_init()
+    when fr_res_spill_sid <= 0 {
+        sid = sp_alloc_sid(32)
+        ? sid < 0 -> 0
+        ? sp_create(sid, 4096, 0, 3) == 0 -> 0
+        fr_res_spill_sid = sid
+    }
+    sd = sp_desc(fr_res_spill_sid)
+    ? sd == 0 -> 0
+    cur = fb_r32(sd + 44)
+    pa = sp_alloc_chunk(fr_res_spill_sid)
+    ? pa == 0 -> 0
+    k = 0
+    loop {
+        when k >= 4096 { break }
+        fb_w64(pa + k, 0)
+        k = k + 8
+    }
+    np = cur + 1
+    fb_w64(sd + 8, np * 4096)
+    sp_set_used(fr_res_spill_sid, np * 4096)
+    -> 1
+}
 
 fn fr_res_find res_id {
+    cap = fr_res_cap()
     i = 0
     loop {
-        when i >= 32 { break }
-        ? peek32(fr_res_slot(i)) == res_id -> i
+        when i >= cap { break }
+        sa = fr_res_slot(i)
+        when sa != 0 && peek32(sa) == res_id { -> i }
         i = i + 1
     }
     -> 0 - 1
@@ -1110,14 +1310,20 @@ fn fr_res_register res_id res_class mod_id prio is_on name {
     ? res_id <= 0 -> 0 - 1
     idx = fr_res_find(res_id)
     when idx < 0 {
+        cap = fr_res_cap()
         i = 0
         loop {
-            when i >= 32 { break }
-            when peek32(fr_res_slot(i)) == 0 {
+            when i >= cap { break }
+            sa = fr_res_slot(i)
+            when sa != 0 && peek32(sa) == 0 {
                 idx = i
                 break
             }
             i = i + 1
+        }
+        when idx < 0 {
+            ? fr_res_grow() == 0 -> 0 - 1
+            idx = cap
         }
     }
     ? idx < 0 -> 0 - 1
@@ -1205,11 +1411,12 @@ fn fr_harvest_all {
     tw = 0
     cp = 0
     nd = 0
+    cap = fr_res_cap()
     i = 0
     loop {
-        when i >= 32 { break }
+        when i >= cap { break }
         sa = fr_res_slot(i)
-        when peek32(sa) != 0 {
+        when sa != 0 && peek32(sa) != 0 {
             fl = peek32(sa + 40)
             when fl % 2 == 0 {
                 poke32(sa + 40, fl + 1)
@@ -1241,9 +1448,9 @@ fn fr_harvest_all {
     sds = eq_sys_res_share(cp, fc * 4, nd, gon)
     i = 0
     loop {
-        when i >= 32 { break }
+        when i >= cap { break }
         sa = fr_res_slot(i)
-        when peek32(sa) != 0 && peek32(sa + 32) != 0 {
+        when sa != 0 && peek32(sa) != 0 && peek32(sa + 32) != 0 {
             sh = eq_res_alloc_share(peek32(sa + 16), peek32(sa + 12), peek32(sa + 24), tw, fr_res_global_pressure)
             when peek32(sa + 4) == 5 { sh = m_clamp((sh * 550 + sds * 450) / 1000, 200, 1000) }
             poke32(sa + 28, sh)
@@ -1272,11 +1479,12 @@ fn fr_res_status_print {
     out fr_res_total_wd
     out "
 "
+    cap = fr_res_cap()
     i = 0
     loop {
-        when i >= 32 { break }
+        when i >= cap { break }
         sa = fr_res_slot(i)
-        when peek32(sa) != 0 {
+        when sa != 0 && peek32(sa) != 0 {
             out "  id="
             out peek32(sa)
             out " "

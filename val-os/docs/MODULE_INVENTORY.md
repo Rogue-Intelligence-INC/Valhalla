@@ -175,6 +175,8 @@
 | `val/valfs.wave` | 685 | 自适应维度 Space 引擎 + 两层四元原生文件系统 ValFS + Fate 纯代数 CPU+GPU 融合检索（id 14） | `0x2F5E000..0x2F5EFFF` + Space `sid=16` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `gpu_rtx`, `smp_ws` |
 | `val/valpkg.wave` | 516 | Wave 语义包与按硬件/Fate 画像就地坍缩存储 ValPkg（id 15，4 步 P-DoubleBuf + W^X + ValFS 缓存） | `0x2F5F000..0x2F5F7FF` + Space `sid=17` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs` |
 | `val/chronicle.wave` | 384 | 全局因果快照与按世代时间旅行引擎 Fate Chronicle（id 16，ValFS+FateBus+Space+Cert-Block 原子回滚） | `0x2F5F800..0x2F5FEFF` + Space `sid=18` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs` |
+| `val/space_mind.wave` | 570 | 系统级高维语义底座 Space Mind（id 17，多源被动入维 + CPU/GPU 融合检索 + 零拷贝 LLM 视图） | `0x2F0A000..0x2F0AFFF` + Space `sid=19` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs`, `clipboard`, `smp_ws`, `gpu_rtx` |
+| `val/ai_fabric.wave` | 646 | 原生模型与显存热调度底座 Fate AI Fabric（id 18，共享模型底座 + VRAM/RAM/ValFS 三层热迁移 + inf-vein 恢复） | `0x2F0B000..0x2F0BFFF` + Space `sid=20` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs`, `disp_governor`, `llm_iface` |
 | `val/vec_proj.wave` | 7 | Space 向量到视口投影 | — | — |
 | `val/rend3d.wave` | 249 | 三维管线 | — | `surface`, `disp_governor`, `math_gpu` |
 | `val/particle.wave` | 196 | 三维粒子系统 | part_pool 动态缓冲 | `surface`, `rend3d`, `disp_governor` |

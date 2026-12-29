@@ -116,8 +116,12 @@ fn surf_free id {
     poke32(d + 84, 0)
     poke32(d + 88, 0)
     when was_dyn == 1 {
-        sp_set_used(ssid, 0)
-        sp_reclaim_gen(ssid, 0)
+        when ssid >= 32 {
+            sp_release_sid(ssid)
+        } otherwise {
+            sp_set_used(ssid, 0)
+            sp_reclaim_gen(ssid, 0)
+        }
         poke32(d + 100, 0)
         poke32(d + 104, 0)
         poke32(d + 108, 0)
@@ -201,23 +205,30 @@ fn surf_create_dynamic w h z with_z owner {
     ? slot < 0 -> 0 - 1
 
     n_pages = (cn + 4095) / 4096
-    ssid = 16 + slot
     sp_ensure_init()
+    ssid = sp_alloc_sid(32)
+    ? ssid < 0 -> 0 - 1
     sd = sp_desc(ssid)
+    ? sd == 0 -> 0 - 1
     when fb_r32(sd + 4) == 0 {
-        sp_create(ssid, n_pages * 4096, 0, 3)
+        when sp_create(ssid, n_pages * 4096, 0, 3) == 0 {
+            sp_release_sid(ssid)
+            -> 0 - 1
+        }
     }
     sp_set_used(ssid, cn)
     have = fb_r32(sd + 44)
     when have < n_pages {
         gr = sp_grow(ssid, n_pages - have)
         when gr == 0 {
-            sp_set_used(ssid, 0)
-            sp_reclaim_gen(ssid, 0)
+            sp_release_sid(ssid)
             -> 0 - 1
         }
     }
-    ? fb_r32(sd + 44) < n_pages -> 0 - 1
+    when fb_r32(sd + 44) < n_pages {
+        sp_release_sid(ssid)
+        -> 0 - 1
+    }
 
     base_pa = sp_page_at(ssid, 0)
     ? base_pa == 0 -> 0 - 1
