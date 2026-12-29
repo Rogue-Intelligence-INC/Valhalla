@@ -1,0 +1,81 @@
+# Val-OS v0.1.0-alpha.8: Modular Desktop Stub — Theme & 2D/3D/Particle Quality Profile
+# Composable empty/stub module wired into disp_governor presets + gfx2d/rend3d/particle profile tokens.
+
+use val/disp_governor
+use val/gfx2d
+use val/rend3d
+use val/particle
+
+dthm_active = 0
+dthm_ticks = 0
+dthm_applies = 0
+dthm_preset = 2
+dthm_fx_mask = 13
+dthm_radius = 8
+dthm_glass_alpha = 220
+dthm_particle_cap = 384
+
+fn dthm_apply_quality preset {
+    ? dthm_active == 0 -> 0
+    p = m_clamp(preset, 0, 3)
+    dthm_preset = p
+    dthm_fx_mask = dg_fx_mask_for(p)
+    when p <= 0 {
+        dthm_radius = 0
+        dthm_glass_alpha = 255
+    }
+    when p == 1 {
+        dthm_radius = 4
+        dthm_glass_alpha = 255
+    }
+    when p == 2 {
+        dthm_radius = 8
+        dthm_glass_alpha = 220
+    }
+    when p >= 3 {
+        dthm_radius = 12
+        dthm_glass_alpha = 192
+    }
+    dthm_particle_cap = disp_gov_particles()
+    dthm_applies = dthm_applies + 1
+    -> dthm_fx_mask
+}
+
+fn dthm_init {
+    ? dthm_active == 1 -> 1
+    disp_gov_init()
+    dthm_ticks = 0
+    dthm_applies = 0
+    dthm_active = 1
+    dthm_apply_quality(disp_gov_preset())
+    -> 1
+}
+
+fn dthm_tick {
+    ? dthm_active == 0 -> 0
+    dthm_ticks = dthm_ticks + 1
+    cur = disp_gov_preset()
+    when cur != dthm_preset {
+        dthm_apply_quality(cur)
+    }
+    -> dthm_ticks
+}
+
+fn dthm_teardown {
+    ? dthm_active == 0 -> 1
+    dthm_active = 0
+    -> 1
+}
+
+# field: 0=active 1=ticks 2=applies 3=preset 4=fx_mask 5=radius 6=glass_alpha 7=particle_cap
+fn dthm_state field {
+    ? field == 0 -> dthm_active
+    ? field == 1 -> dthm_ticks
+    ? field == 2 -> dthm_applies
+    ? field == 3 -> dthm_preset
+    ? field == 4 -> dthm_fx_mask
+    ? field == 5 -> dthm_radius
+    ? field == 6 -> dthm_glass_alpha
+    ? field == 7 -> dthm_particle_cap
+    -> 0
+}

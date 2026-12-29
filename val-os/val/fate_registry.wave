@@ -878,6 +878,10 @@ fn fr_mod_name_out mod_id {
         out "fate_mesh"
         -> 0
     }
+    when mod_id == 21 {
+        out "desk_shell"
+        -> 0
+    }
     out "mod"
     out mod_id
     -> 0
@@ -904,6 +908,7 @@ fn fr_name_put mod_id dst pos cap {
     when mod_id == 18 { -> lc_put_str(dst, pos, cap, "ai_fabric") }
     when mod_id == 19 { -> lc_put_str(dst, pos, cap, "fate_probe") }
     when mod_id == 20 { -> lc_put_str(dst, pos, cap, "fate_mesh") }
+    when mod_id == 21 { -> lc_put_str(dst, pos, cap, "desk_shell") }
     pos = lc_put_str(dst, pos, cap, "mod")
     -> lc_put_int(dst, pos, cap, mod_id)
 }

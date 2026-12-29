@@ -1,0 +1,76 @@
+# Val-OS v0.1.0-alpha.8: Modular Desktop Stub — Launcher & Space Mind Semantic Search
+# Composable empty/stub UI module wired into space_mind, valpkg, and FateRegistry discovery hooks.
+
+use val/space_mind
+use val/valpkg
+use val/fate_registry
+
+dlau_active = 0
+dlau_ticks = 0
+dlau_events = 0
+dlau_renders = 0
+dlau_queries = 0
+dlau_last_tag = 0
+dlau_sm_ready = 0
+dlau_pkg_ready = 0
+dlau_disc_mods = 0
+
+fn dlau_init {
+    ? dlau_active == 1 -> 1
+    dlau_ticks = 0
+    dlau_events = 0
+    dlau_renders = 0
+    dlau_queries = 0
+    dlau_last_tag = 0
+    dlau_sm_ready = sm_mounted()
+    dlau_pkg_ready = valpkg_mounted()
+    dlau_disc_mods = fr_count()
+    dlau_active = 1
+    -> 1
+}
+
+fn dlau_tick {
+    ? dlau_active == 0 -> 0
+    dlau_ticks = dlau_ticks + 1
+    dlau_sm_ready = sm_mounted()
+    dlau_pkg_ready = valpkg_mounted()
+    dlau_disc_mods = fr_count()
+    -> dlau_ticks
+}
+
+fn dlau_on_event kind a b {
+    ? dlau_active == 0 -> 0
+    dlau_events = dlau_events + 1
+    when kind == 2 {
+        dlau_queries = dlau_queries + 1
+        dlau_last_tag = a * 31 + b
+    }
+    -> 1
+}
+
+fn dlau_render_stub {
+    ? dlau_active == 0 -> 0
+    dlau_renders = dlau_renders + 1
+    -> dlau_renders
+}
+
+fn dlau_teardown {
+    ? dlau_active == 0 -> 1
+    dlau_active = 0
+    dlau_last_tag = 0
+    dlau_sm_ready = 0
+    dlau_pkg_ready = 0
+    -> 1
+}
+
+# field: 0=active 1=ticks 2=events 3=renders 4=queries 5=last_tag 6=disc_mods
+fn dlau_state field {
+    ? field == 0 -> dlau_active
+    ? field == 1 -> dlau_ticks
+    ? field == 2 -> dlau_events
+    ? field == 3 -> dlau_renders
+    ? field == 4 -> dlau_queries
+    ? field == 5 -> dlau_last_tag
+    ? field == 6 -> dlau_disc_mods
+    -> 0
+}

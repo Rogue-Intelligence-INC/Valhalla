@@ -33,6 +33,7 @@ use val/space_mind
 use val/ai_fabric
 use val/fate_probe
 use val/fate_mesh
+use val/desk_shell
 
 app_inited = 0
 app_next_id = 1
@@ -4054,6 +4055,87 @@ fn alg_bench_41_fate_mesh fail {
     -> bench_pf(ok41, 41, fail)
 }
 
+fn alg_bench_42_desk_modules fail {
+    cnt_pre = fr_count()
+    ds_ok = desk_shell_mount()
+    reg_ok = 0
+    when fr_find(ds_mod_id()) >= 0 && fr_state_of(ds_mod_id()) >= 2 { reg_ok = 1 }
+    dyn_sid = ds_sid()
+    dom_ok = 0
+    when fg_domain_find(ds_domain_uid()) >= 0 { dom_ok = 1 }
+    intent_ok = 0
+    when fb_r32(fbd_intent_slot(ds_fbd_slot()) + 0) == 1 { intent_ok = 1 }
+
+    # Phase 1: Compose all 6 stub sub-modules (wm, bar, launcher, input, panel, theme)
+    mods_n = desk_shell_compose_all()
+    wm_sid = dwm_state(4)
+    tick1 = desk_shell_tick()
+
+    # Phase 2: Cross-module event routing (input/IME -> WM -> launcher -> panel quality -> theme sync -> bar status)
+    ev1 = desk_shell_dispatch_event(1, 65, 7)
+    ev2 = desk_shell_dispatch_event(2, 19, 3)
+    ev3 = desk_shell_dispatch_event(3, 1, 1)
+    ev4 = desk_shell_dispatch_event(4, 1, 0)
+    ev5 = desk_shell_dispatch_event(5, 0, 0)
+    tick2 = desk_shell_tick()
+
+    evt_ok = 0
+    when ev1 >= 2 && ev2 >= 2 && ev3 >= 3 && ev4 >= 2 && ev5 >= 2 {
+        when dinp_state(2) >= 1 && dinp_state(4) == 4 && dwm_state(2) >= 3 && dlau_state(4) >= 1 && dpan_state(6) >= 2 && dbar_state(2) >= 3 {
+            evt_ok = 1
+        }
+    }
+    qual_ok = 0
+    when dpan_state(4) == 1 && dthm_state(3) == 1 && dthm_state(4) == 0 && dbar_state(5) == 1 {
+        qual_ok = 1
+    }
+
+    # Phase 3: Hot-toggle/reload desk_panel without tearing down the other 5 modules
+    pslot = desk_shell_find_slot(ds_sub_panel())
+    ht_off = desk_shell_toggle_mod(pslot, 0)
+    act_mid = desk_shell_active_mods()
+    tick_mid = desk_shell_tick()
+    p_down = dpan_state(0)
+    ht_on = desk_shell_toggle_mod(pslot, 1)
+    act_re = desk_shell_active_mods()
+    tick_re = desk_shell_tick()
+    p_up = dpan_state(0)
+    hot_ok = 0
+    when ht_off == 1 && act_mid == 5 && tick_mid == 5 && p_down == 0 && ht_on == 1 && act_re == 6 && tick_re == 6 && p_up == 1 {
+        hot_ok = 1
+    }
+
+    # Phase 4: Clean LIFO zero-leak unmount
+    ds_un = desk_shell_unmount()
+    dereg_ok = 0
+    when fr_find(ds_mod_id()) < 0 && fr_count() == cnt_pre && fg_domain_find(ds_domain_uid()) < 0 && comp_win_count() == 0 && surf_count_active() == 0 {
+        dereg_ok = 1
+    }
+
+    inv42 = 0
+    when ds_ok != 1 || reg_ok != 1 || dyn_sid < 32 || dom_ok != 1 || intent_ok != 1 { inv42 = 1 }
+    when mods_n != 6 || wm_sid < 32 || tick1 != 6 || tick2 != 6 { inv42 = 1 }
+    when evt_ok != 1 || qual_ok != 1 || hot_ok != 1 { inv42 = 1 }
+    when ds_un != 1 || dereg_ok != 1 { inv42 = 1 }
+
+    ro42 = app_last_ro
+    us42 = bench_used()
+    cl42 = app_bg_clean()
+
+    bench_lv("  [42] fate_desk_modules sid=", dyn_sid)
+    bench_lv(" wm_sid=", wm_sid)
+    bench_lv(" mods=", mods_n)
+    bench_lv(" evt_ok=", evt_ok)
+    bench_lv(" qual_ok=", qual_ok)
+    bench_lv(" hot_ok=", hot_ok)
+    bench_lv(" inv=", inv42)
+    bench_ruc(ro42, us42, cl42)
+
+    ok42 = 1
+    when inv42 != 0 || ro42 != 1 || us42 != 0 || cl42 != 1 { ok42 = 0 }
+    -> bench_pf(ok42, 42, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -5172,6 +5254,7 @@ fn alg_bench {
     fail = alg_bench_39_ai_fabric(fail)
     fail = alg_bench_40_fate_probe(fail)
     fail = alg_bench_41_fate_mesh(fail)
+    fail = alg_bench_42_desk_modules(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

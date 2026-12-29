@@ -179,6 +179,13 @@
 | `val/ai_fabric.wave` | 646 | 原生模型与显存热调度底座 Fate AI Fabric（id 18，共享模型底座 + VRAM/RAM/ValFS 三层热迁移 + inf-vein 恢复） | `0x2F0B000..0x2F0BFFF` + Space `sid=20` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs`, `disp_governor`, `llm_iface` |
 | `val/fate_probe.wave` | 416 | 未知硬件被动探测、`fate_domain` 安全试探沙箱与驱动合成闭环 Fate Probe（id 19） | `0x2F09800..0x2F098FF` + 动态 Space `sp_alloc_sid(32)` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `dev`, `driver`, `adapt` |
 | `val/fate_mesh.wave` | 501 | 跨机异构算力织网与双轨加密融合分派 Fate Mesh（id 20，含断连无损回退） | `0x2F09900..0x2F099FF` + 动态 Space `sp_alloc_sid(32)` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `crypto_fate`, `smp_ws`, `gpu_rtx` |
+| `val/desk_wm.wave` | 109 | 模块化桌面窗口管理与动态 Surface/Compositor 桩模组 | 动态 Space Surface (`sp_alloc_sid(32)`) | `surface`, `compositor`, `disp_governor`, `fate_bidir` |
+| `val/desk_bar.wave` | 81 | 模块化桌面顶栏/Dock/系统状态快照桩模组 | — | `disp_governor`, `fate_registry`, `fate_mesh`, `ai_fabric` |
+| `val/desk_launcher.wave` | 76 | 模块化桌面启动器与 Space Mind/ValPkg 语义入口桩模组 | — | `space_mind`, `valpkg`, `fate_registry` |
+| `val/desk_input.wave` | 81 | 模块化桌面输入路由与 IME/剪贴板/IPC 桩模组 | — | `ime`, `clipboard`, `ipc_bus` |
+| `val/desk_panel.wave` | 94 | 模块化桌面控制中心与 Chronicle/画质/AI/Probe 桩模组 | — | `disp_governor`, `chronicle`, `ai_fabric`, `fate_probe` |
+| `val/desk_theme.wave` | 81 | 模块化桌面主题与 2D/3D/粒子画质档位令牌桩模组 | — | `disp_governor`, `gfx2d`, `rend3d`, `particle` |
+| `val/desk_shell.wave` | 453 | 模块化桌面总装调度与热重载组合总线 desk_shell（id 21） | `0x2F09A00..0x2F09AFF` + 动态 Space `sp_alloc_sid(32)` | `fate_bus`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `disp_governor`, `desk_*` |
 | `val/vec_proj.wave` | 7 | Space 向量到视口投影 | — | — |
 | `val/rend3d.wave` | 249 | 三维管线 | — | `surface`, `disp_governor`, `math_gpu` |
 | `val/particle.wave` | 196 | 三维粒子系统 | part_pool 动态缓冲 | `surface`, `rend3d`, `disp_governor` |

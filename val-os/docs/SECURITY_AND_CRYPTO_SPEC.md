@@ -1,5 +1,7 @@
 # Val-OS 安全、域隔离与双轨加密技术规范
 
+> **v0.1.0-alpha.8 模块化桌面隔离域与零泄漏生命周期更新**：`val/desk_shell.wave` 运行在独立 `fate_domain`（`uid=2021`）与动态 `Space`（`sp_alloc_sid(32)`）内，按需挂载不阻塞启动；单个子模组可独立热禁用/热重载而不影响其余 5 个模组，卸载时严格按 LIFO 逆序销毁全部动态 Surface/窗口、恢复 `disp_governor` 状态、清零动态 `Space` 页与 `0x2F09A00..0x2F09AFF` 头并释放 `FateDomain` 与 `FateRegistry` 表项。
+
 > **v0.1.0-alpha.7 硬件安全试探沙箱与跨机双轨加密织网更新**：`val/fate_probe.wave` 在 `fate_domain`（`uid=2019`）隔离域内强制读优先与寄存器白名单/边界护栏，绝不扰动已绑定官方驱动，主动拦截越界/只读/非对齐/DMA 破坏性写入（`rej=4`、`EXCEPTIONS=0`），且驱动合成保持第 3 层动态热特化默认关闭（`l3_off=1`）；`val/fate_mesh.wave` 使用 `val/crypto_fate.wave` 轨 1 TLS 兼容 AEAD/HMAC 封包认证所有跨机算力调度报文，主动校验单比特篡改拦截（`enc_ok=1 tamper_rej=1`），卸载时清零全部动态 `Space` 页并释放域槽与注册表项。
 
 > **v0.1.0-alpha.6 隔离域、动态边界与模型热迁移完整性更新**：`val/fate_domain.wave` 修复 `fd_dom(d)` 溢出页缺失时的 0 号域回退隐患（安全返回 `0` 且全调用点判空），`val/surface.wave` 改为 `sp_alloc_sid(32)` 动态隔离 `Space` 彻底消除桌面 Surface 与系统核心 `Space` 越界撞号；`val/space_mind.wave` 以只读零拷贝页视图向本地 LLM / `inf-vein` 暴露语义检索结果；`val/ai_fabric.wave` 在 VRAM/RAM/`ValFS` 三层权重热迁移与 `inf-vein` 故障恢复全程校验逐比特摘要（`hash_ok=1 recov=1`）。

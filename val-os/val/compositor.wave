@@ -149,6 +149,24 @@ fn comp_destroy_by_owner app_id {
     -> cnt
 }
 
+fn comp_win_valid wid {
+    comp_init()
+    ? wid < 0 || wid >= 8 || peek32(comp_desc(wid)) == 0 -> 0
+    -> 1
+}
+
+fn comp_win_sid wid {
+    ? comp_win_valid(wid) == 0 -> 0 - 1
+    -> peek32(comp_desc(wid) + 4)
+}
+
+fn comp_win_role wid {
+    ? comp_win_valid(wid) == 0 -> 0 - 1
+    -> peek32(comp_desc(wid) + 8)
+}
+
+fn comp_focused_win -> comp_focused_wid
+
 fn comp_win_count {
     comp_init()
     c = 0

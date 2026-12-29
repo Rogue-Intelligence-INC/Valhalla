@@ -280,6 +280,12 @@ sequenceDiagram
 - **动态 `Space` 与物理窗口分配**：`Fate Probe` 与 `Fate Mesh` 均彻底零硬编码 `sid`，运行时通过 `sp_alloc_sid(32)` 动态获取并在卸载时经 `sp_release_sid` + `fg_domain_release` + `fr_deregister` 零泄漏回收；仅保留经校验无重叠的 256 B FateBus 遥测头：`Fate Probe` 位于 `0x2F09800..0x2F098FF`（`mod_id=19`、`uid=2019`、`fbd_slot=11`），`Fate Mesh` 位于 `0x2F09900..0x2F099FF`（`mod_id=20`、`uid=2020`、`fbd_slot=12`），均严格位于 Cert-Block（`<= 0x2F0903F`）与 Space Mind（`0x2F0A000`）之间。
 - **G4 `LAYOUT_OPT` 去悬崖修复（`val/alg_group.wave`）**：解除旧 `metric >= 60` 硬编码阈值（`val.wave` 跨过 40% 代码窗口时导致 `target_i` 坍塌），改为 `50%/25%` 分级策略。
 
+### 4.9 模块化桌面骨架与新框架组合总线（`val/desk_shell.wave` + 6 个 `desk_*` 模组）（v0.1.0-alpha.8）
+
+- **总装调度壳（`val/desk_shell.wave`）**：`mod_id=21`（`desk_shell`）、`uid=2021`、`fbd_slot=13`、经校验无重叠的 256 B FateBus 遥测头 `0x2F09A00..0x2F09AFF`（严格位于 `Fate Mesh` `0x2F09900..0x2F099FF` 与 `Space Mind` `0x2F0A000..0x2F0AFFF` 之间）；模组组合表直接存放在 `sp_alloc_sid(32)` 动态分配的 `Space` 页中（每页 64 项 × 64 B，按需 `sp_grow` 扩容，零固定上限、零硬编码 `sid`），提供按需挂载（不阻塞启动）、跨模组事件路由、单模组热启停/热重载（`desk_shell_toggle_mod`）以及 LIFO 零泄漏卸载。
+- **6 个可组合空壳/桩子模组**：`val/desk_wm.wave`（窗口与动态 `Space` surface 合成桩）、`val/desk_bar.wave`（顶栏/Dock/状态快照桩）、`val/desk_launcher.wave`（启动器与 `Space Mind`/`ValPkg` 语义检索桩）、`val/desk_input.wave`（输入路由 + Wave 原生 IME/剪贴板/IPC 桩）、`val/desk_panel.wave`（控制中心 + `disp_governor`/`Chronicle`/`AI Fabric`/`Fate Probe` 钩子桩）、`val/desk_theme.wave`（主题与 2D/3D/粒子画质档位令牌桩）。
+- **关联老模块新框架兼容升级**：`val/surface.wave` 清理过时 `16..23` 注释并新增 `surf_space_sid`；`val/compositor.wave` 新增 `comp_win_valid`/`comp_win_sid`/`comp_win_role`/`comp_focused_win`；`val/disp_governor.wave` 新增 6 个只读状态访问器；`val/fate_registry.wave` 注册 `mod_id=21`；旧 `val/desk.wave` 保持原样未触碰。
+
 ## 5. 物理内存、扩展 ABI 与 Fate 物理窗口
 
 ### 5.1 物理分区（`bare/layout.wave`）

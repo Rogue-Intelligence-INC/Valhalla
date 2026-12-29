@@ -75,6 +75,11 @@ fn surf_count_active {
     -> c
 }
 
+fn surf_space_sid id {
+    ? surf_valid(id) == 0 -> 0
+    -> peek32(surf_desc(id) + 104)
+}
+
 fn surf_backing_mode id {
     ? surf_valid(id) == 0 -> 0 - 1
     -> peek32(surf_desc(id) + 100)
@@ -185,7 +190,7 @@ fn surf_free_by_owner owner {
 }
 
 # Allocate a Space-backed dynamic surface (breaks the 64 KB static pool ceiling).
-# Uses dedicated Space slots 16..23 (1-to-1 with surface slots 0..7) and reclaims on surf_free.
+# Uses dynamic Space IDs via sp_alloc_sid(32) and reclaims via sp_release_sid on surf_free.
 fn surf_create_dynamic w h z with_z owner {
     surf_init()
     ? w <= 0 || h <= 0 -> 0 - 1

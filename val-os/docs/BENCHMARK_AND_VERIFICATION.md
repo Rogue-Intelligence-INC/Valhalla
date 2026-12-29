@@ -364,6 +364,30 @@ Val-OS v0.1.0-alpha.7 全量验证：`build.ps1` 零报错，产物 `out/val.wav
 
 ---
 
+### 6.11 `[42] fate_desk_modules`（Val-OS v0.1.0-alpha.8）
+
+1. **`[42] fate_desk_modules`**：挂载 `desk_shell` 验证 `FateRegistry` 被动入册（`mod_id=21`）、动态 `Space`（`sid=32`）、独立 `FateDomain`（`uid=2021`）与 `fate_bidir` 意图注册（`fbd_slot=13`）；组合 6 个桌面空壳模组（`mods=6`，`desk_wm` 动态 Surface `wm_sid=33`）；验证跨模组事件链路（输入/IME/剪贴板 → WM → 启动器 → 控制中心画质档位 → 主题同步 → 顶栏状态，`evt_ok=1 qual_ok=1`）；验证热禁用并热重载 `desk_panel` 期间其余 5 个模组持续存活运行（`hot_ok=1`）；最终 LIFO 卸载验证零泄漏（`inv=0 ro=1 used=0 clean=1`）。
+
+实测结果（Val-OS v0.1.0-alpha.8 全量 5 组基准）：
+
+```text
+[28] fate_opgraph_dispatch ... cores=3 ... equiv_ok=1 lost=0 dup=0 ... inv=0 ro=1 used=0 clean=1 PASS
+[33] fate_bidir_driver_opt edu=1 fdrv=1 fact=120 st_t=99 ad_t=25 gain%=74 tail=3->2 dsw=3 usw=3 l3_off=1 l3_g=4 l3_v=89 rb=1 inv=0 ro=1 used=0 clean=1 PASS
+[34] fate_compat_module pre_off=1 ld=1 reg=1 dom=1 base_t=277 opt_t=29 gain%=89 hash=2124096319 match=1 sw=2 rej=3 post_off=1 dereg=1 inv=0 ro=1 used=0 clean=1 PASS
+[35] fate_space_valfs d_eff=808->1022->3426 rank=1->3->6->1 up=5 dn=5 span=2 rem_iso=1 rem_ok=1 fat32=1 cow_rb=1 idx=1 fused=1 gpu=1 alpha=38->6 base_t=214 opt_t=70 match=1 inv=0 ro=1 used=0 clean=1 PASS
+[36] fate_valpkg_collapse var=1->3 hit=1 recol=1 wx=1 l3_off=1 base_t=464 opt_t=16 match=1 inv=0 ro=1 used=0 clean=1 PASS
+[37] fate_chronicle_timetravel frames=2 rb=1 replay=1 fs_ok=1 policy_ok=1 space_ok=1 cert_ok=1 inv=0 ro=1 used=0 clean=1 PASS
+[38] fate_space_mind src=7 d_eff=808->3426 rank=1->6->1 fused=1 gpu=1 alpha=38->6 base_t=260 opt_t=74 match=1 zcopy=1 inv=0 ro=1 used=0 clean=1 PASS
+[39] fate_ai_fabric shared=1 dup=0 dem=3 pro=1 mig_ok=1 hash_ok=1 recov=1 base_t=17 opt_t=1 inv=0 ro=1 used=0 clean=1 PASS
+[40] fate_probe_hw sid=32 devs=16 unk=2 rej=4 fsm_ok=1 fact=120 base_t=27 opt_t=2 match=1 l3_off=1 inv=0 ro=1 used=0 clean=1 PASS
+[41] fate_mesh_fabric sid=32 nodes=2 mesh_gpu=1 enc_ok=1 tamper_rej=1 alpha=38->6 base_t=218 opt_t=74 fb_ok=1 match=1 inv=0 ro=1 used=0 clean=1 PASS
+[42] fate_desk_modules sid=32 wm_sid=33 mods=6 evt_ok=1 qual_ok=1 hot_ok=1 inv=0 ro=1 used=0 clean=1 PASS
+```
+
+Val-OS v0.1.0-alpha.8 全量验证：`build.ps1` 零报错，产物 `out/val.wave` 为 4,294,988 B，`out/valkern.bin` 为 598,096 B，`out/valos.img` 为 41,835,008 B，`out/nsvc.wave` 为 1,087,611 B。QEMU 配置为 `-accel tcg,thread=multi -boot c -m 256M -vga std -smp 4`、AC97、`virtio-gpu-pci`、`qemu-xhci`、`usb-kbd`、`usb-mouse`、`edu`、e1000 用户网络，宿主 `wave_gpud.exe` 在 5577 监听，宿主更新服务在 5580 监听。启动服务日志确认 `VFS wave`、`KSVC wave`、`NSVC wave`、`PSVC wave`（0 条 `SVC pack missing`）。结果：`RENDBENCH`（`hash_ultra=1269139899`）、`APPBENCH PASS`、`IMEBENCH PASS`、`MODBENCH PASS`、`ALGBENCH PASS`，`[1]`–`[42]` 全部 PASS；`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`。
+
+---
+
 ## 7. 结束汇总
 
 `algbench` 在 `[26]` 之后打印代数组状态。保存记录中的内容：

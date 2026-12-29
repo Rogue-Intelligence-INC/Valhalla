@@ -1,8 +1,8 @@
 # Val-OS 技术文档套件
 
-当前 A 测发布版本：**Val-OS v0.1.0-alpha.7**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
+当前 A 测发布版本：**Val-OS v0.1.0-alpha.8**（标准 SemVer，Alpha 测试版），对应 Wave 语言 **v0.1.0-alpha.1**。
 
-> 代码基线：Val-OS v0.1.0-alpha.7（在 `b7de76c` 的 `v0.1.0-alpha.6` `Space Mind`/`Fate AI Fabric` 与六项动态去硬编码之上，新增未知硬件被动探测与安全试探引擎 `val/fate_probe.wave` `[40]`、跨机异构算力织网 `val/fate_mesh.wave` `[41]` 及 G4 布局策略去悬崖修复；两模块全程使用 `sp_alloc_sid(32)`/`sp_release_sid` 零硬编码 `sid`；全量 5 组 QEMU + RTX 4090 验证 `ALGBENCH [1]`–`[41]` 全部 PASS，`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`）；此前基线：Val-OS v0.1.0-alpha.6（在 `33d74f2` 的 `v0.1.0-alpha.5` `ValPkg`/`Fate Chronicle` 与 `[36]`–`[37]` 之上，新增系统级高维语义底座 `val/space_mind.wave` `[38]`、原生模型与显存热调度底座 `val/ai_fabric.wave` `[39]`，并完成 `boot_core`/`space`/`surface`/`fate_registry`/`fate_domain`/`opgraph_fate` 六项旧模块动态去硬编码升级），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`（Wave v0.1.0-alpha.1）。
+> 代码基线：Val-OS v0.1.0-alpha.8（在 `8100613` 的 `v0.1.0-alpha.7` `Fate Probe`/`Fate Mesh` 之上，新增模块化桌面总装壳 `val/desk_shell.wave` 与 6 个可组合空壳桌面模组 `desk_wm`/`desk_bar`/`desk_launcher`/`desk_input`/`desk_panel`/`desk_theme` `[42]`，全部基于动态 `sp_alloc_sid(32)`/`sp_release_sid` 无上限组合表与新框架全面兼容，并补齐 `surface`/`compositor`/`disp_governor`/`fate_registry` 兼容访问器；全量 5 组 QEMU + RTX 4090 验证 `ALGBENCH [1]`–`[42]` 全部 PASS，`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`）；此前基线：Val-OS v0.1.0-alpha.7（在 `b7de76c` 的 `v0.1.0-alpha.6` `Space Mind`/`Fate AI Fabric` 与六项动态去硬编码之上，新增未知硬件被动探测与安全试探引擎 `val/fate_probe.wave` `[40]`、跨机异构算力织网 `val/fate_mesh.wave` `[41]` 及 G4 布局策略去悬崖修复；两模块全程使用 `sp_alloc_sid(32)`/`sp_release_sid` 零硬编码 `sid`；全量 5 组 QEMU + RTX 4090 验证 `ALGBENCH [1]`–`[41]` 全部 PASS，`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`）；此前基线：Val-OS v0.1.0-alpha.6（在 `33d74f2` 的 `v0.1.0-alpha.5` `ValPkg`/`Fate Chronicle` 与 `[36]`–`[37]` 之上，新增系统级高维语义底座 `val/space_mind.wave` `[38]`、原生模型与显存热调度底座 `val/ai_fabric.wave` `[39]`，并完成 `boot_core`/`space`/`surface`/`fate_registry`/`fate_domain`/`opgraph_fate` 六项旧模块动态去硬编码升级），Wave 语言文档基线：`wave-stage0` 提交 `8aba3c8`（Wave v0.1.0-alpha.1）。
 >
 > 架构基线：内核、Space、Fate、四元与 Wave 工具链保持 100% 纯 Wave，不引入额外“胶囊”抽象；外部语言与指令兼容统一收口为默认未加载的可插拔系统模块 `val/compat.wave`。第 3 层动态代码热特化继续**默认关闭**（`l3_off=1`）。
 >

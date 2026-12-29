@@ -1,0 +1,81 @@
+# Val-OS v0.1.0-alpha.8: Modular Desktop Stub — Input Router, Wave-Native IME & Clipboard
+# Composable empty/stub module wired into val/ime, val/clipboard, and val/ipc_bus.
+
+use val/ime
+use val/clipboard
+use val/ipc_bus
+
+dinp_active = 0
+dinp_ticks = 0
+dinp_events = 0
+dinp_ime_mode = 0
+dinp_clip_len = 0
+dinp_last_key = 0
+buf dinp_clip_tmp 16
+
+fn dinp_init {
+    ? dinp_active == 1 -> 1
+    ime_register()
+    clip_register()
+    ipcbus_init()
+    dinp_ticks = 0
+    dinp_events = 0
+    dinp_ime_mode = ime_mode_get()
+    dinp_clip_len = clip_len_get()
+    dinp_last_key = 0
+    dinp_active = 1
+    -> 1
+}
+
+fn dinp_tick {
+    ? dinp_active == 0 -> 0
+    dinp_ticks = dinp_ticks + 1
+    dinp_ime_mode = ime_mode_get()
+    dinp_clip_len = clip_len_get()
+    -> dinp_ticks
+}
+
+# kind==1: a=key/code (non-zero feeds IME stub), b=clipboard_tag (non-zero writes stub tag)
+fn dinp_on_event kind a b {
+    ? dinp_active == 0 -> 0
+    dinp_events = dinp_events + 1
+    when kind == 1 {
+        dinp_last_key = a
+        when a >= 32 && a <= 126 {
+            ime_set_mode(0)
+            ime_feed_key(a)
+            dinp_ime_mode = ime_mode_get()
+        }
+        when b > 0 {
+            poke(dinp_clip_tmp + 0, 68)
+            poke(dinp_clip_tmp + 1, 83)
+            poke(dinp_clip_tmp + 2, 75)
+            poke(dinp_clip_tmp + 3, 48 + (b % 10))
+            poke(dinp_clip_tmp + 4, 0)
+            clip_set(dinp_clip_tmp, 4)
+            dinp_clip_len = clip_len_get()
+        }
+    }
+    -> 1
+}
+
+fn dinp_teardown {
+    ? dinp_active == 0 -> 1
+    ime_clear()
+    clip_clear()
+    dinp_last_key = 0
+    dinp_clip_len = 0
+    dinp_active = 0
+    -> 1
+}
+
+# field: 0=active 1=ticks 2=events 3=ime_mode 4=clip_len 5=last_key
+fn dinp_state field {
+    ? field == 0 -> dinp_active
+    ? field == 1 -> dinp_ticks
+    ? field == 2 -> dinp_events
+    ? field == 3 -> dinp_ime_mode
+    ? field == 4 -> dinp_clip_len
+    ? field == 5 -> dinp_last_key
+    -> 0
+}

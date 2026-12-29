@@ -1,0 +1,81 @@
+# Val-OS v0.1.0-alpha.8: Modular Desktop Stub — Top Bar / Dock / Status Snapshot
+# Composable empty/stub UI module wired into disp_governor, FateRegistry,
+# fate_mesh, and ai_fabric live status hooks.
+
+use val/disp_governor
+use val/fate_registry
+use val/fate_mesh
+use val/ai_fabric
+
+dbar_active = 0
+dbar_ticks = 0
+dbar_events = 0
+dbar_renders = 0
+dbar_reg_mods = 0
+dbar_preset = 0
+dbar_fx_level = 0
+dbar_mesh_up = 0
+dbar_aif_up = 0
+
+fn dbar_init {
+    ? dbar_active == 1 -> 1
+    disp_gov_init()
+    dbar_ticks = 0
+    dbar_events = 0
+    dbar_renders = 0
+    dbar_reg_mods = fr_count()
+    dbar_preset = disp_gov_preset()
+    dbar_fx_level = disp_gov_fx_level()
+    dbar_mesh_up = fm_mounted()
+    dbar_aif_up = aif_mounted()
+    dbar_active = 1
+    -> 1
+}
+
+fn dbar_tick {
+    ? dbar_active == 0 -> 0
+    dbar_ticks = dbar_ticks + 1
+    dbar_reg_mods = fr_count()
+    dbar_preset = disp_gov_preset()
+    dbar_fx_level = disp_gov_fx_level()
+    dbar_mesh_up = fm_mounted()
+    dbar_aif_up = aif_mounted()
+    -> dbar_ticks
+}
+
+fn dbar_on_event kind a b {
+    ? dbar_active == 0 -> 0
+    dbar_events = dbar_events + 1
+    when kind == 3 {
+        dbar_preset = a
+        dbar_fx_level = b
+    }
+    -> 1
+}
+
+fn dbar_render_stub {
+    ? dbar_active == 0 -> 0
+    dbar_renders = dbar_renders + 1
+    -> dbar_renders
+}
+
+fn dbar_teardown {
+    ? dbar_active == 0 -> 1
+    dbar_active = 0
+    dbar_reg_mods = 0
+    dbar_mesh_up = 0
+    dbar_aif_up = 0
+    -> 1
+}
+
+# field: 0=active 1=ticks 2=events 3=renders 4=reg_mods 5=preset 6=fx_level
+fn dbar_state field {
+    ? field == 0 -> dbar_active
+    ? field == 1 -> dbar_ticks
+    ? field == 2 -> dbar_events
+    ? field == 3 -> dbar_renders
+    ? field == 4 -> dbar_reg_mods
+    ? field == 5 -> dbar_preset
+    ? field == 6 -> dbar_fx_level
+    -> 0
+}

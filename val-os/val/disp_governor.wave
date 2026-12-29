@@ -180,6 +180,13 @@ fn disp_gov_tick_fx frame_us blit_px fx_ops {
     -> disp_gov_tick(frame_us)
 }
 
+fn disp_gov_mode -> dg_mode
+fn disp_gov_preset -> dg_preset
+fn disp_gov_fx_level -> dg_fx_level
+fn disp_gov_scale -> dg_scale_pct
+fn disp_gov_particles -> dg_max_particles
+fn disp_gov_backend -> dg_active_backend
+
 fn disp_gov_sync {
     ? dg_inited == 0 -> 0
     dg_apply_derived()

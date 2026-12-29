@@ -1,0 +1,453 @@
+# Val-OS v0.1.0-alpha.8: Modular Desktop Coordinator & Composition Bus (desk_shell)
+#
+# Composable desktop shell orchestrating 6 empty/stub sub-modules (wm, bar, launcher,
+# input, panel, theme) on top of the Val-OS new framework:
+#   - Passive FateRegistry enrollment (mod_id=21, "desk_shell")
+#   - Dynamic Space-backed module composition table (sp_alloc_sid(32), grows on demand,
+#     ZERO hardcoded fixed cap and ZERO hardcoded Space SIDs!)
+#   - Dynamic FateDomain isolation (uid=2021)
+#   - fate_bidir bidirectional intent & telemetry (fbd_slot=13)
+#   - Hot-toggle/reload of individual sub-modules without tearing down the desktop
+#   - LIFO zero-leak unmount
+#
+# Verified zero-overlap FateBus header: 0x2F09A00..0x2F09AFF (256 B, magic 0x44534B53 "DSKS")
+#   (strictly between Fate Mesh 0x2F09900..0x2F099FF and Space Mind 0x2F0A000..0x2F0AFFF)
+
+use bare/layout
+use val/fate_bus
+use val/math
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/disp_governor
+use val/desk_wm
+use val/desk_bar
+use val/desk_launcher
+use val/desk_input
+use val/desk_panel
+use val/desk_theme
+
+fn ds_base -> 0x2F09A00
+fn ds_mod_id -> 21
+fn ds_domain_uid -> 2021
+fn ds_fbd_slot -> 13
+
+# Sub-module kind IDs (1..6)
+fn ds_sub_wm -> 1
+fn ds_sub_bar -> 2
+fn ds_sub_launcher -> 3
+fn ds_sub_input -> 4
+fn ds_sub_panel -> 5
+fn ds_sub_theme -> 6
+
+fn ds_mounted {
+    dsb = ds_base()
+    when fb_r32(dsb + 0) == 0x44534B53 && fb_r32(dsb + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn ds_zero_page pa {
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn ds_sid -> fb_r32(ds_base() + 16)
+fn ds_pages_alloc -> fb_r32(ds_base() + 28)
+fn ds_mod_count -> fb_r32(ds_base() + 32)
+fn ds_tick_count -> fb_r32(ds_base() + 36)
+fn ds_evt_count -> fb_r32(ds_base() + 40)
+fn ds_hot_toggles -> fb_r32(ds_base() + 44)
+
+# Dynamic Space-backed composition table: 64 entries/page x 64 B/entry, grows on demand.
+fn ds_ensure_cap slot {
+    ? ds_mounted() == 0 || slot < 0 -> 0
+    dsb = ds_base()
+    sid = fb_r32(dsb + 16)
+    cur_pg = fb_r32(dsb + 28)
+    need_pg = (slot / 64) + 1
+    when need_pg > cur_pg {
+        add_pg = need_pg - cur_pg
+        ? sp_grow(sid, add_pg) == 0 -> 0
+        p = cur_pg
+        loop {
+            when p >= need_pg { break }
+            pa = sp_page_at(sid, p)
+            ? pa == 0 -> 0
+            ds_zero_page(pa)
+            p = p + 1
+        }
+        fb_w32(dsb + 28, need_pg)
+        sp_set_used(sid, need_pg * 4096)
+    }
+    -> 1
+}
+
+fn ds_mod_entry slot {
+    ? slot < 0 -> 0
+    dsb = ds_base()
+    sid = fb_r32(dsb + 16)
+    cur_pg = fb_r32(dsb + 28)
+    pg = slot / 64
+    ? pg >= cur_pg -> 0
+    pa = sp_page_at(sid, pg)
+    ? pa == 0 -> 0
+    -> pa + (slot % 64) * 64
+}
+
+fn ds_sub_init sub_id {
+    ? sub_id == 1 -> dwm_init()
+    ? sub_id == 2 -> dbar_init()
+    ? sub_id == 3 -> dlau_init()
+    ? sub_id == 4 -> dinp_init()
+    ? sub_id == 5 -> dpan_init()
+    ? sub_id == 6 -> dthm_init()
+    -> 0
+}
+
+fn ds_sub_tick sub_id {
+    ? sub_id == 1 -> dwm_tick()
+    ? sub_id == 2 -> dbar_tick()
+    ? sub_id == 3 -> dlau_tick()
+    ? sub_id == 4 -> dinp_tick()
+    ? sub_id == 5 -> dpan_tick()
+    ? sub_id == 6 -> dthm_tick()
+    -> 0
+}
+
+fn ds_sub_render sub_id {
+    ? sub_id == 1 -> dwm_render_stub()
+    ? sub_id == 2 -> dbar_render_stub()
+    ? sub_id == 3 -> dlau_render_stub()
+    ? sub_id == 4 -> 1
+    ? sub_id == 5 -> dpan_render_stub()
+    ? sub_id == 6 -> 1
+    -> 0
+}
+
+fn ds_sub_teardown sub_id {
+    ? sub_id == 1 -> dwm_teardown()
+    ? sub_id == 2 -> dbar_teardown()
+    ? sub_id == 3 -> dlau_teardown()
+    ? sub_id == 4 -> dinp_teardown()
+    ? sub_id == 5 -> dpan_teardown()
+    ? sub_id == 6 -> dthm_teardown()
+    -> 1
+}
+
+fn desk_shell_mount {
+    sp_ensure_init()
+    fbd_ensure_init()
+    disp_gov_init()
+    ? ds_mounted() == 1 -> 1
+
+    dsb = ds_base()
+    i = 0
+    loop {
+        when i >= 256 { break }
+        fb_w64(dsb + i, 0)
+        i = i + 8
+    }
+
+    sid = sp_alloc_sid(32)
+    ? sid < 0 -> 0
+    ? sp_create(sid, 4096, 0, 3) == 0 -> 0
+    ? sp_grow(sid, 1) == 0 -> 0
+    sp_set_used(sid, 4096)
+    pa0 = sp_page_at(sid, 0)
+    ? pa0 == 0 -> 0
+    ds_zero_page(pa0)
+
+    ridx = fr_declare(ds_mod_id(), 9, 40, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(ds_mod_id(), 3, 2, "desk,wm,shell")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(ds_domain_uid(), 1)
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    fb_w32(dsb + 4, 1)
+    fb_w32(dsb + 8, 1)
+    fb_w32(dsb + 12, ds_mod_id())
+    fb_w32(dsb + 16, sid)
+    fb_w32(dsb + 20, ds_domain_uid())
+    fb_w32(dsb + 24, ds_fbd_slot())
+    fb_w32(dsb + 28, 1)
+    fb_w32(dsb + 32, 0)
+    fb_w32(dsb + 48, disp_gov_mode())
+    fb_w32(dsb + 52, disp_gov_preset())
+    fb_w32(dsb + 84, d_core)
+    fb_w32(dsb + 88, d_ticket)
+
+    fbd_publish_intent(ds_fbd_slot(), ds_mod_id(), 1, 6, 100, 20, 70)
+    fb_w32(dsb + 0, 0x44534B53)
+    -> 1
+}
+
+fn desk_shell_register_mod sub_id {
+    ? ds_mounted() == 0 -> 0 - 1
+    dsb = ds_base()
+    slot = fb_r32(dsb + 32)
+    ? ds_ensure_cap(slot) == 0 -> 0 - 1
+    rc = ds_sub_init(sub_id)
+    ? rc == 0 -> 0 - 1
+    e = ds_mod_entry(slot)
+    ? e == 0 -> 0 - 1
+    fb_w32(e + 0, 1)
+    fb_w32(e + 4, sub_id)
+    fb_w32(e + 8, 1)
+    fb_w32(e + 12, 0)
+    fb_w32(e + 16, 0)
+    fb_w32(e + 20, 0)
+    fb_w32(e + 24, rc)
+    fb_w32(dsb + 32, slot + 1)
+    -> slot
+}
+
+fn desk_shell_compose_all {
+    ? ds_mounted() == 0 -> 0
+    s0 = desk_shell_register_mod(ds_sub_wm())
+    s1 = desk_shell_register_mod(ds_sub_bar())
+    s2 = desk_shell_register_mod(ds_sub_launcher())
+    s3 = desk_shell_register_mod(ds_sub_input())
+    s4 = desk_shell_register_mod(ds_sub_panel())
+    s5 = desk_shell_register_mod(ds_sub_theme())
+    ? s0 < 0 || s1 < 0 || s2 < 0 || s3 < 0 || s4 < 0 || s5 < 0 -> 0
+    -> ds_mod_count()
+}
+
+fn desk_shell_find_slot sub_id {
+    ? ds_mounted() == 0 -> 0 - 1
+    n = ds_mod_count()
+    i = 0
+    loop {
+        when i >= n { break }
+        e = ds_mod_entry(i)
+        when e != 0 && fb_r32(e + 0) != 0 && fb_r32(e + 4) == sub_id { -> i }
+        i = i + 1
+    }
+    -> 0 - 1
+}
+
+fn desk_shell_slot_enabled slot {
+    e = ds_mod_entry(slot)
+    ? e == 0 -> 0
+    when fb_r32(e + 0) == 0 { -> 0 }
+    -> fb_r32(e + 8)
+}
+
+fn desk_shell_active_mods {
+    ? ds_mounted() == 0 -> 0
+    n = ds_mod_count()
+    c = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        when desk_shell_slot_enabled(i) == 1 { c = c + 1 }
+        i = i + 1
+    }
+    -> c
+}
+
+fn desk_shell_tick {
+    ? ds_mounted() == 0 -> 0
+    dsb = ds_base()
+    n = fb_r32(dsb + 32)
+    ran = 0
+    i = 0
+    loop {
+        when i >= n { break }
+        e = ds_mod_entry(i)
+        when e != 0 && fb_r32(e + 0) != 0 && fb_r32(e + 8) == 1 {
+            sub_id = fb_r32(e + 4)
+            rc = ds_sub_tick(sub_id)
+            ds_sub_render(sub_id)
+            fb_w32(e + 12, fb_r32(e + 12) + 1)
+            fb_w32(e + 24, rc)
+            ran = ran + 1
+        }
+        i = i + 1
+    }
+    tc = fb_r32(dsb + 36) + 1
+    fb_w32(dsb + 36, tc)
+    fbd_report_hw(ds_fbd_slot(), ds_mod_id(), ran, tc, disp_gov_preset(), 0, n)
+    -> ran
+}
+
+fn ds_note_slot_ev sub_id {
+    sl = desk_shell_find_slot(sub_id)
+    when sl >= 0 {
+        e = ds_mod_entry(sl)
+        when e != 0 { fb_w32(e + 16, fb_r32(e + 16) + 1) }
+    }
+    -> 1
+}
+
+# Cross-module event routing:
+# kind=1 INPUT (a=key, b=clip_tag): input -> wm
+# kind=2 LAUNCH_QUERY (a=seed, b=flags): launcher -> wm
+# kind=3 QUALITY_PRESET (a=mode, b=preset): panel -> theme -> bar
+# kind=4 CHRONICLE_HOOK (a=tag, b=0): panel -> bar
+# kind=5 FOCUS (a=win_hint, b=0): wm -> bar
+fn desk_shell_dispatch_event kind a b {
+    ? ds_mounted() == 0 -> 0
+    dsb = ds_base()
+    handled = 0
+
+    when kind == 1 {
+        s_in = desk_shell_find_slot(ds_sub_input())
+        when s_in >= 0 && desk_shell_slot_enabled(s_in) == 1 {
+            handled = handled + dinp_on_event(1, a, b)
+            ds_note_slot_ev(ds_sub_input())
+        }
+        s_wm = desk_shell_find_slot(ds_sub_wm())
+        when s_wm >= 0 && desk_shell_slot_enabled(s_wm) == 1 {
+            handled = handled + dwm_on_event(1, a, b)
+            ds_note_slot_ev(ds_sub_wm())
+        }
+    }
+
+    when kind == 2 {
+        s_la = desk_shell_find_slot(ds_sub_launcher())
+        when s_la >= 0 && desk_shell_slot_enabled(s_la) == 1 {
+            handled = handled + dlau_on_event(2, a, b)
+            ds_note_slot_ev(ds_sub_launcher())
+        }
+        s_wm = desk_shell_find_slot(ds_sub_wm())
+        when s_wm >= 0 && desk_shell_slot_enabled(s_wm) == 1 {
+            handled = handled + dwm_on_event(2, a, b)
+            ds_note_slot_ev(ds_sub_wm())
+        }
+    }
+
+    when kind == 3 {
+        s_pn = desk_shell_find_slot(ds_sub_panel())
+        when s_pn >= 0 && desk_shell_slot_enabled(s_pn) == 1 {
+            handled = handled + dpan_on_event(3, a, b)
+            ds_note_slot_ev(ds_sub_panel())
+        }
+        s_th = desk_shell_find_slot(ds_sub_theme())
+        when s_th >= 0 && desk_shell_slot_enabled(s_th) == 1 {
+            dthm_apply_quality(disp_gov_preset())
+            handled = handled + 1
+            ds_note_slot_ev(ds_sub_theme())
+        }
+        s_br = desk_shell_find_slot(ds_sub_bar())
+        when s_br >= 0 && desk_shell_slot_enabled(s_br) == 1 {
+            handled = handled + dbar_on_event(3, disp_gov_preset(), disp_gov_fx_level())
+            ds_note_slot_ev(ds_sub_bar())
+        }
+    }
+
+    when kind == 4 {
+        s_pn = desk_shell_find_slot(ds_sub_panel())
+        when s_pn >= 0 && desk_shell_slot_enabled(s_pn) == 1 {
+            handled = handled + dpan_on_event(4, a, b)
+            ds_note_slot_ev(ds_sub_panel())
+        }
+        s_br = desk_shell_find_slot(ds_sub_bar())
+        when s_br >= 0 && desk_shell_slot_enabled(s_br) == 1 {
+            handled = handled + dbar_on_event(4, a, b)
+            ds_note_slot_ev(ds_sub_bar())
+        }
+    }
+
+    when kind == 5 {
+        s_wm = desk_shell_find_slot(ds_sub_wm())
+        when s_wm >= 0 && desk_shell_slot_enabled(s_wm) == 1 {
+            handled = handled + dwm_on_event(5, a, b)
+            ds_note_slot_ev(ds_sub_wm())
+        }
+        s_br = desk_shell_find_slot(ds_sub_bar())
+        when s_br >= 0 && desk_shell_slot_enabled(s_br) == 1 {
+            handled = handled + dbar_on_event(5, a, b)
+            ds_note_slot_ev(ds_sub_bar())
+        }
+    }
+
+    fb_w32(dsb + 40, fb_r32(dsb + 40) + 1)
+    -> handled
+}
+
+# Hot-disable or hot-reload a single desktop sub-module without tearing down the rest.
+fn desk_shell_toggle_mod slot enable {
+    ? ds_mounted() == 0 -> 0
+    e = ds_mod_entry(slot)
+    ? e == 0 || fb_r32(e + 0) == 0 -> 0
+    sub_id = fb_r32(e + 4)
+    cur = fb_r32(e + 8)
+    want = 0
+    when enable != 0 { want = 1 }
+    when cur == want { -> 1 }
+
+    dsb = ds_base()
+    when want == 0 {
+        ds_sub_teardown(sub_id)
+        fb_w32(e + 8, 0)
+    } otherwise {
+        rc = ds_sub_init(sub_id)
+        ? rc == 0 -> 0
+        fb_w32(e + 8, 1)
+        fb_w32(e + 20, fb_r32(e + 20) + 1)
+        fb_w32(e + 24, rc)
+    }
+    fb_w32(dsb + 44, fb_r32(dsb + 44) + 1)
+    -> 1
+}
+
+fn desk_shell_unmount {
+    ? ds_mounted() == 0 -> 1
+    dsb = ds_base()
+    n = fb_r32(dsb + 32)
+    i = n - 1
+    loop {
+        when i < 0 { break }
+        e = ds_mod_entry(i)
+        when e != 0 && fb_r32(e + 0) != 0 {
+            sub_id = fb_r32(e + 4)
+            when fb_r32(e + 8) == 1 { ds_sub_teardown(sub_id) }
+            fb_w32(e + 0, 0)
+            fb_w32(e + 8, 0)
+        }
+        i = i - 1
+    }
+
+    # Restore disp_governor mode/preset cleanly
+    disp_gov_set(1, fb_r32(dsb + 48))
+    disp_gov_set(2, fb_r32(dsb + 52))
+
+    sid = fb_r32(dsb + 16)
+    pgs = fb_r32(dsb + 28)
+    d_core = fb_r32(dsb + 84)
+    tc = fb_r32(dsb + 36)
+
+    fbd_clear_intent(ds_fbd_slot())
+    fbd_clear_hw(ds_fbd_slot())
+    fg_complete_intent(ds_domain_uid(), ds_mod_id(), d_core, tc, pgs)
+    fg_domain_release(ds_domain_uid())
+
+    p = 0
+    loop {
+        when p >= pgs { break }
+        pa = sp_page_at(sid, p)
+        when pa != 0 { ds_zero_page(pa) }
+        p = p + 1
+    }
+    sp_release_sid(sid)
+    fr_deregister(ds_mod_id())
+
+    j = 0
+    loop {
+        when j >= 256 { break }
+        fb_w64(dsb + j, 0)
+        j = j + 8
+    }
+    -> 1
+}

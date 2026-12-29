@@ -1,0 +1,94 @@
+# Val-OS v0.1.0-alpha.8: Modular Desktop Stub — System Control Center
+# Composable empty/stub UI module wired into disp_governor, chronicle, ai_fabric, and fate_probe.
+
+use val/disp_governor
+use val/chronicle
+use val/ai_fabric
+use val/fate_probe
+
+dpan_active = 0
+dpan_ticks = 0
+dpan_events = 0
+dpan_renders = 0
+dpan_preset = 0
+dpan_mode = 0
+dpan_chr_frames = 0
+dpan_aif_clients = 0
+dpan_probe_devs = 0
+dpan_actions = 0
+
+fn dpan_init {
+    ? dpan_active == 1 -> 1
+    disp_gov_init()
+    dpan_ticks = 0
+    dpan_events = 0
+    dpan_renders = 0
+    dpan_actions = 0
+    dpan_mode = disp_gov_mode()
+    dpan_preset = disp_gov_preset()
+    dpan_chr_frames = 0
+    when chr_mounted() == 1 { dpan_chr_frames = chr_frame_count() }
+    dpan_aif_clients = 0
+    when aif_mounted() == 1 { dpan_aif_clients = aif_active_clients() }
+    dpan_probe_devs = 0
+    when fp_mounted() == 1 { dpan_probe_devs = fp_dev_count() }
+    dpan_active = 1
+    -> 1
+}
+
+fn dpan_tick {
+    ? dpan_active == 0 -> 0
+    dpan_ticks = dpan_ticks + 1
+    dpan_mode = disp_gov_mode()
+    dpan_preset = disp_gov_preset()
+    when chr_mounted() == 1 { dpan_chr_frames = chr_frame_count() } otherwise { dpan_chr_frames = 0 }
+    when aif_mounted() == 1 { dpan_aif_clients = aif_active_clients() } otherwise { dpan_aif_clients = 0 }
+    when fp_mounted() == 1 { dpan_probe_devs = fp_dev_count() } otherwise { dpan_probe_devs = 0 }
+    -> dpan_ticks
+}
+
+# kind==3: quality preset control (a=mode 0..2, b=preset 0..3)
+# kind==4: chronicle causal snapshot hook probe
+fn dpan_on_event kind a b {
+    ? dpan_active == 0 -> 0
+    dpan_events = dpan_events + 1
+    when kind == 3 {
+        disp_gov_set(1, a)
+        disp_gov_set(2, b)
+        dpan_mode = disp_gov_mode()
+        dpan_preset = disp_gov_preset()
+        dpan_actions = dpan_actions + 1
+    }
+    when kind == 4 {
+        when chr_mounted() == 1 { dpan_chr_frames = chr_frame_count() }
+        dpan_actions = dpan_actions + 1
+    }
+    -> 1
+}
+
+fn dpan_render_stub {
+    ? dpan_active == 0 -> 0
+    dpan_renders = dpan_renders + 1
+    -> dpan_renders
+}
+
+fn dpan_teardown {
+    ? dpan_active == 0 -> 1
+    dpan_active = 0
+    dpan_chr_frames = 0
+    dpan_aif_clients = 0
+    dpan_probe_devs = 0
+    -> 1
+}
+
+# field: 0=active 1=ticks 2=events 3=renders 4=preset 5=mode 6=actions
+fn dpan_state field {
+    ? field == 0 -> dpan_active
+    ? field == 1 -> dpan_ticks
+    ? field == 2 -> dpan_events
+    ? field == 3 -> dpan_renders
+    ? field == 4 -> dpan_preset
+    ? field == 5 -> dpan_mode
+    ? field == 6 -> dpan_actions
+    -> 0
+}
