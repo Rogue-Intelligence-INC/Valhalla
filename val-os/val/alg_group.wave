@@ -254,7 +254,8 @@ fn alg_optimize_group gid metric aux {
         # i=TLB huge-page policy (1..4), e=hot/cold locality (1..3), r=quality/headroom guard (1..4)
         res = m_clamp((100 - metric) * 40 + (3 - aux) * 200, 0, 10000)
         target_i = 2
-        when metric >= 60 && aux >= 3 { target_i = 4 }
+        when metric >= 50 && aux >= 3 { target_i = 4 }
+        when metric >= 25 && metric < 50 && aux >= 3 { target_i = 3 }
         when aux == 1 { target_i = 2 }
         target_e = 2
         when aux >= 3 { target_e = 3 }

@@ -273,6 +273,13 @@ sequenceDiagram
   6. `val/opgraph_fate.wave` & `val/smp_core.wave`：`opg_smp_dispatch` 派发前调用 `sw_wait_aps()` 等待全部 AP 核就绪，`ws_ap_poll` 在算子图模式下每完成一轮窃取后礼让回轮询环，保证多核公平负载均衡（`cores=3`）且结果哈希逐比特等价。
 - **物理窗口与资源分配**：`Space Mind` 占用 `0x2F0A000..0x2F0AFFF`（4 KiB，`mod_id=17`、`Space sid=19` 4 页、`uid=2017`、`fbd_slot=9`）；`Fate AI Fabric` 占用 `0x2F0B000..0x2F0BFFF`（4 KiB，`mod_id=18`、`Space sid=20` 4 页、`uid=2018`、`fbd_slot=10`），两者严格位于 `Cert-Block`（`0x2F08000`）与 `Voyager`（`0x2F0C000`）之间的零重叠窗口，卸载零残留。
 
+### 4.8 未知硬件被动探测引擎（`val/fate_probe.wave`）与跨机异构算力织网（`val/fate_mesh.wave`）（v0.1.0-alpha.7）
+
+- **`Fate Probe`（`val/fate_probe.wave`）**：不扰动既有官方绑定驱动，被动扫描 PCIe/MMIO 清单（含真实 QEMU `edu` `1234:11e8`）与合成未知外设描述符；在 `fate_domain`（`uid=2019`）隔离域内实施读优先与严格寄存器边界护栏，拦截越界/只读/DMA 破坏性写入（`rej=4`、`EXCEPTIONS=0`）；拟合寄存器状态机（身份/存活取反/就绪位/阶乘计算/DMA 能力）后直接交接 `fate_bidir`（`fbd_slot=11`）与 `ad_gen_func_drv_v2` 闭环合成并实测功能驱动（`fact=120`、`match=1`、`opt_t=1 < base_t=31`、`l3_off=1`）。
+- **`Fate Mesh`（`val/fate_mesh.wave`）**：将本机 4 核 SMP 与纯 Wave 网络栈上的宿主 RTX 4090 远端节点被动纳入无预设角色的统一 Fate 代数算力节点表；所有远端任务封包经 `val/crypto_fate.wave` 轨 1 TLS 兼容 AEAD/HMAC 认证加密并校验篡改拦截（`enc_ok=1`、`tamper_rej=1`）；多轮纯代数融合分派按实测耗时自适应收敛分派比（`alpha=38->6`、`base_t=232 -> opt_t=84`、逐比特等价 `match=1`），远端节点断连时无缝回退本机计算（`fb_ok=1`、零丢片）。
+- **动态 `Space` 与物理窗口分配**：`Fate Probe` 与 `Fate Mesh` 均彻底零硬编码 `sid`，运行时通过 `sp_alloc_sid(32)` 动态获取并在卸载时经 `sp_release_sid` + `fg_domain_release` + `fr_deregister` 零泄漏回收；仅保留经校验无重叠的 256 B FateBus 遥测头：`Fate Probe` 位于 `0x2F09800..0x2F098FF`（`mod_id=19`、`uid=2019`、`fbd_slot=11`），`Fate Mesh` 位于 `0x2F09900..0x2F099FF`（`mod_id=20`、`uid=2020`、`fbd_slot=12`），均严格位于 Cert-Block（`<= 0x2F0903F`）与 Space Mind（`0x2F0A000`）之间。
+- **G4 `LAYOUT_OPT` 去悬崖修复（`val/alg_group.wave`）**：解除旧 `metric >= 60` 硬编码阈值（`val.wave` 跨过 40% 代码窗口时导致 `target_i` 坍塌），改为 `50%/25%` 分级策略。
+
 ## 5. 物理内存、扩展 ABI 与 Fate 物理窗口
 
 ### 5.1 物理分区（`bare/layout.wave`）

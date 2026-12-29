@@ -177,6 +177,8 @@
 | `val/chronicle.wave` | 384 | 全局因果快照与按世代时间旅行引擎 Fate Chronicle（id 16，ValFS+FateBus+Space+Cert-Block 原子回滚） | `0x2F5F800..0x2F5FEFF` + Space `sid=18` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs` |
 | `val/space_mind.wave` | 570 | 系统级高维语义底座 Space Mind（id 17，多源被动入维 + CPU/GPU 融合检索 + 零拷贝 LLM 视图） | `0x2F0A000..0x2F0AFFF` + Space `sid=19` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs`, `clipboard`, `smp_ws`, `gpu_rtx` |
 | `val/ai_fabric.wave` | 646 | 原生模型与显存热调度底座 Fate AI Fabric（id 18，共享模型底座 + VRAM/RAM/ValFS 三层热迁移 + inf-vein 恢复） | `0x2F0B000..0x2F0BFFF` + Space `sid=20` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `valfs`, `disp_governor`, `llm_iface` |
+| `val/fate_probe.wave` | 416 | 未知硬件被动探测、`fate_domain` 安全试探沙箱与驱动合成闭环 Fate Probe（id 19） | `0x2F09800..0x2F098FF` + 动态 Space `sp_alloc_sid(32)` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `dev`, `driver`, `adapt` |
+| `val/fate_mesh.wave` | 501 | 跨机异构算力织网与双轨加密融合分派 Fate Mesh（id 20，含断连无损回退） | `0x2F09900..0x2F099FF` + 动态 Space `sp_alloc_sid(32)` | `fate_bus`, `math`, `space`, `fate_registry`, `fate_bidir`, `fate_domain`, `crypto_fate`, `smp_ws`, `gpu_rtx` |
 | `val/vec_proj.wave` | 7 | Space 向量到视口投影 | — | — |
 | `val/rend3d.wave` | 249 | 三维管线 | — | `surface`, `disp_governor`, `math_gpu` |
 | `val/particle.wave` | 196 | 三维粒子系统 | part_pool 动态缓冲 | `surface`, `rend3d`, `disp_governor` |

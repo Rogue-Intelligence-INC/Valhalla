@@ -31,6 +31,8 @@ use val/compat
 use val/valfs
 use val/space_mind
 use val/ai_fabric
+use val/fate_probe
+use val/fate_mesh
 
 app_inited = 0
 app_next_id = 1
@@ -3882,6 +3884,176 @@ fn alg_bench_39_ai_fabric fail {
     -> bench_pf(ok39, 39, fail)
 }
 
+
+buf fp40_src_path 32
+buf fp40_bin_path 32
+buf fp40_rcpt_path 32
+buf fp40_img_hdr 16
+buf fp40_rcpt_buf 24
+
+fn alg_bench_40_fate_probe fail {
+    saved40 = val_uid
+    val_uid = 0
+    sh_set_paths()
+    hw32_set_str(fp40_src_path, "/tmp/fp40_drv.wave")
+    hw32_set_str(fp40_bin_path, "/tmp/fp40_out.wave")
+    hw32_set_str(fp40_rcpt_path, "/tmp/hw33_rcpt")
+
+    cnt_pre = fr_count()
+    fp_ok = fate_probe_mount()
+    reg_ok = 0
+    when fr_find(fp_mod_id()) >= 0 && fr_state_of(fp_mod_id()) >= 2 { reg_ok = 1 }
+    dyn_sid = fp_sid()
+
+    # Phase 1: Passive hardware scan (live QEMU edu 1234:11e8 + synthetic unknown descriptor)
+    ndevs = fp_passive_scan()
+    eidx = fp_edu_idx()
+    unk_n = fp_unk_count()
+    has_edu = 0
+    when eidx >= 0 && fp_edu_bar() != 0 { has_edu = 1 }
+
+    # Phase 2: Isolated fate_domain safe probing + unsafe write rejection + FSM inference
+    fsm_ok = 0
+    when has_edu == 1 { fsm_ok = fp_probe_infer_fsm(eidx) }
+    rej_n = fp_rej_count()
+
+    # Phase 3: Closed-loop handoff to fate_bidir / ad_gen_func_drv_v2 (Layer 3 OFF)
+    fbd_l3_set_enabled(0)
+    wc_l3_set_enabled(0)
+    fr_l3_set_enabled(0)
+    l3_off = 0
+    when fbd_l3_enabled() == 0 && wc_l3_enabled() == 0 && fr_l3_enabled() == 0 { l3_off = 1 }
+
+    fbd_publish_intent(fp_fbd_slot(), fp_mod_id(), 1, 1, 750, 0, 80)
+    fbd_step()
+    vfs_mkdir(sh_path_tmp)
+    nsrc = ad_gen_func_drv_v2(fp_edu_loc(), fp_edu_ids(), fp_edu_bar(), fbd_drv_variant(), fbd_hw_batch(), fbd_hw_poll_mode())
+    wr = vfs_put(fp40_src_path, ad_mem, nsrc)
+    cpid = syscall.exec4(sh_path_cc, fp40_src_path, fp40_bin_path, "")
+    crc = syscall.wait(cpid)
+    nimg = vfs_get(fp40_bin_path, fp40_img_hdr, 16)
+    magic = 0
+    when nimg >= 16 && peek32(fp40_img_hdr) == 0x45564157 && fp40_img_hdr[4] == 4 { magic = 1 }
+    rpid = syscall.exec2("wave", fp40_bin_path)
+    rrc = syscall.wait(rpid)
+    nrcpt = vfs_get(fp40_rcpt_path, fp40_rcpt_buf, 24)
+    fact_v = 0
+    lv_ok = 0
+    synth_ok = 0
+    when nrcpt == 24 && peek32(fp40_rcpt_buf + 0) == 0x46445256 {
+        lv_ok = peek32(fp40_rcpt_buf + 8)
+        fact_v = peek32(fp40_rcpt_buf + 12)
+        when lv_ok == 1 && fact_v == 120 && peek32(fp40_rcpt_buf + 16) == 3 && peek32(fp40_rcpt_buf + 20) == 20 { synth_ok = 1 }
+    }
+
+    # Phase 4: Measurable adaptive speedup (naive safe-probe baseline vs Fate FSM-guided loop)
+    match_ok = 0
+    when has_edu == 1 { match_ok = fp_bench_fsm_speedup(eidx) }
+    base_t = fp_last_base_ticks()
+    opt_t = fp_last_opt_ticks()
+
+    # Phase 5: Clean zero-leak unmount
+    fp_un = fate_probe_unmount()
+    dereg_ok = 0
+    when fr_find(fp_mod_id()) < 0 && fr_count() == cnt_pre && fg_domain_find(fp_domain_uid()) < 0 { dereg_ok = 1 }
+
+    val_uid = saved40
+
+    inv40 = 0
+    when fp_ok != 1 || reg_ok != 1 || dyn_sid < 32 || ndevs < 2 || unk_n < 2 || has_edu != 1 { inv40 = 1 }
+    when fsm_ok != 1 || rej_n < 3 || l3_off != 1 { inv40 = 1 }
+    when wr != 0 || crc != 0 || magic != 1 || rrc != 0 || synth_ok != 1 || fact_v != 120 { inv40 = 1 }
+    when match_ok != 1 || opt_t >= base_t || fp_un != 1 || dereg_ok != 1 { inv40 = 1 }
+
+    ro40 = app_last_ro
+    us40 = bench_used()
+    cl40 = app_bg_clean()
+
+    bench_lv("  [40] fate_probe_hw sid=", dyn_sid)
+    bench_lv(" devs=", ndevs)
+    bench_lv(" unk=", unk_n)
+    bench_lv(" rej=", rej_n)
+    bench_lv(" fsm_ok=", fsm_ok)
+    bench_lv(" fact=", fact_v)
+    bench_lv(" base_t=", base_t)
+    bench_lv(" opt_t=", opt_t)
+    bench_lv(" match=", match_ok)
+    bench_lv(" l3_off=", l3_off)
+    bench_lv(" inv=", inv40)
+    bench_ruc(ro40, us40, cl40)
+
+    ok40 = 1
+    when inv40 != 0 || ro40 != 1 || us40 != 0 || cl40 != 1 { ok40 = 0 }
+    -> bench_pf(ok40, 40, fail)
+}
+
+fn alg_bench_41_fate_mesh fail {
+    cnt_pre = fr_count()
+    fm_ok = fate_mesh_mount()
+    reg_ok = 0
+    when fr_find(fm_mod_id()) >= 0 && fr_state_of(fm_mod_id()) >= 2 { reg_ok = 1 }
+    dyn_sid = fm_sid()
+
+    # Phase 1: Passive peer discovery (local SMP + live remote RTX 4090)
+    nnodes = fm_discover_peers()
+    mesh_gpu = fm_mesh_gpu_online()
+
+    # Phase 2: Dual-track crypto_fate authenticated envelope + tamper rejection
+    c_ok = fm_crypto_open_and_verify()
+    enc_ok = fm_enc_ok()
+    t_rej = fm_tamper_rej()
+
+    # Phase 3: Multi-round Fate pure algebraic mesh dispatch (alpha adapts, opt_t < base_t, bit-exact)
+    h_ref = fm_dispatch_baseline(91)
+    base_t = fm_last_base_ticks()
+    a0 = fm_alpha_pct()
+    hf1 = fm_dispatch_fused_round(91)
+    hf2 = fm_dispatch_fused_round(91)
+    hf3 = fm_dispatch_fused_round(91)
+    a3 = fm_alpha_pct()
+    opt_t = fm_last_fused_ticks()
+    match_ok = 0
+    when h_ref > 0 && hf1 == h_ref && hf2 == h_ref && hf3 == h_ref { match_ok = 1 }
+    adapt_ok = 0
+    when mesh_gpu == 1 && fm_fused_rounds() >= 3 && a3 != a0 { adapt_ok = 1 }
+
+    # Phase 4: Simulated remote peer disconnect -> seamless local fallback (zero lost shards, bit-exact)
+    fb_ok = fm_simulate_peer_drop(91, h_ref)
+
+    # Phase 5: Clean zero-leak unmount
+    fm_un = fate_mesh_unmount()
+    dereg_ok = 0
+    when fr_find(fm_mod_id()) < 0 && fr_count() == cnt_pre && fg_domain_find(fm_domain_uid()) < 0 { dereg_ok = 1 }
+
+    inv41 = 0
+    when fm_ok != 1 || reg_ok != 1 || dyn_sid < 32 || nnodes < 2 || mesh_gpu != 1 { inv41 = 1 }
+    when c_ok != 1 || enc_ok != 1 || t_rej < 1 { inv41 = 1 }
+    when match_ok != 1 || adapt_ok != 1 || opt_t >= base_t || fb_ok != 1 { inv41 = 1 }
+    when fm_un != 1 || dereg_ok != 1 { inv41 = 1 }
+
+    ro41 = app_last_ro
+    us41 = bench_used()
+    cl41 = app_bg_clean()
+
+    bench_lv("  [41] fate_mesh_fabric sid=", dyn_sid)
+    bench_lv(" nodes=", nnodes)
+    bench_lv(" mesh_gpu=", mesh_gpu)
+    bench_lv(" enc_ok=", enc_ok)
+    bench_lv(" tamper_rej=", t_rej)
+    bench_lv(" alpha=", a0)
+    bench_lv("->", a3)
+    bench_lv(" base_t=", base_t)
+    bench_lv(" opt_t=", opt_t)
+    bench_lv(" fb_ok=", fb_ok)
+    bench_lv(" match=", match_ok)
+    bench_lv(" inv=", inv41)
+    bench_ruc(ro41, us41, cl41)
+
+    ok41 = 1
+    when inv41 != 0 || ro41 != 1 || us41 != 0 || cl41 != 1 { ok41 = 0 }
+    -> bench_pf(ok41, 41, fail)
+}
+
 fn alg_bench {
     fail = 0
     app_runtime_init()
@@ -4998,6 +5170,8 @@ fn alg_bench {
     fail = alg_bench_37_chronicle(fail)
     fail = alg_bench_38_space_mind(fail)
     fail = alg_bench_39_ai_fabric(fail)
+    fail = alg_bench_40_fate_probe(fail)
+    fail = alg_bench_41_fate_mesh(fail)
     alg_status_print()
     when fail == 0 {
         out "ALGBENCH PASS\n"

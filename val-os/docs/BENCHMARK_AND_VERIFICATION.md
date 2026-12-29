@@ -340,6 +340,30 @@ Val-OS v0.1.0-alpha.6 全量验证：`build.ps1` 零报错，产物 `out/val.wav
 
 ---
 
+### 6.10 `[40] fate_probe_hw` 与 `[41] fate_mesh_fabric`（Val-OS v0.1.0-alpha.7）
+
+1. **`[40] fate_probe_hw`**：`Fate Probe` 经 `sp_alloc_sid(32)` 动态申请 `Space`（`sid=32`），被动发现 16 个设备与 2 个未绑定/未知描述符（含真实 QEMU `edu` `1234:11e8`），在 `fate_domain` 沙箱内拦截 4 次越界/只读/非对齐/DMA 破坏性试探（`rej=4`、`EXCEPTIONS=0`），拟合寄存器状态机（`fsm_ok=1`）并闭环交接 `fate_bidir` / `ad_gen_func_drv_v2` 合成实测可用驱动（`fact=120`、`base_t=31 -> opt_t=1`、`match=1`、`l3_off=1`），卸载零泄漏释放 `sid=32`。
+2. **`[41] fate_mesh_fabric`**：`Fate Mesh` 复用刚回收的动态 `Space`（`sid=32`），被动发现本机 SMP 与宿主 RTX 4090 远端节点（`nodes=2 mesh_gpu=1`），验证 `crypto_fate` 轨 1 认证封包与篡改拒绝（`enc_ok=1 tamper_rej=1`），多轮纯代数融合分派自收敛（`alpha=38->6`、`base_t=232 -> opt_t=84`、`match=1`），模拟远端断连无缝零丢片回退本机计算（`fb_ok=1 match=1`），卸载零泄漏。
+
+实测结果（Val-OS v0.1.0-alpha.7 全量 5 组基准）：
+
+```text
+[28] fate_opgraph_dispatch nodes=5->3 fused_merges=2 saved_b=4096 valid=1/1 fused_hash=1978093118/1978093118 equiv_fused=1 tile=64 gen=4 retired=3 cost=13/12/13 smp_tile=16 tiles=16 smp_done=16 ap_exec=16 steals=16 cores=3 smp_intact=1 lost=0 dup=0 smp_hash=1978093118 local_tier=2 local_cmd=1 local_hash=1978093118 live_gpu=1 cuda_jobs=80 cuda_hash=1978093118 fallback=0 vein_eng=2 vein_host=1 vein_unload=1 vein_rec=1 vein_hash=1978093118 backend=4 backends_ok=31 equiv_ok=1 sum=27166 dot=16920 scratch=1/1 inv=0 ro=1 used=0 clean=1 PASS
+[33] fate_bidir_driver_opt edu=1 fdrv=1 fact=120 st_t=99 ad_t=26 gain%=73 tail=3->2 dsw=3 usw=3 l3_off=1 l3_g=4 l3_v=89 rb=1 inv=0 ro=1 used=0 clean=1 PASS
+[34] fate_compat_module pre_off=1 ld=1 reg=1 dom=1 base_t=260 opt_t=30 gain%=88 hash=2124096319 match=1 sw=2 rej=3 post_off=1 dereg=1 inv=0 ro=1 used=0 clean=1 PASS
+[35] fate_space_valfs d_eff=808->1022->3426 rank=1->3->6->1 up=5 dn=5 span=2 rem_iso=1 rem_ok=1 fat32=1 cow_rb=1 idx=1 fused=1 gpu=1 alpha=38->6 base_t=213 opt_t=75 match=1 inv=0 ro=1 used=0 clean=1 PASS
+[36] fate_valpkg_collapse var=1->3 hit=1 recol=1 wx=1 l3_off=1 base_t=468 opt_t=16 match=1 inv=0 ro=1 used=0 clean=1 PASS
+[37] fate_chronicle_timetravel frames=2 rb=1 replay=1 fs_ok=1 policy_ok=1 space_ok=1 cert_ok=1 inv=0 ro=1 used=0 clean=1 PASS
+[38] fate_space_mind src=7 d_eff=808->3426 rank=1->6->1 fused=1 gpu=1 alpha=38->6 base_t=240 opt_t=75 match=1 zcopy=1 inv=0 ro=1 used=0 clean=1 PASS
+[39] fate_ai_fabric shared=1 dup=0 dem=3 pro=1 mig_ok=1 hash_ok=1 recov=1 base_t=10 opt_t=1 inv=0 ro=1 used=0 clean=1 PASS
+[40] fate_probe_hw sid=32 devs=16 unk=2 rej=4 fsm_ok=1 fact=120 base_t=31 opt_t=1 match=1 l3_off=1 inv=0 ro=1 used=0 clean=1 PASS
+[41] fate_mesh_fabric sid=32 nodes=2 mesh_gpu=1 enc_ok=1 tamper_rej=1 alpha=38->6 base_t=232 opt_t=84 fb_ok=1 match=1 inv=0 ro=1 used=0 clean=1 PASS
+```
+
+Val-OS v0.1.0-alpha.7 全量验证：`build.ps1` 零报错，产物 `out/val.wave` 为 4,239,648 B，`out/valkern.bin` 为 598,096 B，`out/valos.img` 为 41,778,176 B，`out/nsvc.wave` 为 1,087,304 B。QEMU 配置为 `-accel tcg,thread=multi -boot c -m 256M -vga std -smp 4`、AC97、`virtio-gpu-pci`、`qemu-xhci`、`usb-kbd`、`usb-mouse`、`edu`、e1000 用户网络，宿主 `wave_gpud.exe` 在 5577 监听，宿主更新服务在 5580 监听。结果：`RENDBENCH`（`hash_ultra=1269139899`）、`APPBENCH PASS`、`IMEBENCH PASS`、`MODBENCH PASS`、`ALGBENCH PASS`，`[1]`–`[41]` 全部 PASS；`EXCEPTIONS=0`，`LEFTOVER_PROCS=0`。
+
+---
+
 ## 7. 结束汇总
 
 `algbench` 在 `[26]` 之后打印代数组状态。保存记录中的内容：

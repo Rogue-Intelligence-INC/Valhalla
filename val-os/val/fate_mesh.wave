@@ -1,0 +1,501 @@
+# Val-OS v0.1.0-alpha.7: Fate Mesh — Cross-Machine Heterogeneous Compute Fabric
+#
+# Passive peer discovery into a uniform Fate algebraic compute-node table
+# (local SMP + live LAN/host RTX 4090 peer, ZERO preset CPU/GPU/remote role assumptions),
+# dual-track authenticated encrypted job envelopes via val/crypto_fate.wave (Track 1
+# TLS-compatible AEAD/HMAC with tamper rejection), Fate cyclic algebraic partitioning
+# adapting split ratio alpha from measured latency, and seamless peer-drop fault fallback.
+#
+# Verified zero-overlap FateBus header: 0x2F09900..0x2F099FF (256 B, magic 0x464D5348 "FMSH")
+#   (strictly between Fate Probe 0x2F09800..0x2F098FF and Space Mind 0x2F0A000..0x2F0AFFF)
+#
+# All dynamic tables & workload shards live in dynamically allocated Space pages
+# (sp_alloc_sid(32), ZERO hardcoded sids):
+#   Page 0: Uniform algebraic compute-node table (16 slots x 64 B)
+#   Page 1: Columnar workload shards (16 shards x 16 i64 vec A + 16 shards x 16 i64 vec B)
+#   Page 2: Shard output scores + telemetry scratch
+
+use bare/layout
+use val/fate_bus
+use val/math
+use val/space
+use val/fate_registry
+use val/fate_bidir
+use val/fate_domain
+use val/crypto_fate
+use val/smp_ws
+use val/gpu_rtx
+
+fn fm_base -> 0x2F09900
+fn fm_mod_id -> 20
+fn fm_domain_uid -> 2020
+fn fm_fbd_slot -> 12
+fn fm_pages -> 3
+fn fm_max_nodes -> 16
+
+buf fm_priv 32
+buf fm_pub 32
+buf fm_tr 32
+buf fm_pt 64
+buf fm_ct 128
+buf fm_ct_bad 128
+buf fm_dec 64
+
+fn fm_mounted {
+    mb = fm_base()
+    when fb_r32(mb + 0) == 0x464D5348 && fb_r32(mb + 8) == 1 { -> 1 }
+    -> 0
+}
+
+fn fm_zero_page pa {
+    i = 0
+    loop {
+        when i >= 4096 { break }
+        fb_w64(pa + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+fn fm_sid -> fb_r32(fm_base() + 16)
+fn fm_node_count -> fb_r32(fm_base() + 32)
+fn fm_alpha_pct -> fb_r32(fm_base() + 36)
+fn fm_last_base_ticks -> fb_r32(fm_base() + 40)
+fn fm_last_fused_ticks -> fb_r32(fm_base() + 44)
+fn fm_last_ref_hash -> fb_r32(fm_base() + 48)
+fn fm_last_fused_hash -> fb_r32(fm_base() + 52)
+fn fm_mesh_gpu_online -> fb_r32(fm_base() + 56)
+fn fm_fused_rounds -> fb_r32(fm_base() + 60)
+fn fm_enc_ok -> fb_r32(fm_base() + 64)
+fn fm_tamper_rej -> fb_r32(fm_base() + 68)
+fn fm_fallback_ok -> fb_r32(fm_base() + 72)
+
+fn fm_node_desc idx {
+    ? fm_mounted() == 0 -> 0
+    ? idx < 0 || idx >= fm_max_nodes() -> 0
+    pa0 = sp_page_at(fm_sid(), 0)
+    ? pa0 == 0 -> 0
+    -> pa0 + idx * 64
+}
+
+# ── Mount / Unmount (Dynamic SID + Zero-Leak Lifecycle) ───────────────
+fn fate_mesh_mount {
+    sp_ensure_init()
+    fr_ensure_init()
+    fbd_ensure_init()
+    crypto_init()
+    ? fm_mounted() == 1 -> 1
+
+    mb = fm_base()
+    i = 0
+    loop {
+        when i >= 256 { break }
+        fb_w64(mb + i, 0)
+        i = i + 8
+    }
+
+    sid = sp_alloc_sid(32)
+    ? sid < 0 -> 0
+    ? sp_create(sid, fm_pages() * 4096, 0, 3) == 0 -> 0
+    ? sp_grow(sid, fm_pages()) == 0 -> 0
+    sp_set_used(sid, fm_pages() * 4096)
+
+    mp = 0
+    loop {
+        when mp >= fm_pages() { break }
+        pa = sp_page_at(sid, mp)
+        ? pa == 0 -> 0
+        fm_zero_page(pa)
+        mp = mp + 1
+    }
+
+    ridx = fr_declare(fm_mod_id(), 9, 40, 4096, 1000)
+    ? ridx < 0 -> 0
+    fr_set_caps(fm_mod_id(), 3, 2, "mesh,crypto,gpu")
+    fr_discover_and_enroll()
+
+    tk = fg_submit_intent(fm_domain_uid(), fm_pages())
+    ? tk < 0 -> 0
+    d_core = tk % 16
+    d_ticket = tk / 16
+
+    fb_w32(mb + 4, 1)
+    fb_w32(mb + 8, 1)
+    fb_w32(mb + 12, fm_mod_id())
+    fb_w32(mb + 16, sid)
+    fb_w32(mb + 20, fm_domain_uid())
+    fb_w32(mb + 24, fm_pages())
+    fb_w32(mb + 36, 38)
+    fb_w32(mb + 84, d_core)
+    fb_w32(mb + 88, d_ticket)
+    fb_w32(mb + 92, 0 - 1)
+
+    fbd_publish_intent(fm_fbd_slot(), fm_mod_id(), 2, 16, 100, 30, 80)
+    fb_w32(mb + 0, 0x464D5348)
+    -> 1
+}
+
+fn fate_mesh_unmount {
+    ? fm_mounted() == 0 -> 1
+    mb = fm_base()
+    sid = fb_r32(mb + 16)
+    d_core = fb_r32(mb + 84)
+    last_t = fb_r32(mb + 44)
+
+    fbd_clear_intent(fm_fbd_slot())
+    fbd_clear_hw(fm_fbd_slot())
+    fg_complete_intent(fm_domain_uid(), fm_mod_id(), d_core, last_t, fm_pages())
+    fg_domain_release(fm_domain_uid())
+
+    mp = 0
+    loop {
+        when mp >= fm_pages() { break }
+        pa = sp_page_at(sid, mp)
+        when pa != 0 { fm_zero_page(pa) }
+        mp = mp + 1
+    }
+    sp_release_sid(sid)
+    fr_deregister(fm_mod_id())
+
+    i = 0
+    loop {
+        when i >= 256 { break }
+        fb_w64(mb + i, 0)
+        i = i + 8
+    }
+    -> 1
+}
+
+# ── 1. Passive Peer Discovery (Uniform Algebraic Compute-Node Table) ──
+fn fm_discover_peers {
+    ? fm_mounted() == 0 -> 0
+    mb = fm_base()
+    aps = sw_wait_aps()
+    cnt = 0
+
+    # Node 0: Local SMP compute fabric
+    n0 = fm_node_desc(0)
+    when n0 != 0 {
+        fb_w32(n0 + 0, 1)
+        fb_w32(n0 + 4, 1001)
+        fb_w32(n0 + 8, 0)
+        fb_w32(n0 + 12, 1)
+        fb_w32(n0 + 16, 62)
+        fb_w32(n0 + 20, 10)
+        fb_w32(n0 + 24, 0)
+        fb_w32(n0 + 28, 0)
+        fb_w32(n0 + 32, aps + 1)
+        cnt = cnt + 1
+    }
+
+    # Node 1: Live remote LAN/host RTX 4090 compute peer over pure-Wave TCP
+    when gpu_rtx_present() == 0 { gpu_rtx_init() }
+    rtx_up = 0
+    when gpu_rtx_present() == 1 || gpu_rtx_ok() == 1 { rtx_up = 1 }
+    n1 = fm_node_desc(1)
+    when n1 != 0 {
+        fb_w32(n1 + 0, 1)
+        fb_w32(n1 + 4, 2001)
+        fb_w32(n1 + 8, 1)
+        fb_w32(n1 + 12, rtx_up)
+        fb_w32(n1 + 16, 38)
+        fb_w32(n1 + 20, 8)
+        fb_w32(n1 + 24, 0)
+        fb_w32(n1 + 28, 0)
+        fb_w32(n1 + 32, 1)
+        cnt = cnt + 1
+    }
+
+    fb_w32(mb + 32, cnt)
+    fb_w32(mb + 56, rtx_up)
+    -> cnt
+}
+
+# ── 2. Dual-Track Encrypted Transport (val/crypto_fate.wave Track 1 AEAD) ──
+fn fm_crypto_open_and_verify {
+    ? fm_mounted() == 0 -> 0
+    mb = fm_base()
+    i = 0
+    loop {
+        when i >= 32 { break }
+        poke(fm_priv + i, (i * 19 + 7) % 256)
+        poke(fm_pub + i, (i * 29 + 13) % 256)
+        poke(fm_tr + i, (i * 37 + 5) % 256)
+        i = i + 1
+    }
+    csid = crypto_open(1, fm_pub, fm_priv, fm_tr)
+    ? csid < 0 -> 0
+    fb_w32(mb + 92, csid)
+
+    # Build 32-byte mesh job envelope
+    poke32(fm_pt + 0, 0x464D4A42)
+    poke32(fm_pt + 4, 16)
+    poke32(fm_pt + 8, fm_alpha_pct())
+    poke32(fm_pt + 12, 2026)
+    i = 16
+    loop {
+        when i >= 32 { break }
+        poke(fm_pt + i, (i * 11 + 3) % 256)
+        i = i + 1
+    }
+
+    clen = crypto_seal(csid, fm_pt, 32, fm_ct)
+    ? clen <= 32 -> 0
+
+    # Copy ciphertext and flip 1 bit to verify authenticated tamper rejection
+    i = 0
+    loop {
+        when i >= clen { break }
+        poke(fm_ct_bad + i, peek(fm_ct + i))
+        i = i + 1
+    }
+    poke(fm_ct_bad + 10, peek(fm_ct_bad + 10) ^ 1)
+    bad_rc = crypto_unseal(csid, fm_ct_bad, clen, fm_dec)
+    t_rej = 0
+    when bad_rc < 0 { t_rej = 1 }
+
+    # Verify genuine authenticated unseal matches byte-for-byte
+    dlen = crypto_unseal(csid, fm_ct, clen, fm_dec)
+    e_ok = 0
+    when dlen == 32 && cs_ct_eq(fm_pt, fm_dec, 32) == 1 { e_ok = 1 }
+
+    fb_w32(mb + 64, e_ok)
+    fb_w32(mb + 68, fb_r32(mb + 68) + t_rej)
+    when e_ok == 1 && t_rej == 1 { -> 1 }
+    -> 0
+}
+
+fn fm_wrap_job_envelope job_id n_shards alpha {
+    mb = fm_base()
+    csid = fb_r32(mb + 92)
+    ? csid < 0 -> 0
+    poke32(fm_pt + 0, 0x464D4A42)
+    poke32(fm_pt + 4, job_id)
+    poke32(fm_pt + 8, n_shards)
+    poke32(fm_pt + 12, alpha)
+    clen = crypto_seal(csid, fm_pt, 32, fm_ct)
+    ? clen <= 32 -> 0
+    dlen = crypto_unseal(csid, fm_ct, clen, fm_dec)
+    when dlen == 32 && peek32(fm_dec + 0) == 0x464D4A42 && peek32(fm_dec + 4) == job_id { -> 1 }
+    -> 0
+}
+
+# ── 3. Columnar Workload Seeding & Pure Algebraic Mesh Compute ────────
+fn fm_seed_workload seed {
+    ? fm_mounted() == 0 -> 0
+    pa1 = sp_page_at(fm_sid(), 1)
+    ? pa1 == 0 -> 0
+    s = 0
+    loop {
+        when s >= 16 { break }
+        k = 0
+        loop {
+            when k >= 16 { break }
+            va = ((s * 17 + k * 13 + seed * 7) % 97) + 1
+            vb = ((s * 11 + k * 23 + seed * 5) % 89) + 1
+            fb_w64(pa1 + (s * 16 + k) * 8, va)
+            fb_w64(pa1 + 2048 + (s * 16 + k) * 8, vb)
+            k = k + 1
+        }
+        s = s + 1
+    }
+    -> 1
+}
+
+fn fm_cpu_dot16 pa1 shard {
+    d = 0
+    k = 0
+    loop {
+        when k >= 16 { break }
+        a = fb_r64(pa1 + (shard * 16 + k) * 8)
+        b = fb_r64(pa1 + 2048 + (shard * 16 + k) * 8)
+        d = d + a * b
+        k = k + 1
+    }
+    -> d
+}
+
+fn fm_remote_gpu_dot16 pa1 shard {
+    k = 0
+    loop {
+        when k >= 16 { break }
+        poke64(rtx_ina + k * 8, fb_r64(pa1 + (shard * 16 + k) * 8))
+        poke64(rtx_inb + k * 8, fb_r64(pa1 + 2048 + (shard * 16 + k) * 8))
+        k = k + 1
+    }
+    ? gpu_rtx_run(6, 16) != 1 -> 0 - 1
+    -> peek64(rtx_rx + 16)
+}
+
+fn fm_dispatch_baseline seed {
+    ? fm_mounted() == 0 -> 0
+    fm_seed_workload(seed)
+    mb = fm_base()
+    pa1 = sp_page_at(fm_sid(), 1)
+    ? pa1 == 0 -> 0
+
+    t0 = bridge.ticks()
+    h = 5381
+    q = 0
+    loop {
+        when q >= 4 { break }
+        h = 5381
+        c = 0
+        loop {
+            when c >= 16 { break }
+            d = fm_cpu_dot16(pa1, c)
+            s = sw_task_ref(c)
+            h = (h * 33 + (d % 2147483647)) % 2147483647
+            h = (h * 33 + (s % 2147483647)) % 2147483647
+            c = c + 1
+        }
+        q = q + 1
+    }
+    dt = bridge.ticks() - t0
+    when dt < 1 { dt = 1 }
+    fb_w32(mb + 40, dt)
+    fb_w32(mb + 48, h)
+    -> h
+}
+
+fn fm_dispatch_fused_round seed {
+    ? fm_mounted() == 0 -> 0
+    fm_seed_workload(seed)
+    mb = fm_base()
+    pa1 = sp_page_at(fm_sid(), 1)
+    pa2 = sp_page_at(fm_sid(), 2)
+    ? pa1 == 0 || pa2 == 0 -> 0
+
+    n1 = fm_node_desc(1)
+    peer_online = 0
+    when n1 != 0 { peer_online = fb_r32(n1 + 12) }
+
+    aps = sw_wait_aps()
+    alpha = fb_r32(mb + 36)
+    k_rem = 0
+    when peer_online == 1 {
+        k_rem = (16 * alpha) / 100
+        when alpha > 0 && k_rem < 1 { k_rem = 1 }
+        when k_rem > 16 { k_rem = 16 }
+    }
+
+    # Authenticate encrypted mesh dispatch envelope
+    rnd = fb_r32(mb + 60) + 1
+    env_ok = fm_wrap_job_envelope(rnd, 16, alpha)
+    ? env_ok != 1 -> 0
+
+    t0 = bridge.ticks()
+
+    when aps >= 1 {
+        sw_clear_round()
+        sw_w(20, 4)
+        sw_w(52, 0)
+        sw_push_burst(0, 16)
+        sw_w(8, sw_rounds + 1)
+    }
+
+    rem_ok = 0
+    rem_done = 0
+    c = 0
+    loop {
+        when c >= k_rem { break }
+        gd = fm_remote_gpu_dot16(pa1, c)
+        when gd >= 0 {
+            fb_w64(pa2 + c * 8, gd)
+            rem_done = rem_done + 1
+            rem_ok = 1
+        } otherwise {
+            fb_w64(pa2 + c * 8, fm_cpu_dot16(pa1, c))
+            rem_ok = 0
+            break
+        }
+        c = c + 1
+    }
+    t_rem_end = bridge.ticks()
+    aps_done_early = 0
+    when aps >= 1 && sw_r(16) >= 16 { aps_done_early = 1 }
+
+    # Seamless local fallback for remaining (or all, on peer drop) shards
+    c = rem_done
+    loop {
+        when c >= 16 { break }
+        fb_w64(pa2 + c * 8, fm_cpu_dot16(pa1, c))
+        c = c + 1
+    }
+
+    when aps >= 1 {
+        wstart = bridge.ticks()
+        loop {
+            when sw_r(16) >= 16 { break }
+            when bridge.ticks() >= wstart + 5000 { break }
+        }
+        sw_w(8, 0)
+        sw_rounds = sw_rounds + 1
+    }
+    t_cpu_end = bridge.ticks()
+    t_wait = t_cpu_end - t_rem_end
+
+    h = 5381
+    c = 0
+    loop {
+        when c >= 16 { break }
+        d = fb_r64(pa2 + c * 8)
+        s = 0
+        when aps >= 1 && peek32(sw_base() + 128 + c * 4 - abi_data()) == 3 {
+            s = peek32(sw_base() + 256 + c * 4 - abi_data())
+        } otherwise {
+            s = sw_task_ref(c)
+        }
+        h = (h * 33 + (d % 2147483647)) % 2147483647
+        h = (h * 33 + (s % 2147483647)) % 2147483647
+        c = c + 1
+    }
+    t_fused = bridge.ticks() - t0
+    when t_fused < 1 { t_fused = 1 }
+
+    new_alpha = alpha
+    when peer_online == 0 || rem_ok == 0 {
+        new_alpha = 0
+    } otherwise {
+        when aps_done_early == 1 || t_wait <= 1 {
+            new_alpha = m_clamp(alpha - 12, 6, 90)
+        } otherwise {
+            new_alpha = m_clamp(alpha + 10, 6, 90)
+        }
+    }
+
+    # Update uniform algebraic node telemetry in Page 0
+    n0 = fm_node_desc(0)
+    when n0 != 0 {
+        fb_w32(n0 + 20, t_fused)
+        fb_w32(n0 + 24, fb_r32(n0 + 24) + (16 - rem_done))
+    }
+    when n1 != 0 {
+        fb_w32(n1 + 16, new_alpha)
+        fb_w32(n1 + 24, fb_r32(n1 + 24) + rem_done)
+    }
+
+    fb_w32(mb + 36, new_alpha)
+    fb_w32(mb + 44, t_fused)
+    fb_w32(mb + 52, h)
+    when rem_ok == 1 { fb_w32(mb + 56, 1) }
+    fb_w32(mb + 60, rnd)
+
+    fbd_report_hw(fm_fbd_slot(), fm_mod_id(), t_fused, t_fused, new_alpha, 0, 16)
+    -> h
+}
+
+# ── 4. Peer-Drop Fault Simulation & Seamless Local Fallback ───────────
+fn fm_simulate_peer_drop seed h_expected {
+    ? fm_mounted() == 0 -> 0
+    mb = fm_base()
+    n1 = fm_node_desc(1)
+    ? n1 == 0 -> 0
+    # Mark remote peer offline (disconnect)
+    fb_w32(n1 + 12, 0)
+    h_fb = fm_dispatch_fused_round(seed)
+    ok = 0
+    when h_fb == h_expected && fm_alpha_pct() == 0 { ok = 1 }
+    fb_w32(mb + 72, ok)
+    -> ok
+}
